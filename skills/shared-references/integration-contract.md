@@ -49,12 +49,29 @@ relevant."
 
 The business logic lives in **exactly one place** — a script under
 `tools/`, or a single subcommand of an existing helper. Every caller
-invokes the same entrypoint.
+invokes the same entrypoint, but every caller must also resolve
+**where** that entrypoint lives, because the helper may sit at any of:
 
-- ✅ `python3 tools/research_wiki.py ingest_paper <root> --arxiv-id <id>`
-- ✅ `bash tools/verify_paper_audits.sh <paper> --assurance submission`
-- ❌ N skills each paraphrasing the same 10-line bash snippet. When one
-     drifts, they all drift.
+- `<project>/.aris/tools/<helper>` — symlinked by `install_aris.sh` (Phase 0, #174)
+- `<project>/tools/<helper>` — manual copy or running from inside the ARIS repo
+- `$ARIS_REPO/tools/<helper>` — env var or auto-resolved from the install manifest
+
+So callers MUST use a resolution chain, not a hard-coded path. Pattern:
+
+```bash
+cd "$(git rev-parse --show-toplevel 2>/dev/null || pwd)" || exit 1
+ARIS_REPO="${ARIS_REPO:-$(awk -F'\t' '$1=="repo_root"{print $2; exit}' .aris/installed-skills.txt 2>/dev/null)}"
+HELPER=".aris/tools/<helper>"
+[ -f "$HELPER" ] || HELPER="tools/<helper>"
+[ -f "$HELPER" ] || { [ -n "${ARIS_REPO:-}" ] && HELPER="$ARIS_REPO/tools/<helper>"; }
+[ -f "$HELPER" ] || { echo "WARN: <helper> not found; rerun bash tools/install_aris.sh, set ARIS_REPO, or copy the helper to tools/. Skipping this step." >&2; HELPER=""; }
+# ... then: [ -n "$HELPER" ] && python3 "$HELPER" <subcommand> ...
+```
+
+- ✅ Resolved-via-chain invocation: `python3 "$WIKI_SCRIPT" ingest_paper <root> --arxiv-id <id>` (where `$WIKI_SCRIPT` was set by the chain above with `<helper>=research_wiki.py`)
+- ✅ `bash tools/verify_paper_audits.sh <paper> --assurance submission` (helpers under `tools/` that are only run from inside the ARIS repo can stay as plain `tools/...`; the resolution chain only applies to helpers invoked from a downstream user project)
+- ❌ Hard-coded `python3 tools/research_wiki.py …` from a downstream skill that may run in a project without `tools/` on disk — it silently exits 2 and the caller proceeds with no side effect, which is exactly the failure mode that left a real user's `research-wiki/` empty for a week.
+- ❌ N skills each paraphrasing the same 10-line bash snippet. When one drifts, they all drift.
 
 If the same 3+ lines of prose appear in more than two SKILL.md files,
 factor them into a helper.
@@ -145,6 +162,7 @@ When reviewing a new integration proposal, reject any of:
 |---|---|---|---|---|---|---|
 | Submission audits (`max`/`beast`) | `paper/.aris/assurance.txt = submission` | `verify_paper_audits.sh` + 3 audit skills emit JSON | `paper/PROOF_AUDIT.json`, `PAPER_CLAIM_AUDIT.json`, `CITATION_AUDIT.json` + `paper/.aris/audit-verifier-report.json` | Phase 6.0 pre-flight checklist | Rerun the failed audit | `verify_paper_audits.sh` (exit 1 blocks) |
 | Research wiki ingest | `research-wiki/` exists | `research_wiki.py ingest_paper` | `research-wiki/papers/<slug>.md` + `log.md` entry | Step in each paper-reading skill | `research_wiki.py sync --arxiv-ids …` | `verify_wiki_coverage.sh` (diagnostic) |
+| paper-illustration-image2 finalization | `tools/paper_illustration_image2.py preflight --workspace <cwd>` returns `ok=true` | `paper_illustration_image2.py` (`preflight`, `finalize`, `verify`) | `figures/ai_generated/figure_final.png`, `latex_include.tex`, `review_log.json` | Step 0 checklist in `paper-illustration-image2` | `paper_illustration_image2.py finalize --workspace <cwd> --best-image <png>` | `paper_illustration_image2.py verify` (diagnostic, exit 1 on missing artifacts) |
 
 When adding a new cross-skill integration, add a row to the table above
 and confirm all six columns are populated.
