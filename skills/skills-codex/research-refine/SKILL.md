@@ -1,9 +1,20 @@
 ---
 name: "research-refine"
-description: "Turn a vague research direction into a problem-anchored, elegant, frontier-aware, implementation-oriented method plan via iterative GPT-5.6-Sol review. Use when the user says \"refine my approach\", \"\u5e2e\u6211\u7ec6\u5316\u65b9\u6848\", \"decompose this problem\", \"\u6253\u78e8idea\", \"refine research plan\", \"\u7ec6\u5316\u7814\u7a76\u65b9\u6848\", or wants a concrete research method that stays simple, focused, and top-venue ready instead of a vague or overbuilt idea."
+description: "Turn a vague research direction into a problem-anchored, elegant, frontier-aware, implementation-oriented method plan via iterative GPT-6-Astra review. Use when the user says \"refine my approach\", \"\u5e2e\u6211\u7ec6\u5316\u65b9\u6848\", \"decompose this problem\", \"\u6253\u78e8idea\", \"refine research plan\", \"\u7ec6\u5316\u7814\u7a76\u65b9\u6848\", or wants a concrete research method that stays simple, focused, and top-venue ready instead of a vague or overbuilt idea."
 ---
 
 # Research Refine: Problem-Anchored, Elegant, Frontier-Aware Plan Refinement
+
+> **Before each reviewer slot**, follow [Selectable Reviewers](../shared-references/reviewer-backends.md):
+> resolve invocation → `.aris/reviewer.json` → Codex default (fresh native reviewer)
+> with `reviewer_route.py` through the canonical helper resolver, preserving this
+> slot's tier, fresh contexts, source/image inputs and deterministic gates.
+> Codex examples/pins below apply only to `backend=codex`; other routes use their
+> own first-call/reply contract. Save the route and actual returned identity;
+> unavailable selections are `REVIEW_UNAVAILABLE`. Classify acceptance from actual
+> families/completion/scope. Forward invocation reviewer/model/effort overrides
+> to reviewer-bearing children. Generation workers are unchanged.
+
 
 Refine and concretize: **$ARGUMENTS**
 
@@ -22,19 +33,19 @@ Four principles dominate this skill:
 User input (PROBLEM + vague APPROACH)
   -> Phase 0 (Local step): Freeze Problem Anchor
   -> Phase 1 (Local step): Scan grounding papers -> identify technical gap -> choose the sharpest route -> write focused proposal
-  -> Phase 2 (Codex/GPT-5.6-Sol): Review for fidelity, specificity, contribution quality, and frontier leverage
+  -> Phase 2 (Codex/GPT-6-Astra): Review for fidelity, specificity, contribution quality, and frontier leverage
   -> Phase 3 (Local step): Anchor check + simplicity check -> revise method -> rewrite full proposal
   -> Phase 4 (Codex, same agent): Re-evaluate revised proposal
-  -> Repeat Phase 3-4 until OVERALL SCORE >= 9 or MAX_ROUNDS reached
+  -> Repeat Phase 3-4 while a substantive revision remains, up to MAX_ROUNDS
   -> Phase 5: Save full history to refine-logs/
   -> Optional handoff: /experiment-plan for a detailed execution-ready experiment roadmap
 ```
 
 ## Constants
 
-- **REVIEWER_MODEL = `gpt-5.6-sol`** — Reviewer model used via a secondary Codex agent.
+- **REVIEWER_MODEL = `gpt-6-astra`** — Reviewer model used via a secondary Codex agent.
 - **MAX_ROUNDS = 5** — Maximum review-revise rounds.
-- **SCORE_THRESHOLD = 9** — Minimum overall score to stop.
+- **SCORE_THRESHOLD** — Set only when the user requests `threshold: N`. Record scores in every round. Carry an explicit threshold in `REFINE_STATE.json` when saving or resuming the run.
 - **OUTPUT_DIR = `refine-logs/`** — Directory for round files and final report.
 - **MAX_LOCAL_PAPERS = 15** — Maximum local papers/notes to scan for grounding.
 - **MAX_CORE_EXPERIMENTS = 3** — Default cap for core validation blocks inside this skill.
@@ -289,7 +300,9 @@ Use this structure:
 
 ### Phase 2: External Method Review (Round 1)
 
-Send the full proposal to GPT-5.6-Sol for an **elegance-first, frontier-aware, method-first** review. The reviewer should spend most of the critique budget on the method itself, not on expanding the experiment menu.
+Send the full proposal to GPT-6-Astra for an **elegance-first, frontier-aware, method-first** review. The reviewer should spend most of the critique budget on the method itself, not on expanding the experiment menu.
+
+> Resolve this reviewer slot first; the following is the `backend=codex` example.
 
 ```
 spawn_agent:
@@ -357,8 +370,8 @@ spawn_agent:
     - **Verdict**: READY / REVISE / RETHINK
 
     Verdict rule:
-    - READY: overall score >= 9, no meaningful drift, one focused dominant contribution, and no obvious complexity bloat remains
-    - REVISE: the direction is promising but not yet at READY bar
+    - READY: the proposal preserves the Problem Anchor, has one focused dominant contribution, and has no outstanding issue that would change the method, its feasibility, or the validation plan
+    - REVISE: name the specific issue and the decision or revision it calls for
     - RETHINK: the core mechanism or framing is still fundamentally off
 ```
 
@@ -400,7 +413,7 @@ Update `refine-logs/score-history.md`:
 | 1     | X                | X                  | X                    | X                 | X           | X                | X               | X       | REVISE  |
 ```
 
-**STOP CONDITION**: If overall score >= SCORE_THRESHOLD, verdict is READY, and there is no unresolved drift warning, skip to Phase 5.
+**When to finish:** On a READY review with no unresolved drift or substantive issue, go directly to Phase 5. If the user requested a score threshold and the score is below it, record the actual score and the unmet target in the final report; leave the target unmet without requesting another score on the same proposal. While a substantive issue remains, revise even if the score is high. At MAX_ROUNDS, report the latest verdict and outstanding issues.
 
 #### Step 3.2: Revise With an Anchor Check and a Simplicity Check
 
@@ -474,7 +487,9 @@ Save to `refine-logs/round-N-refinement.md`:
 
 ### Phase 4: Re-evaluation (Round 2+)
 
-Send the revised proposal back to GPT-5.6-Sol in the **same agent**:
+Send the revised proposal back to GPT-6-Astra in the **same agent**:
+
+> Resolve this reviewer slot first; the following is the `backend=codex` example.
 
 ```
 send_input:
@@ -503,7 +518,7 @@ send_input:
     - State whether the method is simpler or still overbuilt
     - State whether the frontier leverage is now appropriate or still old-school / forced
     - Focus new critiques on missing mechanism, weak training signal, weak integration point, pseudo-novelty, or unnecessary complexity
-    - Use the same verdict rule: READY only if overall score >= 9 and no blocking issue remains
+    - Apply the first review’s verdict rule. For each remaining issue, identify what would change in the method or validation.
 
     Same output format: 7 scores, overall score, verdict, drift warning, simplification opportunities, modernization opportunities, remaining action items.
 ```
@@ -512,10 +527,7 @@ Save review to `refine-logs/round-N-review.md`.
 
 **Checkpoint:** Update `refine-logs/REFINE_STATE.json` with `{"phase": "review", "round": N, "agent_id": "<saved>", "last_score": <parsed>, "last_verdict": "<parsed>", ...}`.
 
-Then return to Phase 3 until:
-
-- **Overall score >= SCORE_THRESHOLD** and verdict is READY and no unresolved drift
-- or **MAX_ROUNDS reached**
+Apply the same stopping decision in Step 3.1 after each review.
 
 ### Phase 5: Final Report and Logs
 
@@ -624,14 +636,14 @@ If the final verdict is not READY, still write the best current final version he
 <details>
 <summary>Round 1 Review</summary>
 
-[Full verbatim response from GPT-5.6-Sol]
+[Full verbatim response from GPT-6-Astra]
 
 </details>
 
 ...
 
 ## Next Steps
-- If READY: proceed to `/experiment-plan` for a full experiment roadmap, then `/run-experiment`
+- If READY and any user-requested threshold was met: proceed to `/experiment-plan`, then `/run-experiment`. If the threshold alone was missed, report it and leave the handoff pending.
 - If REVISE: manually address the remaining mechanism weaknesses, then re-run `/research-refine`
 - If RETHINK: revisit the core mechanism, possibly with `/idea-creator`
 ```

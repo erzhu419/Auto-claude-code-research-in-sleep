@@ -2,10 +2,21 @@
 name: paper-slides
 description: "Generate conference presentation slides (beamer LaTeX → PDF + editable PPTX) from a compiled paper, with speaker notes and full talk script. Use when user says \"做PPT\", \"做幻灯片\", \"make slides\", \"conference talk\", \"presentation slides\", \"生成slides\", \"写演讲稿\", or wants beamer slides for a conference talk."
 argument-hint: "[paper-directory-or-talk-length]"
-allowed-tools: Bash(*), Read, Write, Edit, Grep, Glob
+allowed-tools: Bash(*), Read, Write, Edit, Grep, Glob, mcp__antigravity__antigravity, mcp__antigravity__antigravity-reply, mcp__grok__grok, mcp__grok__grok-reply, mcp__claude-review__review, mcp__claude-review__review_reply, mcp__claude-review__review_start, mcp__claude-review__review_reply_start, mcp__claude-review__review_status
 ---
 
 # Paper Slides: From Paper to Conference Talk
+
+> **Before each reviewer slot**, follow [Selectable Reviewers](../shared-references/reviewer-backends.md):
+> resolve invocation → `.aris/reviewer.json` → Codex default (fresh native reviewer)
+> with `reviewer_route.py` through the canonical helper resolver, preserving this
+> slot's tier, fresh contexts, source/image inputs and deterministic gates.
+> Codex examples/pins below apply only to `backend=codex`; other routes use their
+> own first-call/reply contract. Save the route and actual returned identity;
+> unavailable selections are `REVIEW_UNAVAILABLE`. Classify acceptance from actual
+> families/completion/scope. Forward invocation reviewer/model/effort overrides
+> to reviewer-bearing children. Generation workers are unchanged.
+
 
 Generate conference presentation slides from: **$ARGUMENTS**
 
@@ -24,7 +35,7 @@ Unlike posters (single page, visual-first), slides tell a **temporal story**: ea
 - **SPEAKER_NOTES = true** — Generate `\note{}` blocks in beamer and corresponding PPTX notes. Set `false` for clean slides without notes.
 - **PAPER_DIR = `paper/`** — Directory containing the compiled paper.
 - **OUTPUT_DIR = `slides/`** — Output directory for all slide files.
-- **REVIEWER_MODEL = `gpt-5.6-sol`** — Model used via Codex MCP for slide review.
+- **REVIEWER_MODEL = `gpt-6-astra`** — Model used via Codex MCP for slide review.
 - **AUTO_PROCEED = false** — At each checkpoint, **always wait for explicit user confirmation**.
 - **COMPILER = `latexmk`** — LaTeX build tool.
 - **ENGINE = `pdflatex`** — LaTeX engine. Use `xelatex` for CJK text.
@@ -316,11 +327,13 @@ If page count differs significantly from outline (>2 slides off), investigate.
 
 ### Phase 5: Codex MCP Review
 
-Send the slide outline + selected LaTeX frames to GPT-5.6-Sol xhigh:
+Send the slide outline + selected LaTeX frames to GPT-6-Astra xhigh:
+
+> Resolve this reviewer slot first; the following is the `backend=codex` example.
 
 ```text
 spawn_agent:
-  model: gpt-5.6-sol
+  model: gpt-6-astra
   reasoning_effort: xhigh
   message: |
     Review this [TALK_TYPE] presentation ([TALK_MINUTES] min) for [VENUE].
@@ -417,7 +430,7 @@ cd slides && python3 generate_pptx.py
 
 ### Phase 8: Full Talk Script
 
-Generate `slides/TALK_SCRIPT.md` — a complete, word-for-word script for the talk.
+Generate `slides/TALK_SCRIPT.md` — a complete, word-for-word script for the talk. Build the narrative around the paper’s results and what this audience needs to understand. Choose Q&A topics accordingly. A theory seminar might ask which step needs an assumption, while a systems group might ask what limits throughput.
 
 This is different from speaker notes (brief reminders). The talk script is a **full manuscript** that can be read aloud or used for practice.
 
@@ -488,29 +501,8 @@ The paper and code are available at the QR code on screen. I'm happy to take que
 
 ## Anticipated Q&A
 
-### Q1: How does this compare to [strongest baseline]?
-**A**: "[Specific comparison with numbers]. Our advantage is particularly clear in [specific scenario], where we see [X%] improvement."
-
-### Q2: What are the main limitations?
-**A**: "[Honest answer]. We see this as [future work direction]."
-
-### Q3: How computationally expensive is this?
-**A**: "[Training/inference cost]. Compared to [baseline], our method requires [comparison]."
-
-### Q4: Does this generalize to [related domain]?
-**A**: "[Answer based on paper's discussion section]."
-
-### Q5: What's the most surprising finding?
-**A**: "[Interesting insight from the experiments]."
-
-### Q6: How sensitive is the method to [hyperparameter/design choice]?
-**A**: "[Reference ablation study if available]."
-
-### Q7: What's the next step for this research?
-**A**: "[Future work from conclusion]."
-
-### Q8: [Domain-specific question]
-**A**: "[Answer]."
+### [A question this audience is likely to ask about the main result]
+**A**: [Answer from the paper. Cite the relevant comparison, figure, or assumption.]
 ```
 
 ### Final Output Summary
@@ -524,7 +516,7 @@ The paper and code are available at the QR code on screen. I'm happy to take que
   ├── main.pdf              # Compiled slides (primary output)
   ├── presentation.pptx     # Editable PowerPoint
   ├── SLIDE_OUTLINE.md      # Slide-by-slide outline
-  ├── SLIDES_REVIEW.md      # GPT-5.6-Sol review feedback
+  ├── SLIDES_REVIEW.md      # GPT-6-Astra review feedback
   ├── speaker_notes.md      # Per-slide speaker notes
   ├── TALK_SCRIPT.md        # Full word-for-word talk script + Q&A
   ├── SLIDES_STATE.json     # State persistence
