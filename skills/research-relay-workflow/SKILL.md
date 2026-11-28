@@ -92,11 +92,18 @@ When Neon dispatches bold implementation, deep exploration, or parallel experime
 4. Because workers start fresh with zero parent chat history, every `brief` MUST pass exact absolute paths (`workflow/ROADMAP.md`, `04_triage_decision.md`, saved web review `.md`, downloaded/extracted attachment files, Codex audit `.md`), owned scope, and verifiable definition of done.
 5. Wait reactively for Carbon worker reports (never poll in a loop), verify diffs/tests, and then apply Decision 2A (Review Router).
 
-## 3. True `while`-Loop Orchestration & UI Rule (NO Fixed-Round Checklists!)
+## 3. True `while`-Loop Orchestration, Zero-Turn Web Wait & Anti-Interrupt Rules
 
-A research campaign is an adaptive **`while should_continue:` loop**, NOT a fixed linear todo list:
+A research campaign is a self-propelled **`while should_continue:` loop**, NOT a fixed linear todo list:
 - **NEVER** create a hardcoded fixed-round `update_steps` checklist (e.g. "Step 1: Round 1, Step 2: Round 2, Step 3: Done") while an active loop is running.
 - Use `update_focus` to reflect the live active step (e.g. `"Carbon swarm implementing ablation"`, `"Codex surgical fix for leakage bug"`, `"Waiting for ChatGPT 6 Pro review"`).
+- **Auto-Commit & Auto-Push Authorized by Default**: The user has explicitly pre-authorized automatic `git commit` & `git push` before web review handoffs (`auto_push: true`). Stage ONLY scoped changes for the active project (NEVER commit secrets, giant binary dumps, or frozen unrelated directories such as Paper 1).
+- **Zero-Turn-Burn Wait for ChatGPT `6 Pro` / Gemini Web (CRITICAL)**: NEVER spin `web_relay_poll(wait_seconds=20)` 60+ times in a loop during a 20–25 min Pro run (wastes context/turns and risks turn-limit stops!). Right after `web_relay_send` returns `job_id`, launch **ONE** background `run_command` (`WaitMsBeforeAsync=5000`, `NotificationTimeoutSeconds=1850`) and **END THE TURN (call no more tools)**:
+  ```bash
+  wsl -d Ubuntu-22.04 -- python3 /home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/mcp-servers/web-md-relay/relay_cli.py poll <job_id> --wait --exit-on-human
+  ```
+  Antigravity sleeps at **ZERO LLM turns** and automatically wakes Neon when `done` (exit 0) or `waiting_human` (exit 2)!
+- **Anti-Polite-Stop Rule (Keep Self-Propelled!)**: After `loop_controller.py record-round` returns `should_continue == true` (and NO genuine pause gate triggered: `strategic_fork`, `ping_pong`, `remind_after_rounds > 4`, `all_profiles_downgraded`, `waiting_human`, or `pause_before_large_experiment`), **NEVER stop to politely summarize and ask "Should I continue to the next round?"** Immediately call `next-round` and launch the next step's Carbon `/swarm` worker, Codex surgical fix, or Web `6 Pro` review in the SAME turn so execution never stalls!
 - **Atomic Round Boundary & >4-Round Human Reminder**: Even when human intervention triggers (`ping_pong`, `strategic_fork`, `pause_each_round`, or exceeding `--remind-after-rounds 4` continuous rounds without convergence), finish recording the current round cleanly before pausing so the user can `stop` (`loop_controller.py stop`) or `resume` (`loop_controller.py resume`).
 
 ## 4. Legacy / Existing Conversation CLI Compatibility

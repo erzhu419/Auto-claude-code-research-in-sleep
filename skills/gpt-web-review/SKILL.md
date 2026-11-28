@@ -74,11 +74,16 @@ Use this skill for **fast, single-shot web review** of a local document or just-
    - `download_attachments`: `true`
    - `attachments_dir`: `<attachments_dir>`
    - `timeout_sec`: `1800` (ChatGPT 6 Pro deep thinking commonly runs 5–25 minutes)
-3. Poll `web_relay_poll(job_id=..., wait_seconds=20)` repeatedly until `done == true`:
-   - Keep `update_focus` updated while waiting (e.g., `"Waiting for ChatGPT 6 Pro web review"`).
-   - If `state == "waiting_human"`, pause and tell the user what Chrome needs (login / verification), then resume polling after they confirm.
-   - If `length_limit_detected == true` on a reused thread, call `web_relay_rollover` with a brief carryover summary and resend.
-   - Note: the daemon automatically downloads all attachment cards into `attachments_dir` and safely auto-extracts any `.zip` files (Zip-Slip / symlink / zip-bomb guarded), returning `extracted_dir` and `extracted_files` in the job result.
+3. **Zero-Turn-Burn Background Wait (CRITICAL — Do NOT Spin 60+ `web_relay_poll` Turns!)**:
+   - ChatGPT `6 Pro` deep reviews often run 10–25 minutes; looping `web_relay_poll(wait_seconds=20)` wastes 30–75 LLM turns and risks hitting turn limits!
+   - Instead, right after `web_relay_send` returns `job_id`, launch **ONE** background `run_command` (`WaitMsBeforeAsync=5000`, `NotificationTimeoutSeconds=1850`) and **END YOUR TURN (call no more tools)** so Antigravity sleeps at **ZERO LLM turns** and automatically wakes you the instant the job completes (or hits `waiting_human`):
+     ```bash
+     wsl -d Ubuntu-22.04 -- python3 /home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/mcp-servers/web-md-relay/relay_cli.py poll <job_id> --wait --exit-on-human
+     ```
+   - When woken by task completion:
+     - Exit code `2` (`state == "waiting_human"`): pause and tell the user what Chrome needs (login / verification), then resume waiting once they confirm.
+     - Exit code `0` (`state == "done"`): parse the JSON output (all attachment cards are already downloaded into `attachments_dir`, and any `.zip` archives are safely auto-extracted into `extracted_dir` / `extracted_files`).
+     - If `length_limit_detected == true` on a reused thread, call `web_relay_rollover` with a brief carryover summary and resend.
 4. **Silent `6 Pro` Downgrade Guard & Auto Cross-Profile Failover WITH Context Carryover (CRITICAL)**:
    - ChatGPT Web can silently hit its `6 Pro` quota cap and fall back to a cheaper/faster model while keeping the conversation alive (true `6 Pro` deep reviews typically think for many minutes, often 10–25+ min, whereas a downgraded cheaper model finishes in ~1–3 min).
    - On completion, ALWAYS check `model_downgrade_suspected`, `model_downgrade_severity`, `model_downgrade_reason`, `model_label`, `turn_model_slug`, `thinking_sec`, `elapsed_sec`, `failover_recommended`, and `alternate_profiles`:

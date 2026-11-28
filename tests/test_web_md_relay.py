@@ -1410,6 +1410,39 @@ def test_cross_profile_downgrade_failover_cooldown_and_project_url_safety(
     asyncio.run(scenario())
 
 
+def test_relay_cli_exit_on_human_and_auto_push_default(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """Verify relay_cli._wait_loop(..., exit_on_human=True) wakes immediately (code 2) on waiting_human, and CODE_LOOP_DEFAULTS enables auto_push."""
+    import loop_controller
+    import relay_cli
+
+    assert loop_controller.CODE_LOOP_DEFAULTS["steps"]["handoff_and_push"]["auto_push"] is True
+
+    calls = {"n": 0}
+
+    def fake_api(method: str, path: str, **kw: Any) -> dict[str, Any]:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {"job_id": "j_wh", "state": "generating", "done": False, "elapsed_sec": 5.0}
+        return {
+            "job_id": "j_wh",
+            "state": "waiting_human",
+            "done": False,
+            "waiting_reason": "Please complete login in Chrome",
+            "elapsed_sec": 12.0,
+        }
+
+    monkeypatch.setattr(relay_cli.client_lib, "api_request", fake_api)
+    rc = relay_cli._wait_loop(
+        {"job_id": "j_wh", "state": "queued", "done": False, "elapsed_sec": 0.1},
+        wait_all=True,
+        exit_on_human=True,
+    )
+    assert rc == 2
+    out = json.loads(capsys.readouterr().out)
+    assert out["state"] == "waiting_human"
+
+
+
 
 
 

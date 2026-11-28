@@ -64,11 +64,14 @@ def cmd_bind(args: argparse.Namespace) -> int:
     return 0
 
 
-def _wait_loop(job: dict, wait_all: bool) -> int:
+def _wait_loop(job: dict, wait_all: bool, *, exit_on_human: bool = False) -> int:
     job_id = job["job_id"]
     if not wait_all or job.get("done"):
         _print(job)
         return 0 if job.get("state") in {"done", "queued", "dispatching", "sending", "generating", "waiting_human"} else 1
+    if exit_on_human and job.get("state") == "waiting_human":
+        _print(job)
+        return 2
     last_state = None
     while not job.get("done"):
         st = job.get("state")
@@ -83,10 +86,16 @@ def _wait_loop(job: dict, wait_all: bool) -> int:
                 )
             sys.stderr.flush()
             last_state = st
+        if exit_on_human and st == "waiting_human":
+            _print(job)
+            return 2
         job = client_lib.api_request(
             "GET", f"/api/jobs/{job_id}", query={"wait_seconds": 20}, timeout=35.0
         )
         if job.get("state") == "waiting_human" and not job.get("done"):
+            if exit_on_human:
+                _print(job)
+                return 2
             time.sleep(3.0)
     _print(job)
     return 0 if job.get("state") == "done" else 1
@@ -115,7 +124,7 @@ def cmd_send(args: argparse.Namespace) -> int:
     }
     payload = {k: v for k, v in payload.items() if v is not None}
     job = client_lib.api_request("POST", "/api/send", payload=payload, timeout=45.0)
-    return _wait_loop(job, wait_all=args.wait)
+    return _wait_loop(job, wait_all=args.wait, exit_on_human=bool(getattr(args, "exit_on_human", False)))
 
 
 def cmd_read_last(args: argparse.Namespace) -> int:
@@ -143,7 +152,7 @@ def cmd_poll(args: argparse.Namespace) -> int:
         query={"wait_seconds": args.wait_seconds},
         timeout=args.wait_seconds + 15.0,
     )
-    return _wait_loop(job, wait_all=args.wait)
+    return _wait_loop(job, wait_all=args.wait, exit_on_human=bool(getattr(args, "exit_on_human", False)))
 
 
 def cmd_probe(args: argparse.Namespace) -> int:
@@ -254,6 +263,7 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--attachments-dir", help="Target directory for downloaded attachments")
     sp.add_argument("--wait-seconds", type=float, default=0.0)
     sp.add_argument("--wait", "-w", action="store_true", help="Block until completion")
+    sp.add_argument("--exit-on-human", action="store_true", help="Exit immediately (code 2) if Chrome enters waiting_human")
     sp.set_defaults(func=cmd_send)
 
     sp = sub.add_parser("read-last", help="Extract the latest reply from an open tab to .md")
@@ -271,6 +281,7 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("job_id")
     sp.add_argument("--wait-seconds", type=float, default=20.0)
     sp.add_argument("--wait", "-w", action="store_true", help="Block until completion")
+    sp.add_argument("--exit-on-human", action="store_true", help="Exit immediately (code 2) if Chrome enters waiting_human")
     sp.set_defaults(func=cmd_poll)
 
     sp = sub.add_parser("probe", help="Inspect structural DOM selectors on a target tab")

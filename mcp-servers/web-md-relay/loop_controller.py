@@ -79,7 +79,7 @@ CODE_LOOP_DEFAULTS: dict[str, Any] = {
             "channel": "antigravity",
             "model": "Neon",
             "effort": "xhigh",
-            "auto_push": False,
+            "auto_push": True,
             "enabled": True,
         },
         "web_audit": {
@@ -1284,6 +1284,8 @@ def cmd_configure(args: argparse.Namespace) -> int:
             routing_cfg["backup_auto_redeem"]["min_expected_demand_windows"] = float(args.backup_min_demand)
         if args.auto_push:
             base["steps"]["handoff_and_push"]["auto_push"] = True
+        if getattr(args, "no_auto_push", False):
+            base["steps"]["handoff_and_push"]["auto_push"] = False
         base["steps"]["web_audit"]["alias"] = chosen_alias
         if args.relay_mode:
             base["steps"]["web_audit"]["relay_mode"] = args.relay_mode
@@ -1944,6 +1946,7 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--relay-mode", choices=["auto_relay", "manual_review"])
     sp.add_argument("--no-web", action="store_true")
     sp.add_argument("--auto-push", action="store_true")
+    sp.add_argument("--no-auto-push", action="store_true")
     sp.add_argument("--target-venue")
     sp.add_argument("--anchor", action="append")
     sp.add_argument("--max-rounds", type=int)
