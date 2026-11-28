@@ -15,11 +15,10 @@ description: >-
 
 ## 1. Three-Tier Architecture (Canonical Role Split)
 
-1. **Main Process / Breakthrough Builder — Antigravity App (Gemini 4 Carbon / Neon)**:
-   - Drives bold ideas, roadmap architecture, code/experiment implementation (**Carbon**),
-     and analysis / paper writing / push / triage / rollover briefs (**Neon**).
-   - **Final Decision Authority**: Never blindly obey conservative GPT scope-cuts; Gemini
-     owns final triage decisions (while fixing every verified concrete defect).
+1. **Main Process / Breakthrough Builder — Antigravity App (Gemini 4 Neon Coordinator + Carbon Swarm Workers)**:
+   - **Neon (Coordinator)**: Drives bold ideas, roadmap architecture, analysis / paper writing / push / triage / rollover briefs, Tier-1 Codex & Tier-2 Web orchestration, and dispatches deep research / implementation / experiments to **Carbon** via **`swarm`**.
+   - **Carbon (Swarm Workers, Code Loop)**: Explicitly spawned by Neon via `swarm` (`model=<Carbon>`) for deep codebase investigation, code implementation, and bounded parallel experiments.
+   - **Final Decision Authority**: Never blindly obey conservative GPT scope-cuts; Neon owns final triage decisions (while fixing every verified concrete defect).
 2. **Tier-1 Local Rigor Gate (Every Step in Code Loop; DISABLED in Paper Loop) — Codex MCP / CLI (`gpt-6.2-sol` or `gpt-6.2-astra`, `xhigh`/`ultra`)**:
    - Runs strictly inside the **exact same WSL project directory** (`cwd`).
    - Guards against Gemini carelessness, shortcuts, data/eval leakage, and mismatched numerical ledgers.
@@ -106,8 +105,13 @@ Loop continuously (`while should_continue:`):
    ```
    Always read `00_round_prompt_injection.md` — it embeds `workflow/ROADMAP.md` north-star alignment, mandatory Previous-Issue Resolution Checklist, and Dual-Model Convergence fields.
 2. **Execute Complete Round Body**:
-   - **Code Loop (`code`)**: Neon Triage & Plan -> Carbon implement & bounded parallel experiments -> Tier-1 Codex `read-only` audit (auto-routed across isolated `~/.codex-accounts/*`) -> Neon summary/process `.md` handoff + push -> Tier-2 `<project>-code-gpt` (`6 Pro` max, `download_attachments=true`, auto-rollover if maxed; `web-md-relay` saves BOTH full web reply Markdown `03_web_diagnosis.md` AND every attachment, **automatically extracting all `.zip` bundles into `attachments/<stem>_extracted/` with SHA256 verification** -> Neon ingests `03_web_diagnosis.md` + all attachments/unzipped files + `02_codex_audit.md` and dispatches implementation/experiments to Carbon).
-   - **Paper Loop (`paper`, NO Codex)**: Neon manuscript handoff -> `<project>-paper-gemini` (`Neon` max, `download_attachments=true`; saves full reply `03_web_review.md` + auto-extracts any `.zip` attachments into `attachments/<stem>_extracted/`) -> Neon cross-checks all reply & attachment claims against local data/code, applies cohesive revisions ("牵一发动全身"), strips AI/code-agent tone, logs `04_revision_log.md`.
+   - **Code Loop (`code`)**: Neon Triage & Plan -> **Neon dispatches implementation & bounded parallel experiments to Carbon via `swarm`** -> Tier-1 Codex `read-only` audit (auto-routed across isolated `~/.codex-accounts/*`) -> Neon summary/process `.md` handoff + push -> Tier-2 `<project>-code-gpt` (`6 Pro` max, `download_attachments=true`, auto-rollover if maxed; `web-md-relay` saves BOTH full web reply Markdown `03_web_diagnosis.md` AND every attachment, **automatically extracting all `.zip` bundles into `attachments/<stem>_extracted/` with SHA256 verification** -> Neon ingests `03_web_diagnosis.md` + all attachments/unzipped files + `02_codex_audit.md`, writes `04_triage_decision.md`, and dispatches the next round's deep research / implementation / experiments to Carbon via `swarm`).
+   - **Swarm Dispatch Protocol (Code Loop — Neon Coordinator -> Carbon Workers)**:
+     1. Run `swarm(action="models", all=true)` once to discover the exact **Carbon** model name accepted by `swarm`.
+     2. Name the swarm with `swarm(action="title", title="<project> Code Loop")` (and load `swarm_pane` if inside an active `/swarm` session).
+     3. Spawn Carbon worker(s) with `swarm(action="add", name="carbon-<task>", model="<Carbon>", workspace="inherit" | "share", brief="...")` — use `workspace="inherit"` for read-only deep investigation or a single writer, and `workspace="share"` when running multiple Carbon authors/experimenters in parallel (ALWAYS land/merge `share` edits back into the main workspace BEFORE `swarm(action="kill", ...)`).
+     4. Because workers start fresh, every `brief` MUST pass exact absolute paths (`04_triage_decision.md`, `03_web_diagnosis.md`, downloaded/extracted attachment files, `02_codex_audit.md`, `workflow/ROADMAP.md`), owned scope, and verifiable done criteria. Wait reactively for Carbon's report (never poll), verify diffs/tests, then run Tier-1 Codex -> Tier-2 Web.
+   - **Paper Loop (`paper`, NO Codex, NO Carbon swarm)**: Neon manuscript handoff -> `<project>-paper-gemini` (`Neon` max, `download_attachments=true`; saves full reply `03_web_review.md` + auto-extracts any `.zip` attachments into `attachments/<stem>_extracted/`) -> Neon cross-checks all reply & attachment claims against local data/code, applies cohesive revisions ("牵一发动全身"), strips AI/code-agent tone, logs `04_revision_log.md`.
    - **Human-in-the-loop boundary**: Keep cycling automatically without interrupting for account switching or routine quota handling; pause for the user ONLY after finishing a full round when a true research decision arises (strategic fork, ping-pong disagreement, roadmap pivot, budget exhaustion, or final convergence sign-off).
 3. **Record Round & Evaluate Convergence Gate**:
    ```bash

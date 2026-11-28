@@ -83,7 +83,18 @@ Use this skill for **fast, single-shot web review** of a local document or just-
    - **Balanced Gemini Triage** (do not blindly obey overly conservative GPT cuts):
      - **Recommended to Adopt** (concrete bugs, real logic/math/method flaws);
      - **Debatable / Hold Back** (points where GPT is overly conservative or misreads project intent);
-     - **Ready Next Step** (concrete edit plan ready to apply once the user approves).
+     - **Ready Next Step** (concrete edit / deep-research plan ready to dispatch).
+
+### Step 5 — `/swarm` Dispatch to Carbon Workers (After Triage, When Research/Edits Are Needed)
+
+- **Neon ALWAYS completes Step 4 triage first** — never waste a worker merely to summarize GPT-6 Pro's reply.
+- Once the user confirms moving forward with deep codebase investigation or implementation (or if the user already invoked `/swarm` / explicitly asked to hand off the review findings to Carbon), dispatch to **Carbon** via the `swarm` tool:
+  1. Call `swarm(action="models", all=true)` to resolve the exact **Carbon** model name accepted by `swarm`.
+  2. Call `swarm(action="title", title="<project> Web Review Dispatch")` (and if running inside an active `/swarm` session, load `swarm_pane` before adding workers).
+  3. Spawn Carbon worker(s) via `swarm(action="add", name="carbon-<task>", model="<Carbon>", workspace="inherit" | "share", brief="...")`:
+     - Use `workspace="inherit"` for read-only deep investigation or a single writer; use `workspace="share"` when multiple Carbon workers edit/build in parallel (land/merge their edits back into the main workspace BEFORE `swarm(action="kill", ...)`).
+     - Because workers start fresh, `brief` MUST include: exact paths to `output_md` and all downloaded/extracted attachment files, Neon's triage decision (what to adopt vs reject), owned scope, and clear done criteria.
+  4. Wait reactively for Carbon's report (do not poll), verify results, and summarize the outcome for the user.
 
 ## CLI Fallback (Old Conversations Without `web-md-relay` MCP Loaded)
 
