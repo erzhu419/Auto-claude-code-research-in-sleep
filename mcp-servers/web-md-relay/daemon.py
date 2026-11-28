@@ -724,14 +724,22 @@ class RelayHub:
                 if c.client_id == want_cid:
                     return c
 
-        # 4. Site affinity (prefer healthy non-cooled profiles for want_site first!)
+        # 4. Site affinity (prefer healthy non-cooled profiles AND least in-flight jobs for load-balanced concurrency!)
         if want_site:
-            def _site_score(c: ExtClient) -> tuple[int, int, int, int, float]:
+            in_flight_by_client: dict[str, int] = {}
+            for j in self.jobs.values():
+                if j.state not in {"done", "error", "cancelled"} and (j.site or "").lower() == str(want_site).lower():
+                    cid = j.client_id or self._job_clients.get(j.job_id)
+                    if cid:
+                        in_flight_by_client[cid] = in_flight_by_client.get(cid, 0) + 1
+
+            def _site_score(c: ExtClient) -> tuple[int, int, int, int, int, float]:
                 site_tabs = [t for t in c.tabs if t.get("site") == want_site]
                 has_site = 1 if site_tabs else 0
                 non_cooled = 1 if (not prefer_non_cooled or self.get_profile_cooldown(c.client_id, want_site) is None) else 0
+                busy = in_flight_by_client.get(c.client_id, 0)
                 specific = sum(1 for t in site_tabs if is_specific_conversation_url(t.get("url")))
-                return (has_site, non_cooled, specific, len(site_tabs), c.last_seen)
+                return (has_site, non_cooled, -busy, specific, len(site_tabs), c.last_seen)
 
             ranked = sorted(pool, key=_site_score, reverse=True)
             if _site_score(ranked[0])[0] > 0:
@@ -815,12 +823,16 @@ class RelayHub:
             job._event = asyncio.Event()
 
     def _lock_key(self, target: dict[str, Any]) -> str:
+        # Lock by exact conversation/tab identity so different workflows run 100% in parallel,
+        # while two requests targeting the SAME conversation/tab serialize safely!
+        raw_url = (target.get("thread_url") or "").split("?")[0].split("#")[0].rstrip("/")
+        if raw_url and is_specific_conversation_url(raw_url):
+            return f"url:{raw_url.lower()}"
+        if target.get("tab_id") is not None:
+            cid = target.get("client_id") or ""
+            return f"tab:{cid}:{target['tab_id']}"
         if target.get("alias"):
             return f"alias:{target['alias']}"
-        if target.get("tab_id") is not None:
-            return f"tab:{target['tab_id']}"
-        if target.get("thread_url"):
-            return f"url:{target['thread_url'].split('?')[0]}"
         return f"site:{target.get('site', 'chatgpt')}"
 
     def _get_lock(self, key: str) -> asyncio.Lock:

@@ -607,12 +607,17 @@ async function resolveTargetTab(target) {
     };
   }
 
-  // 4. Match open chat tab by site (skip utility pages like /library)
+  // 4. Match open chat tab by site (skip utility pages like /library and skip tabs busy with another active job!)
   if (target.site) {
+    const busyTabIds = new Set();
+    for (const ctx of activeJobs.values()) {
+      if (ctx && ctx.tabId != null) busyTabIds.add(ctx.tabId);
+    }
     const sameSite = tabs.filter((t) => t.site === target.site && !isNonChatUtilityUrl(t.url));
-    if (sameSite.length) {
-      const bg = sameSite.find((t) => !t.active);
-      return bg || sameSite[0];
+    const idleSameSite = sameSite.filter((t) => !busyTabIds.has(t.tab_id));
+    if (idleSameSite.length) {
+      const bg = idleSameSite.find((t) => !t.active);
+      return bg || idleSameSite[0];
     }
     if (target.open_new_tab && SITE_HOME[target.site]) {
       const created = await chrome.tabs.create({ url: SITE_HOME[target.site], active: false });
@@ -624,6 +629,10 @@ async function resolveTargetTab(target) {
         url: ready.url || SITE_HOME[target.site],
         title: ready.title || "",
       };
+    }
+    if (sameSite.length) {
+      const bg = sameSite.find((t) => !t.active);
+      return bg || sameSite[0];
     }
   }
 

@@ -1442,6 +1442,102 @@ def test_relay_cli_exit_on_human_and_auto_push_default(monkeypatch: pytest.Monke
     assert out["state"] == "waiting_human"
 
 
+def test_parallel_multi_workflow_chatgpt_load_balancing_and_per_conversation_locks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify multiple concurrent workflows run in parallel on distinct threads AND load-balance across online ChatGPT Chrome profiles."""
+    monkeypatch.setattr(daemon, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(daemon, "JOBS_DIR", tmp_path / "state" / "jobs")
+    monkeypatch.setattr(daemon, "BINDINGS_FILE", tmp_path / "state" / "bindings.json")
+    monkeypatch.setattr(daemon, "PROFILE_COOLDOWNS_FILE", tmp_path / "state" / "profile_cooldowns.json")
+    monkeypatch.setattr(daemon, "PID_FILE", tmp_path / "state" / "daemon.pid")
+    daemon.ensure_state_dir()
+
+    token = "conc-tok"
+    hub = daemon.RelayHub(token=token)
+    server = daemon.RelayServer(hub=hub, host="127.0.0.1", port=0)
+
+    async def scenario() -> None:
+        await server.start()
+        r1, w1, _ = await ws_connect("127.0.0.1", server.port, f"/ws?token={token}")
+        r2, w2, _ = await ws_connect("127.0.0.1", server.port, f"/ws?token={token}")
+
+        await ws_send_masked_text(w1, json.dumps({
+            "type": "hello", "profile_id": "prof-gmail", "version": "1.0.0",
+            "tabs": [
+                {"tab_id": 10, "window_id": 1, "site": "chatgpt", "url": "https://chatgpt.com/c/kg1"},
+                {"tab_id": 11, "window_id": 1, "site": "chatgpt", "url": "https://chatgpt.com/c/other"},
+            ],
+        }))
+        await ws_recv_server_text(r1)
+
+        await ws_send_masked_text(w2, json.dumps({
+            "type": "hello", "profile_id": "prof-me", "version": "1.0.0",
+            "tabs": [
+                {"tab_id": 20, "window_id": 2, "site": "chatgpt", "url": "https://chatgpt.com/c/hegel1"},
+            ],
+        }))
+        await ws_recv_server_text(r2)
+
+        # 1. Distinct conversations MUST produce distinct lock keys (parallel execution!),
+        #    while two different aliases pointing to the SAME conversation URL share ONE lock!
+        k_kg = hub._lock_key({"alias": "kg-gpt", "site": "chatgpt", "thread_url": "https://chatgpt.com/c/kg1"})
+        k_hegel = hub._lock_key({"alias": "hegel-gpt", "site": "chatgpt", "thread_url": "https://chatgpt.com/c/hegel1"})
+        k_kg_dup = hub._lock_key({"alias": "kg-alt", "site": "chatgpt", "thread_url": "https://chatgpt.com/c/kg1?ref=1"})
+        assert k_kg != k_hegel
+        assert k_kg == k_kg_dup
+
+        # 2. When prof-gmail already has an in-flight ChatGPT job, a second workflow requesting
+        #    a new ChatGPT thread MUST automatically load-balance onto idle prof-me!
+        hub.jobs["inflight_kg"] = daemon.RelayJob(
+            job_id="inflight_kg", kind="send", state="generating",
+            created_at=time.time(), updated_at=time.time(),
+            target={"alias": "kg-gpt", "site": "chatgpt", "tab_id": 10},
+            prompt="p", mode="auto", attachment_paths=[],
+            output_md=str(tmp_path / "kg.md"), timeout_sec=1800.0, stable_sec=6.0,
+            site="chatgpt", tab_id=10, client_id="prof-gmail",
+            thread_url="https://chatgpt.com/c/kg1",
+        )
+        picked = hub._pick_client(site="chatgpt")
+        assert picked.client_id == "prof-me"
+
+        # 3. Submit TWO concurrent jobs (one on prof-gmail/kg1, one on prof-me/hegel1) and verify BOTH dispatch simultaneously!
+        hub.jobs.clear()
+        hub._upsert_binding("kg-gpt", site="chatgpt", tab_id=10, thread_url="https://chatgpt.com/c/kg1", model_label="6 Pro", client_id="prof-gmail")
+        hub._upsert_binding("hegel-gpt", site="chatgpt", tab_id=20, thread_url="https://chatgpt.com/c/hegel1", model_label="6 Pro", client_id="prof-me")
+
+        j1 = await hub.submit_job({"alias": "kg-gpt", "prompt": "audit kg", "output_md": str(tmp_path / "kg_out.md")})
+        j2 = await hub.submit_job({"alias": "hegel-gpt", "prompt": "audit hegel", "output_md": str(tmp_path / "hegel_out.md")})
+
+        # Both profiles receive run_job concurrently without waiting for the other to complete!
+        m1 = await asyncio.wait_for(ws_recv_server_text(r1), timeout=3.0)
+        m2 = await asyncio.wait_for(ws_recv_server_text(r2), timeout=3.0)
+        assert m1["type"] == "run_job" and m1["job_id"] == j1.job_id
+        assert m2["type"] == "run_job" and m2["job_id"] == j2.job_id
+
+        # Complete both in reverse order (j2 finishes first, j1 second)
+        await ws_send_masked_text(w2, json.dumps({
+            "type": "job_event", "job_id": j2.job_id, "event": "completed",
+            "site": "chatgpt", "tab_id": 20, "thread_url": "https://chatgpt.com/c/hegel1",
+            "model_label": "6 Pro", "markdown": "Hegel OK",
+        }))
+        await ws_send_masked_text(w1, json.dumps({
+            "type": "job_event", "job_id": j1.job_id, "event": "completed",
+            "site": "chatgpt", "tab_id": 10, "thread_url": "https://chatgpt.com/c/kg1",
+            "model_label": "6 Pro", "markdown": "KG OK",
+        }))
+        done2 = await hub.wait_job(j2.job_id, wait_seconds=5.0)
+        done1 = await hub.wait_job(j1.job_id, wait_seconds=5.0)
+        assert done1.state == "done" and (tmp_path / "kg_out.md").read_text(encoding="utf-8").strip() == "KG OK"
+        assert done2.state == "done" and (tmp_path / "hegel_out.md").read_text(encoding="utf-8").strip() == "Hegel OK"
+
+        w1.close(); w2.close()
+        await server.stop()
+
+    asyncio.run(scenario())
+
+
+
 
 
 
