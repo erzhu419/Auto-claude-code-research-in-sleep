@@ -354,7 +354,7 @@ def test_r1_02_r1_07_dual_window_recovery_unknown_voucher_and_independent_b(tmp_
 
     # R1-02: Peer blocked ONLY by secondary window resetting in 1h (primary 40%, 48h) -> earliest recovery = 1h < 24h -> BLOCK Trigger A!
     snaps_sec_1h = [
-        _snap("a1", used_pct=99.0, resets_in_hours=120.0, voucher_exp_hours=[48.0]),
+        _snap("a1", used_pct=99.0, resets_in_hours=120.0, voucher_exp_hours=[200.0]),
         _snap("peer_sec_1h", used_pct=40.0, resets_in_hours=48.0, secondary_used_pct=100.0, secondary_resets_in_hours=1.0),
     ]
     dec_sec, _ = router.evaluate_backup_auto_redeem(
@@ -1323,3 +1323,56 @@ def test_unified_wsl_shim_no_recursion_and_ephemeral_micro_cost(tmp_path: Path, 
     assert p_eph.is_ephemeral is True
     assert p_eph.job_size == "micro"
     assert router.JOB_SIZE_COSTS["micro"] == 0.005
+
+
+def test_pool_wide_5day_zero_pct_auto_redeem_and_workspace_revoke_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """5-day (120h) expiring voucher auto-redeems earliest voucher at 0% remaining across unified pool, while explicit workspace revokes stay blocked."""
+    pool = tmp_path / "pool"
+    _make_fake_pool(pool, ["a1", "a2"])
+    policy = router.BackupAutoRedeemPolicy(enabled=True)  # default rescue_imminent_voucher_hours=120.0, min_used=97.0
+
+    # 1. a1 at 99% (0% usable left) with vouchers expiring in 72h (<=5d) & 200h, natural reset 120h >= 36h,
+    #    even while a2 still has 80% free -> MUST pick a1's EARLIEST expiring voucher (72h)!
+    dec, _ = router.evaluate_backup_auto_redeem(
+        [
+            _snap("a1", used_pct=99.0, resets_in_hours=120.0, voucher_exp_hours=[72.0, 200.0]),
+            _snap("a2", used_pct=20.0, resets_in_hours=150.0, voucher_exp_hours=[200.0]),
+        ],
+        policy=policy, expected_demand_windows=1.0, now=T0, accounts_root=pool,
+    )
+    assert dec is not None
+    assert dec.trigger == "IMMINENT_VOUCHER_DEATH_RESCUE"
+    assert dec.alias == "a1"
+    assert dec.voucher.id == "v_a1_0"
+
+    # 2. Not drained (90% used), or voucher >5d (150h), or natural reset <36h (20h) -> MUST NOT trigger B!
+    for snaps_no in (
+        [_snap("a1", used_pct=90.0, resets_in_hours=120.0, voucher_exp_hours=[72.0]), _snap("a2", used_pct=20.0, resets_in_hours=150.0)],
+        [_snap("a1", used_pct=99.0, resets_in_hours=120.0, voucher_exp_hours=[150.0]), _snap("a2", used_pct=20.0, resets_in_hours=150.0)],
+        [_snap("a1", used_pct=99.0, resets_in_hours=20.0, voucher_exp_hours=[72.0]), _snap("a2", used_pct=20.0, resets_in_hours=150.0)],
+    ):
+        d_no, _ = router.evaluate_backup_auto_redeem(
+            snaps_no, policy=policy, expected_demand_windows=1.0, now=T0, accounts_root=pool,
+        )
+        assert d_no is None
+
+    # 3. Pool-wide persistent policy authorizes arbitrary workspace (e.g. Hegel) even >48h later,
+    #    while an explicitly revoked workspace STILL stays blocked!
+    hegel_ws = tmp_path / "hegel_project"
+    stopped_ws = tmp_path / "stopped_project"
+    hegel_ws.mkdir(); stopped_ws.mkdir()
+
+    entry = router.set_pool_auto_redeem_policy(pool, enabled=True, rescue_imminent_voucher_hours=120.0)
+    assert entry["authorized"] is True and entry["persistent"] is True
+    router.revoke_loop_context(stopped_ws, accounts_root=pool, reason="stopped_by_user")
+
+    ctx_hegel = router.read_active_loop_context(accounts_root=pool, cwd=hegel_ws, now=time.time() + 48 * HOUR)
+    assert ctx_hegel is not None and ctx_hegel["authorized"] is True
+    assert ctx_hegel["backup_auto_redeem"]["rescue_imminent_voucher_hours"] == 120.0
+    assert router.read_active_loop_context(accounts_root=pool, cwd=stopped_ws) is None
+
+    # Disabling pool-wide policy immediately revokes hegel_ws too
+    router.set_pool_auto_redeem_policy(pool, enabled=False)
+    assert router.read_active_loop_context(accounts_root=pool, cwd=hegel_ws) is None

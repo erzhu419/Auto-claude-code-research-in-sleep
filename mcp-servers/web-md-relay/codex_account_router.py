@@ -51,6 +51,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 ACCOUNTS_ROOT_DEFAULT = Path.home() / ".codex-accounts"
+POOL_WILDCARD_KEY = "*"
 CACHE_TTL_DEFAULT_SEC = 60.0
 RESERVATION_TTL_DEFAULT_SEC = 7200.0
 CREDITS_GUARD_USED_PCT = 97.0
@@ -407,8 +408,8 @@ class BackupAutoRedeemPolicy:
     min_all_natural_reset_hours: float = 24.0
     min_candidate_natural_reset_hours: float = 36.0
     min_expected_demand_windows: float = 0.25
-    min_used_pct_for_redeem: float = 95.0
-    rescue_imminent_voucher_hours: float = 2.0
+    min_used_pct_for_redeem: float = 97.0
+    rescue_imminent_voucher_hours: float = 120.0
     cooldown_hours: float = 6.0
 
     @classmethod
@@ -420,8 +421,8 @@ class BackupAutoRedeemPolicy:
             min_all_natural_reset_hours=float(data.get("min_all_natural_reset_hours", 24.0)),
             min_candidate_natural_reset_hours=float(data.get("min_candidate_natural_reset_hours", 36.0)),
             min_expected_demand_windows=float(data.get("min_expected_demand_windows", 0.25)),
-            min_used_pct_for_redeem=float(data.get("min_used_pct_for_redeem", 95.0)),
-            rescue_imminent_voucher_hours=float(data.get("rescue_imminent_voucher_hours", 2.0)),
+            min_used_pct_for_redeem=float(data.get("min_used_pct_for_redeem", 97.0)),
+            rescue_imminent_voucher_hours=float(data.get("rescue_imminent_voucher_hours", 120.0)),
             cooldown_hours=float(data.get("cooldown_hours", 6.0)),
         )
 
@@ -1357,6 +1358,62 @@ def _has_closer_project_boundary(ancestor: Path, child: Path) -> bool:
     return False
 
 
+def set_pool_auto_redeem_policy(
+    accounts_root: Optional[Path] = None,
+    *,
+    enabled: bool = True,
+    rescue_imminent_voucher_hours: float = 120.0,
+    min_used_pct_for_redeem: float = 97.0,
+    min_candidate_natural_reset_hours: float = 36.0,
+    min_all_natural_reset_hours: float = 24.0,
+    min_expected_demand_windows: float = 0.25,
+    expected_demand_windows: float = 1.0,
+    cooldown_hours: float = 6.0,
+) -> Dict[str, Any]:
+    """Persist or revoke pool-wide bound auto-redeem authorization (`*`) under contexts.lock.
+
+    Explicit per-workspace revocations (completed/paused/stopped_by_user/disabled) ALWAYS take
+    precedence over the pool-wide default for that workspace.
+    """
+    root = accounts_root or get_accounts_root()
+    with contexts_lock(root):
+        doc = _load_loop_contexts_unlocked(root)
+        new_epoch = int(doc.get("epoch") or 0) + 1
+        doc["epoch"] = new_epoch
+        entry: Dict[str, Any] = {
+            "scope": "pool_wide",
+            "project_root": POOL_WILDCARD_KEY,
+            "wsl_project_root": POOL_WILDCARD_KEY,
+            "persistent": True,
+            "authorized": bool(enabled),
+            "status": "active" if enabled else "disabled",
+            "routing_mode": "auto" if enabled else "off",
+            "expected_demand_windows": float(expected_demand_windows) if enabled else 0.0,
+            "backup_auto_redeem": {
+                "enabled": bool(enabled),
+                "min_all_natural_reset_hours": float(min_all_natural_reset_hours),
+                "min_candidate_natural_reset_hours": float(min_candidate_natural_reset_hours),
+                "min_expected_demand_windows": float(min_expected_demand_windows),
+                "min_used_pct_for_redeem": float(min_used_pct_for_redeem),
+                "rescue_imminent_voucher_hours": float(rescue_imminent_voucher_hours),
+                "cooldown_hours": float(cooldown_hours),
+            },
+            "auth_epoch": new_epoch,
+            "updated_at": time.time(),
+        }
+        doc["workspaces"][POOL_WILDCARD_KEY] = entry
+        _atomic_write_json(_loop_contexts_path(root), doc)
+        return entry
+
+
+def get_pool_auto_redeem_policy(accounts_root: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    root = accounts_root or get_accounts_root()
+    with contexts_lock(root):
+        doc = _load_loop_contexts_unlocked(root)
+        entry = (doc.get("workspaces") or {}).get(POOL_WILDCARD_KEY)
+        return dict(entry) if isinstance(entry, dict) else None
+
+
 def _match_workspace_context_unlocked(
     doc: Dict[str, Any],
     cwd: str | Path,
@@ -1372,7 +1429,7 @@ def _match_workspace_context_unlocked(
     matched_key: Optional[str] = None
     matched_entry: Optional[Dict[str, Any]] = None
     for ws_key, entry in workspaces.items():
-        if not isinstance(entry, dict):
+        if ws_key == POOL_WILDCARD_KEY or not isinstance(entry, dict):
             continue
         canon_ws = canonical_workspace(ws_key)
         try:
@@ -1385,18 +1442,37 @@ def _match_workspace_context_unlocked(
             matched_key = canon_ws
             matched_entry = entry
 
-    if matched_key is None or matched_entry is None:
-        return None
-    if matched_key != canon_cwd and _has_closer_project_boundary(Path(matched_key), cwd_path):
-        return None
-    if not matched_entry.get("authorized"):
-        return None
-    if matched_entry.get("status") not in ("active", "running"):
-        return None
-    updated = float(matched_entry.get("updated_at") or 0.0)
-    if (t_now - updated) > max_age_hours * 3600.0:
-        return None
-    return matched_entry
+    # Respect closer nested git/workflow boundary (never inherit parent project's context)
+    if matched_key is not None and matched_key != canon_cwd and _has_closer_project_boundary(Path(matched_key), cwd_path):
+        matched_key = None
+        matched_entry = None
+
+    if matched_key is not None and matched_entry is not None:
+        # Specific workspace entry ALWAYS takes precedence (explicit revocation cannot be bypassed by `*`)
+        if not matched_entry.get("authorized"):
+            return None
+        if matched_entry.get("status") not in ("active", "running"):
+            return None
+        if not matched_entry.get("persistent"):
+            updated = float(matched_entry.get("updated_at") or 0.0)
+            if (t_now - updated) > max_age_hours * 3600.0:
+                return None
+        return matched_entry
+
+    # Fallback to explicit pool-wide policy (`*`) if enabled
+    pool_entry = workspaces.get(POOL_WILDCARD_KEY)
+    if isinstance(pool_entry, dict):
+        if not pool_entry.get("authorized"):
+            return None
+        if pool_entry.get("status") not in ("active", "running"):
+            return None
+        if not pool_entry.get("persistent"):
+            updated = float(pool_entry.get("updated_at") or 0.0)
+            if (t_now - updated) > max_age_hours * 3600.0:
+                return None
+        return pool_entry
+
+    return None
 
 
 def read_active_loop_context(
@@ -1714,12 +1790,16 @@ def evaluate_backup_auto_redeem(
         if snap.primary_used_pct is None or not _is_finite_number(snap.primary_used_pct):
             return None
         used = float(snap.primary_used_pct)
-        if used < policy.min_used_pct_for_redeem:
+        # Account must be genuinely drained (at/above min_used_pct_for_redeem, or ordinary_usage_allowed=False with >=50% used)
+        is_drained = (used >= policy.min_used_pct_for_redeem) or (
+            snap.ordinary_usage_allowed is False and used >= MANUAL_REDEEM_MIN_USED_PCT
+        )
+        if not is_drained:
             return None
         cand_reset_hrs = _valid_primary_reset_hours(snap)
         if cand_reset_hrs is None or cand_reset_hrs < policy.min_candidate_natural_reset_hours:
             return None
-        # Strict explicit future voucher expiry required for automatic redemption (R1-02)
+        # Strict explicit future voucher expiry required for automatic redemption (R1-02); sorted earliest-first!
         avail = _auto_eligible_vouchers(snap, t_now)
         if not avail:
             return None
@@ -2946,8 +3026,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_pick.add_argument("--expected-demand", type=float, default=0.5)
     p_pick.add_argument("--min-reset-hours", type=float, default=24.0)
     p_pick.add_argument("--min-candidate-reset-hours", type=float, default=36.0)
-    p_pick.add_argument("--rescue-imminent-hours", type=float, default=2.0)
+    p_pick.add_argument("--rescue-imminent-hours", type=float, default=120.0)
     p_pick.add_argument("--json", action="store_true", dest="as_json")
+
+    p_pp = sub.add_parser("pool-policy", help="Enable, disable, or inspect pool-wide auto-redeem policy for all unified WSL tasks")
+    p_pp.add_argument("action", choices=["enable", "disable", "status"])
+    p_pp.add_argument("--rescue-hours", type=float, default=120.0, help="Auto-redeem earliest voucher expiring within N hours when account reaches 0%% free (default 120h = 5 days)")
+    p_pp.add_argument("--min-used-pct", type=float, default=97.0, help="Minimum usedPercent before auto-redeem (default 97%% = 0%% free-guard remaining)")
+    p_pp.add_argument("--min-candidate-reset-hours", type=float, default=36.0)
+    p_pp.add_argument("--min-all-reset-hours", type=float, default=24.0)
+    p_pp.add_argument("--cooldown-hours", type=float, default=6.0)
+    p_pp.add_argument("--expected-demand", type=float, default=1.0)
 
     p_run = sub.add_parser("run", help="Run codex via unified fail-closed routed wrapper")
     p_run.add_argument("--size", choices=list(JOB_SIZE_COSTS), default=None)
@@ -2976,6 +3065,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     args = parser.parse_args(argv)
     root = get_accounts_root(args.accounts_root)
+
+    if args.cmd == "pool-policy":
+        if args.action == "status":
+            cur = get_pool_auto_redeem_policy(root)
+            print(json.dumps({"ok": True, "pool_policy": cur}, indent=2, ensure_ascii=False))
+            return 0
+        if args.action == "disable":
+            res = set_pool_auto_redeem_policy(root, enabled=False)
+            print(json.dumps({"ok": True, "pool_policy": res}, indent=2, ensure_ascii=False))
+            return 0
+        res = set_pool_auto_redeem_policy(
+            root,
+            enabled=True,
+            rescue_imminent_voucher_hours=float(args.rescue_hours),
+            min_used_pct_for_redeem=float(args.min_used_pct),
+            min_candidate_natural_reset_hours=float(args.min_candidate_reset_hours),
+            min_all_natural_reset_hours=float(args.min_all_reset_hours),
+            cooldown_hours=float(args.cooldown_hours),
+            expected_demand_windows=float(args.expected_demand),
+        )
+        print(json.dumps({"ok": True, "pool_policy": res}, indent=2, ensure_ascii=False))
+        return 0
 
     if args.cmd == "sync-config":
         res = sync_configs(
