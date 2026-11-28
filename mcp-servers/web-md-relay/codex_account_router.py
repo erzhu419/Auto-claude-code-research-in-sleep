@@ -64,6 +64,7 @@ VOUCHER_HORIZON_DAYS = 14.0
 VOUCHER_URGENCY_WEIGHT = 1.5
 
 JOB_SIZE_COSTS: Dict[str, float] = {
+    "micro": 0.005,
     "light": 0.02,
     "medium": 0.06,
     "heavy": 0.15,
@@ -195,16 +196,39 @@ def threads_lock(accounts_root: Path) -> contextlib.AbstractContextManager[None]
     return file_lock(_locks_dir(accounts_root) / "threads.lock")
 
 
+def _is_routed_wrapper_bin(path: Path) -> bool:
+    """Return True if path IS or wraps codex_routed_bin.py (prevents self-recursion when wrapping ~/.local/bin/codex)."""
+    try:
+        real = Path(os.path.realpath(str(path)))
+        if real.name == "codex_routed_bin.py":
+            return True
+        if real.is_file() and real.stat().st_size <= 8192:
+            head = real.read_text(encoding="utf-8", errors="ignore")
+            if "codex_routed_bin.py" in head:
+                return True
+    except OSError:
+        return False
+    return False
+
+
 def resolve_real_codex_bin() -> str:
     env_bin = os.environ.get("CODEX_REAL_BIN")
-    if env_bin and os.path.isfile(env_bin):
+    if env_bin and os.path.isfile(env_bin) and not _is_routed_wrapper_bin(Path(env_bin)):
         return env_bin
+    local_real = Path.home() / ".local" / "bin" / "codex-real"
+    if local_real.is_file() and not _is_routed_wrapper_bin(local_real):
+        return str(local_real)
     local_bin = Path.home() / ".local" / "bin" / "codex"
-    if local_bin.is_file():
+    if local_bin.is_file() and not _is_routed_wrapper_bin(local_bin):
         return str(local_bin)
     found = shutil.which("codex")
-    if found and Path(found).name != "codex_routed_bin.py":
+    if found and not _is_routed_wrapper_bin(Path(found)):
         return found
+    nvm_root = Path.home() / ".nvm" / "versions" / "node"
+    if nvm_root.is_dir():
+        for cand in sorted(nvm_root.glob("*/bin/codex"), reverse=True):
+            if cand.is_file() and not _is_routed_wrapper_bin(cand):
+                return str(cand)
     return "codex"
 
 
@@ -370,6 +394,7 @@ class ParsedCodexArgv:
     kind: str  # passthrough | exec_new | resume | fork | interactive | unknown_subcmd
     thread_id: Optional[str] = None
     is_last: bool = False
+    is_ephemeral: bool = False
     effective_cwd: Optional[str] = None
     reasoning_effort: Optional[str] = None
     job_size: str = "medium"
@@ -565,10 +590,15 @@ def parse_codex_argv(argv: Sequence[str]) -> ParsedCodexArgv:
                 subcommand="review",
             )
         after_ddash = False
+        is_ephemeral = False
         while i < len(args):
             tok = args[i]
             if not after_ddash and tok in ("-h", "--help"):
                 return ParsedCodexArgv(kind="passthrough", subcommand="exec_help")
+            if not after_ddash and tok == "--ephemeral":
+                is_ephemeral = True
+                i += 1
+                continue
             if not after_ddash and tok == "--":
                 after_ddash = True
                 i += 1
@@ -598,12 +628,16 @@ def parse_codex_argv(argv: Sequence[str]) -> ParsedCodexArgv:
                     )
             break
 
-        # Scan remaining flags for -C / -c effort without scanning prompt text
+        # Scan remaining flags for -C / -c effort / --ephemeral without scanning prompt text
         j = i
         while j < len(args):
             tok = args[j]
             if tok == "--":
                 break
+            if tok == "--ephemeral":
+                is_ephemeral = True
+                j += 1
+                continue
             if tok.startswith("-") and tok != "-":
                 opt_name = tok.split("=", 1)[0]
                 has_eq = "=" in tok
@@ -619,11 +653,13 @@ def parse_codex_argv(argv: Sequence[str]) -> ParsedCodexArgv:
                     continue
             j += 1
 
+        eff_job_size = "micro" if is_ephemeral else effort_to_job_size(effort)
         return ParsedCodexArgv(
             kind="exec_new",
+            is_ephemeral=is_ephemeral,
             effective_cwd=effective_cwd,
             reasoning_effort=effort,
-            job_size=effort_to_job_size(effort),
+            job_size=eff_job_size,
             subcommand="exec",
         )
 

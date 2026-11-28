@@ -1297,3 +1297,29 @@ def test_sanitize_config_and_bridge_env(tmp_path: Path):
 
     env_off = bridge.build_upstream_env(base_env={"CODEX_ROUTER_DISABLED": "1"}, accounts_root=tmp_path)
     assert "CODEX_BIN" not in env_off
+
+
+def test_unified_wsl_shim_no_recursion_and_ephemeral_micro_cost(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Unified ~/.local/bin/codex shim must never recurse into itself, and --ephemeral uses micro reservation cost."""
+    fake_home = tmp_path / "home"
+    bin_dir = fake_home / ".local" / "bin"
+    bin_dir.mkdir(parents=True)
+    real_bin = bin_dir / "codex-real"
+    real_bin.write_text("#!/bin/sh\necho real\n", encoding="utf-8")
+    shim_bin = bin_dir / "codex"
+    shim_bin.write_text("#!/bin/sh\nexec python3 /path/codex_routed_bin.py \"$@\"\n", encoding="utf-8")
+
+    monkeypatch.delenv("CODEX_REAL_BIN", raising=False)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    assert router._is_routed_wrapper_bin(shim_bin) is True
+    assert router._is_routed_wrapper_bin(real_bin) is False
+    assert router.resolve_real_codex_bin() == str(real_bin)
+
+    p_eph = router.parse_codex_argv([
+        "-a", "never", "exec", "--sandbox", "read-only", "--ephemeral", "--json",
+        "-c", 'model_reasoning_effort="medium"', "--model", "gpt-6.2-sol", "-",
+    ])
+    assert p_eph.kind == "exec_new"
+    assert p_eph.is_ephemeral is True
+    assert p_eph.job_size == "micro"
+    assert router.JOB_SIZE_COSTS["micro"] == 0.005

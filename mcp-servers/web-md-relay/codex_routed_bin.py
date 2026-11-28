@@ -344,10 +344,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         env["CODEX_HOME"] = codex_home
 
     capture_spec = None
-    if action == "routed" and parsed.kind in ("exec_new", "fork") and alias and codex_home:
+    if action == "routed" and parsed.kind in ("exec_new", "fork") and (not parsed.is_ephemeral) and alias and codex_home:
         eff_ws = parsed.effective_cwd or os.getcwd()
         capture_spec = (alias, codex_home, email, eff_ws, root)
 
+    rc = 1
     try:
         rc, _ = run_supervised_codex(
             [real_codex, *args],
@@ -358,7 +359,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     finally:
         if res_id:
             router.release_reservation(root, res_id)
-        if action == "routed" and alias:
+        if action == "routed" and alias and ((not parsed.is_ephemeral) or rc != 0):
             router.invalidate_cache(root, alias)
 
 
