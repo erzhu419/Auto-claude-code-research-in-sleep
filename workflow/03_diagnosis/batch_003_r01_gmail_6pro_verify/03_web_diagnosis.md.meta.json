@@ -1,0 +1,78 @@
+{
+  "job_id": "b96f5de812714687",
+  "kind": "send",
+  "site": "chatgpt",
+  "tab_id": 1622377232,
+  "thread_url": "https://chatgpt.com/c/6b0a822f-d97c-83ee-8fd9-cc2c7f4beb68",
+  "model_label": "6 Pro",
+  "thread_limit_reached": false,
+  "suggested_new_thread_url": "https://chatgpt.com/",
+  "target": {
+    "alias": "Auto-claude-code-research-in-sleep-code-gpt",
+    "site": "chatgpt",
+    "tab_id": 1622377232,
+    "thread_url": "https://chatgpt.com/",
+    "open_new_tab": false
+  },
+  "delivery_mode": "attach:file_input",
+  "attachment_paths": [
+    "/home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/workflow/03_diagnosis/batch_003_r01_gmail_6pro_verify/01_handoff.md",
+    "/home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/workflow/03_diagnosis/batch_003_r01_gmail_6pro_verify/02_codex_audit.md"
+  ],
+  "downloaded_attachments": [
+    {
+      "name": "r01_gmail_6pro_verdict.md",
+      "path": "/home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/workflow/03_diagnosis/batch_003_r01_gmail_6pro_verify/attachments/r01_gmail_6pro_verdict.md",
+      "size_bytes": 29759,
+      "mime": "text/markdown"
+    },
+    {
+      "name": "02_codex_audit.md",
+      "path": "/home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/workflow/03_diagnosis/batch_003_r01_gmail_6pro_verify/attachments/02_codex_audit.md",
+      "size_bytes": 15159,
+      "mime": "application/octet-stream"
+    },
+    {
+      "name": "01_handoff(1).md",
+      "path": "/home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/workflow/03_diagnosis/batch_003_r01_gmail_6pro_verify/attachments/01_handoff(1).md",
+      "size_bytes": 6596,
+      "mime": "application/octet-stream"
+    }
+  ],
+  "output_md": "/home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/workflow/03_diagnosis/batch_003_r01_gmail_6pro_verify/03_web_diagnosis.md",
+  "response_chars": 4753,
+  "duration_sec": 515.7,
+  "captured_at": "2026-11-28T15:35:17+0800",
+  "thoughts_chars": 10,
+  "download_debug": [
+    {
+      "summary": {
+        "clicked": 3,
+        "directCount": 0,
+        "hookedCount": 3,
+        "interceptedCount": 0
+      }
+    },
+    {
+      "source": "anchor_hook",
+      "url": "blob://https://chatgpt.com/53c68faa-d0e9-4d10-95a2-597d779a90d3",
+      "attempts": [
+        "tab(include):ok:29759B"
+      ]
+    },
+    {
+      "source": "anchor_hook",
+      "url": "blob://https://chatgpt.com/88abf5b2-e205-40f9-91e1-000ce8d848d2",
+      "attempts": [
+        "tab(include):ok:15159B"
+      ]
+    },
+    {
+      "source": "anchor_hook",
+      "url": "blob://https://chatgpt.com/b948a169-ae7d-4121-890b-a7081259ae27",
+      "attempts": [
+        "tab(include):ok:6596B"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+# Batch 003 / Round 1 — Gemini Neon Triage Decision & Carbon Dispatch Brief
+
+- **Date**: 2026-11-28
+- **Audited Code Revision (`C_r1`)**: `f9787a5b356d67876e540c07d3ac65a1d96a5ed1`
+- **Tier-1 Codex Audit (`erzhu419-gmail`, thread `01a22103-5b04-7661-b93c-1c3261aa3a77`)**: `02_codex_audit.md` (`15,159 B`, SHA256 `c454b2147f51db76a9e652f612e883a75ad281c137475ceb3359bd1c433adf43`) → `needs_targeted_fix`
+- **Tier-2 ChatGPT `6 Pro` Max Audit (`erzhu419@gmail.com`, `https://chatgpt.com/c/6b0a822f-d97c-83ee-8fd9-cc2c7f4beb68`)**:
+  - Full Web Reply Markdown: `03_web_diagnosis.md` (`10,115 B`, `model_label: "6 Pro"`, elapsed `515.7s`)
+  - Downloaded Attachment: `attachments/r01_gmail_6pro_verdict.md` (`29,759 B`, SHA256 `cc5f2a7786f64ca83ce5c3b799bff42dab19efcbfb299ec68f43ac42e4a012e5` — **VERIFIED BIT-FOR-BIT**)
+  - Verdict: `needs_targeted_fix` (Frozen 21-item checklist: **19 open = 11 P0 + 8 P1**, **2 closed = R1-07, R1-13**)
+
+## 1. Strategic Arbitration Adopted (Neon PI Decision)
+1. **97% Guard (`R1-02`)**: Keep 97% strictly as normal-job admission/switch budget guard; decouple Trigger A auto-redeem eligibility (`ordinaryUsageAllowed=false` or consistent `100%`, rejecting `98%+true`, `NaN`, or `None/null` eligibility).
+2. **Issue Ledger (`R1-05`)**: Reject `--p0-count` / `--p1-count` mismatches atomically without generating anonymous placeholder IDs; preserve round as unrecorded until explicit issue IDs are supplied.
+3. **Convergence Cadence & C/E Split**: Keep global default `min_rounds_for_completion=1`, set Batch 003 to `min_rounds=2`. Freeze Round 2 code fixes into Code Commit `C`, run full writable pytest + JS behavioral tests + one live `6 Pro` flowback smoke against `C`, then seal reports/logs/ledger into Evidence Commit `E` (zero code changes `C -> E`).
+4. **Pipeline Zip Auto-Extraction (User Requirement — Already Implemented)**: Added Zip-Slip/symlink/zip-bomb-guarded automatic `.zip` extraction into `daemon.py`, recursive attachment SHA256 collection in `loop_controller.py`, `SKILL.md` workflow rules, and unit test `test_zip_attachment_auto_extraction_and_zip_slip_guard` (`PASSED`).
+
+## 2. Frozen Round 2 Dispatch Plan for Antigravity Carbon (19 Open Items)
+- **P0 — Transactions, Eligibility & Auth (6)**: `R1-01` (persistent cross-restart same-voucher dedupe), `R1-02` (decoupled 97% guard vs Trigger A + NaN/null rejection), `R1-03` (monotonic `workspace_gen` across `--reset`), `R1-06` (protocol-checked handshake + `result+error` -> `UNKNOWN`), `R1-16` (strict schema validation on `consume_tx.json` + no `--force` bypass over `SENT`/`UNKNOWN`, explicit reconcile command), `R1-17` (hold `pool.lock -> contexts.lock` through final auth check + `SENT` fsync; document commitment-point contract accurately).
+- **P0 — Isolation, Thread Affinity & Reservation (3)**: `R1-04` (`codex_wsl_bridge` injects fail-closed wrapper whenever `CODEX_ACCOUNTS_ROOT` is set and clears inherited `CODEX_HOME`), `R1-09` (`--last --all` global multi-home ambiguity fail-closed), `R1-11` (enforce capacity on `reserve_for_alias` & `force_alias` + generation check & reservation commit inside same critical section).
+- **P0 — Ledger & Round CAS (2)**: `R1-05` (strict ledger-derived counts, reject mismatched `--p0-count`/`--p1-count`), `R1-15` (`record-round` CAS on `loop_id`/`state_version`/`workspace_gen` + include `sha256_asserted` in replay signature).
+- **P1 — CLI, Concurrency Evidence, Signals, MILP, Evidence & New Features (8)**: `R1-08` (`review --help` / `exec review --help` passthrough), `R1-10` (capture writable 100-pair OS barrier run evidence bound to `C`), `R1-12` (process-group liveness `SIGKILL` escalation after leader exit + bridge exits when child exits even with open stdin), `R1-14` (MILP treats `ordinary_usage_allowed is None` as 0 capacity), `R1-18` (same-version evidence manifest binding `C`, test log/exit code, issue closure map, dual verdicts, SHA256 assertions), `N01` (`while-loop` `disagreement_status` parsing, rollback dangling failed round for `resume`, serialized/tokenized `stop` vs worker start), `N02` (`content.js` strip `(...)` on rollover + fail on unresponsive slider + real Node JS behavioral tests), `N03` (`background.js` `source_tab_id` exact `windowId` + explicit failure when source tab missing + real Node JS behavioral test).

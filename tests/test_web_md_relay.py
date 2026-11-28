@@ -571,6 +571,72 @@ def test_attachment_download_collection_and_cleanup(tmp_path: Path, monkeypatch:
     assert {x["name"] for x in meta["downloaded_attachments"]} == {"00_FULL_AUDIT_ZH.md", "silent_mem.md"}
 
 
+def test_zip_attachment_auto_extraction_and_zip_slip_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify .zip attachments auto-extract safely into attachments/<stem>_extracted/ while blocking Zip-Slip."""
+    import io
+    import zipfile
+
+    monkeypatch.setattr(daemon, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(daemon, "JOBS_DIR", tmp_path / "state" / "jobs")
+    monkeypatch.setattr(daemon, "BINDINGS_FILE", tmp_path / "state" / "bindings.json")
+    daemon.ensure_state_dir()
+
+    hub = daemon.RelayHub(token="tok")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("report/verdict.md", "# Verdict\nAll good.\n")
+        zf.writestr("metrics.json", '{"score": 0.99}\n')
+        zf.writestr("../../escape_evil.txt", "SHOULD NOT BE WRITTEN OUTSIDE")
+        zf.writestr("/abs/evil.txt", "SHOULD NOT BE WRITTEN")
+    zip_bytes = buf.getvalue()
+
+    out_md = tmp_path / "project" / "workflow" / "03_diagnosis" / "batch_001_zip" / "03_web_diagnosis.md"
+    att_dir = out_md.parent / "attachments"
+    job = daemon.RelayJob(
+        job_id="job_zip",
+        kind="send",
+        state="generating",
+        created_at=time.time(),
+        updated_at=time.time(),
+        target={"alias": "hegel"},
+        prompt="",
+        mode="attach",
+        attachment_paths=[],
+        output_md=str(out_md),
+        timeout_sec=300,
+        stable_sec=5,
+        download_attachments=True,
+        attachments_dir=str(att_dir),
+        site="chatgpt",
+    )
+    hub._write_output_files(
+        job,
+        "Main web reply text with zip bundle",
+        None,
+        [
+            {
+                "filename": "audit_bundle.zip",
+                "contentBase64": base64.b64encode(zip_bytes).decode("ascii"),
+                "fileSize": len(zip_bytes),
+                "mime": "application/zip",
+            }
+        ],
+    )
+    meta = json.loads(out_md.with_suffix(".md.meta.json").read_text(encoding="utf-8"))
+    att = meta["downloaded_attachments"][0]
+    assert att["name"] == "audit_bundle.zip"
+    assert att["sha256"] == hashlib.sha256(zip_bytes).hexdigest()
+    ex_dir = Path(att["extract_dir"])
+    assert ex_dir.is_dir()
+    assert (ex_dir / "report" / "verdict.md").read_text(encoding="utf-8").startswith("# Verdict")
+    assert (ex_dir / "metrics.json").read_text(encoding="utf-8").strip() == '{"score": 0.99}'
+    assert {f["relpath"] for f in att["extracted_files"]} == {"report/verdict.md", "metrics.json"}
+    assert all(len(f["sha256"]) == 64 for f in att["extracted_files"])
+    assert len(att["extract_skipped"]) == 2
+    assert not (tmp_path / "escape_evil.txt").exists()
+    assert not (out_md.parent / "escape_evil.txt").exists()
+
+
 def test_codex_wsl_bridge_rewrite_and_workflow_init(tmp_path: Path) -> None:
     """Verify UNC cwd rewriting in codex_wsl_bridge and batch auto-increment in workflow_init."""
     import codex_wsl_bridge

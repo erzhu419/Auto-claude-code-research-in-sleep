@@ -1677,9 +1677,15 @@ def cmd_run_cycle(args: argparse.Namespace) -> int:
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return wr.returncode
         att_digests = []
-        for f in sorted(att_dir.iterdir()):
+        for f in sorted(att_dir.rglob("*")):
             if f.is_file() and f.stat().st_size > 0:
-                att_digests.append({"path": str(f), "name": f.name, "size_bytes": f.stat().st_size, "sha256": compute_file_sha256(f)})
+                att_digests.append({
+                    "path": str(f),
+                    "relpath": str(f.relative_to(att_dir)),
+                    "name": f.name,
+                    "size_bytes": f.stat().st_size,
+                    "sha256": compute_file_sha256(f),
+                })
         result["attachments"] = att_digests
 
     print(json.dumps(result, ensure_ascii=False, indent=2))

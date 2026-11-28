@@ -26,12 +26,14 @@ import re
 import secrets
 import shutil
 import signal
+import stat
 import struct
 import sys
 import tempfile
 import time
 import urllib.parse
 import uuid
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -1034,6 +1036,131 @@ class RelayHub:
             job.finished_at = time.time()
             self._notify_job(job)
 
+    @staticmethod
+    def _file_sha256(path: Path) -> str:
+        h = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    @staticmethod
+    def _safe_extract_zip(
+        zip_path: Path,
+        extract_root: Path,
+        *,
+        max_files: int = 200,
+        max_total_bytes: int = 100 * 1024 * 1024,
+    ) -> dict[str, Any]:
+        """Safely auto-extract a .zip attachment with Zip-Slip, symlink, and zip-bomb guards."""
+        extract_root.mkdir(parents=True, exist_ok=True)
+        root_real = os.path.realpath(str(extract_root))
+        extracted: list[dict[str, Any]] = []
+        skipped: list[dict[str, str]] = []
+        total_written = 0
+
+        try:
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                for info in zf.infolist():
+                    raw_name = info.filename or ""
+                    if not raw_name or info.is_dir():
+                        continue
+                    # Reject symlinks inside zip archives
+                    mode = (info.external_attr >> 16) & 0o170000
+                    if mode == stat.S_IFLNK:
+                        skipped.append({"member": raw_name, "reason": "symlink_blocked"})
+                        continue
+                    # Normalize separators & reject absolute / traversal paths (Zip-Slip guard)
+                    norm_posix = raw_name.replace("\\", "/")
+                    parts = [p for p in norm_posix.split("/") if p not in ("", ".")]
+                    if (
+                        norm_posix.startswith("/")
+                        or re.match(r"^[A-Za-z]:", norm_posix)
+                        or not parts
+                        or any(p == ".." for p in parts)
+                    ):
+                        skipped.append({"member": raw_name, "reason": "path_traversal_blocked"})
+                        continue
+                    if len(extracted) >= max_files:
+                        skipped.append({"member": raw_name, "reason": f"max_files_exceeded({max_files})"})
+                        continue
+                    dest = extract_root.joinpath(*parts)
+                    dest_real = os.path.realpath(str(dest))
+                    try:
+                        if os.path.commonpath([root_real, dest_real]) != root_real or dest_real == root_real:
+                            skipped.append({"member": raw_name, "reason": "escape_root_blocked"})
+                            continue
+                    except ValueError:
+                        skipped.append({"member": raw_name, "reason": "escape_root_blocked"})
+                        continue
+
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    h = hashlib.sha256()
+                    written = 0
+                    overflow = False
+                    fd, tmp = tempfile.mkstemp(prefix=".unzip-", suffix=".tmp", dir=dest.parent)
+                    try:
+                        with zf.open(info, "r") as src_fh, os.fdopen(fd, "wb") as dst_fh:
+                            while True:
+                                chunk = src_fh.read(65536)
+                                if not chunk:
+                                    break
+                                if total_written + written + len(chunk) > max_total_bytes:
+                                    overflow = True
+                                    break
+                                dst_fh.write(chunk)
+                                h.update(chunk)
+                                written += len(chunk)
+                        if overflow:
+                            os.unlink(tmp)
+                            skipped.append({"member": raw_name, "reason": f"max_total_bytes_exceeded({max_total_bytes})"})
+                            continue
+                        os.replace(tmp, dest)
+                    finally:
+                        if os.path.exists(tmp):
+                            os.unlink(tmp)
+                    total_written += written
+                    extracted.append({
+                        "relpath": "/".join(parts),
+                        "name": dest.name,
+                        "path": str(dest),
+                        "size_bytes": written,
+                        "sha256": h.hexdigest(),
+                    })
+        except zipfile.BadZipFile as exc:
+            return {
+                "extract_dir": str(extract_root),
+                "extracted_files": [],
+                "skipped": [{"member": zip_path.name, "reason": f"bad_zip: {exc}"}],
+            }
+
+        return {
+            "extract_dir": str(extract_root),
+            "extracted_files": extracted,
+            "skipped": skipped,
+        }
+
+    def _finalize_attachment_entry(self, target: Path, dest_dir: Path, mime: str) -> dict[str, Any]:
+        entry: dict[str, Any] = {
+            "name": target.name,
+            "path": str(target),
+            "size_bytes": target.stat().st_size,
+            "sha256": self._file_sha256(target),
+            "mime": mime,
+        }
+        if target.suffix.lower() == ".zip" or (target.stat().st_size >= 22 and zipfile.is_zipfile(target)):
+            extract_dir = dest_dir / f"{target.stem}_extracted"
+            idx = 1
+            while extract_dir.exists():
+                extract_dir = dest_dir / f"{target.stem}_extracted_{idx}"
+                idx += 1
+            uz = self._safe_extract_zip(target, extract_dir)
+            entry["extract_dir"] = uz["extract_dir"]
+            entry["extracted_files"] = uz["extracted_files"]
+            if uz["skipped"]:
+                entry["extract_skipped"] = uz["skipped"]
+        return entry
+
     def _collect_downloaded_attachments(
         self, job: RelayJob, out_path: Path, downloaded_files: list[dict[str, Any]]
     ) -> list[dict[str, Any]]:
@@ -1069,14 +1196,7 @@ class RelayHub:
                 finally:
                     if os.path.exists(tmp):
                         os.unlink(tmp)
-                collected.append(
-                    {
-                        "name": target.name,
-                        "path": str(target),
-                        "size_bytes": len(raw_bytes),
-                        "mime": item.get("mime") or "",
-                    }
-                )
+                collected.append(self._finalize_attachment_entry(target, dest_dir, item.get("mime") or ""))
                 continue
 
             # 2) Fallback: move staged file from Chrome Downloads
@@ -1101,14 +1221,7 @@ class RelayHub:
             if src.parent.name == job.job_id and src.parent.parent.name == "aris-relay":
                 staging_dirs.add(src.parent)
             shutil.move(str(src), str(target))
-            collected.append(
-                {
-                    "name": target.name,
-                    "path": str(target),
-                    "size_bytes": target.stat().st_size,
-                    "mime": item.get("mime") or "",
-                }
-            )
+            collected.append(self._finalize_attachment_entry(target, dest_dir, item.get("mime") or ""))
         # Clean up empty staging folders inside Windows Downloads/aris-relay/
         for sdir in staging_dirs:
             try:
