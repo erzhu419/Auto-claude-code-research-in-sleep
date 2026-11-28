@@ -70,6 +70,7 @@ JOB_SIZE_COSTS: Dict[str, float] = {
     "medium": 0.06,
     "heavy": 0.15,
 }
+ACCOUNT_SWITCH_QUIET_WINDOW_DEFAULT_SEC = 180.0  # 3 min zero-Codex quiet gap before rotating away from active account
 
 SENSITIVE_CONFIG_RE = re.compile(
     r"^\s*[A-Za-z0-9_.-]*(?:api_key|token|secret|password|bearer)[A-Za-z0-9_.-]*\s*=",
@@ -1063,6 +1064,44 @@ def _reservations_path(accounts_root: Path) -> Path:
     return get_state_dir(accounts_root) / "reservations.json"
 
 
+def _active_account_path(accounts_root: Path) -> Path:
+    return get_state_dir(accounts_root) / "active_account.json"
+
+
+def _get_quiet_switch_window_sec() -> float:
+    raw = os.environ.get("CODEX_ROUTER_QUIET_SWITCH_SEC", "").strip()
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    return ACCOUNT_SWITCH_QUIET_WINDOW_DEFAULT_SEC
+
+
+def _read_active_account_unlocked(accounts_root: Path) -> Dict[str, Any]:
+    raw = _read_json(_active_account_path(accounts_root), {})
+    return raw if isinstance(raw, dict) else {}
+
+
+def _touch_active_account_unlocked(
+    accounts_root: Path,
+    alias: str,
+    *,
+    now: Optional[float] = None,
+    only_if_matches: bool = False,
+) -> None:
+    t_now = time.time() if now is None else float(now)
+    cur = _read_active_account_unlocked(accounts_root)
+    if only_if_matches and cur.get("alias") and cur.get("alias") != alias:
+        return
+    rec = {
+        "alias": alias,
+        "last_activity_at": t_now,
+        "updated_at": t_now,
+    }
+    _atomic_write_json(_active_account_path(accounts_root), rec)
+
+
 def _prune_reservations_unlocked(
     data: Dict[str, Any],
     now: float,
@@ -1125,6 +1164,7 @@ def _create_reservation_unlocked(
         "ttl_sec": float(ttl_sec),
     }
     _atomic_write_json(p, kept)
+    _touch_active_account_unlocked(accounts_root, alias, now=t_now, only_if_matches=False)
     return rid
 
 
@@ -1147,8 +1187,15 @@ def release_reservation(accounts_root: Path, reservation_id: Optional[str]) -> b
         p = _reservations_path(accounts_root)
         raw = _read_json(p, {})
         if isinstance(raw, dict) and reservation_id in raw:
-            del raw[reservation_id]
+            rec = raw.pop(reservation_id)
             _atomic_write_json(p, raw)
+            if isinstance(rec, dict) and rec.get("alias"):
+                _touch_active_account_unlocked(
+                    accounts_root,
+                    str(rec["alias"]),
+                    now=time.time(),
+                    only_if_matches=True,
+                )
             return True
     return False
 
@@ -2582,6 +2629,23 @@ def pick_with_backup_auto_redeem(
             reserved_by_alias=reserved_map,
             strict_headroom=reserve,  # Enforce Tier-1 headroom strictly when admitting live reservations (R1-11)
         )
+        # Quiet-Window Account Stickiness: never switch away from the currently active account mid-burst
+        # (e.g. between two consecutive benchmark questions or while another Codex CLI task is in flight)
+        # as long as the active account still has Tier-1 free headroom (including right after an in-place auto-redeem!).
+        # Account rotation happens cleanly only during a quiet window (0 live tasks + idle >= quiet_sec,
+        # e.g. during Web 6 Pro review), OR if the active account is genuinely out of Tier-1 free headroom.
+        if reserve and not force_alias and best is not None:
+            quiet_sec = _get_quiet_switch_window_sec()
+            active_rec = _read_active_account_unlocked(root)
+            sticky_alias = str(active_rec.get("alias") or "").strip()
+            last_act = float(active_rec.get("last_activity_at") or 0.0)
+            any_in_flight = any(v > 0.0 for v in reserved_map.values())
+            in_burst = any_in_flight or (quiet_sec > 0.0 and last_act > 0.0 and (now - last_act) < quiet_sec)
+            if sticky_alias and in_burst and best.snapshot.alias != sticky_alias:
+                sticky_scored = next((r for r in ranked if r.snapshot.alias == sticky_alias), None)
+                if sticky_scored is not None and sticky_scored.tier == 1:
+                    best = sticky_scored
+
         reservation_id: Optional[str] = None
         if reserve and best is not None and best.tier == 1:
             job_cost = JOB_SIZE_COSTS.get(job_size, JOB_SIZE_COSTS["medium"])

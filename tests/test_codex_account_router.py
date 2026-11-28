@@ -1393,3 +1393,55 @@ def test_pool_wide_5day_zero_pct_auto_redeem_and_workspace_revoke_precedence(
     # Disabling pool-wide policy immediately revokes hegel_ws too
     router.set_pool_auto_redeem_policy(pool, enabled=False)
     assert router.read_active_loop_context(accounts_root=pool, cwd=hegel_ws) is None
+
+
+def test_quiet_window_stickiness_prevents_mid_burst_account_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Router must NOT switch away from active account mid-burst (e.g. between two questions or after in-place auto-redeem); rotates cleanly only after quiet window or hard exhaustion."""
+    pool = tmp_path / "pool"
+    _make_fake_pool(pool, ["a1", "a2"])
+    monkeypatch.setenv("CODEX_ROUTER_QUIET_SWITCH_SEC", "180")
+
+    now_live = time.time()
+    # Scenario 1: a1 just finished Q60 and was reset to 0% used (100% rem), while a2 has 11% used (89% rem).
+    # Mathematically Wave-SRPT prefers a2 (89% < 100%), BUT Q61 arrives 5s later (mid-burst < 180s)!
+    snaps_post_reset = [
+        _snap("a1", used_pct=0.0, resets_in_hours=140.0, voucher_exp_hours=[51.0], base_time=now_live, home_root=str(pool)),
+        _snap("a2", used_pct=11.0, resets_in_hours=150.0, voucher_exp_hours=[52.0], base_time=now_live, home_root=str(pool)),
+    ]
+    monkeypatch.setattr(router, "_probe_all_with_generations", lambda root, **kw: (snaps_post_reset, {"a1": 0, "a2": 0}))
+
+    # Record a1 as the currently active account (last Codex CLI activity 5s ago)
+    with router.pool_lock(pool):
+        router._touch_active_account_unlocked(pool, "a1", now=now_live - 5.0)
+
+    best_q61, _, _, rid_q61 = router.pick_with_backup_auto_redeem(pool, job_size="micro", reserve=True)
+    assert best_q61 is not None and best_q61.snapshot.alias == "a1"
+    assert rid_q61 is not None
+
+    # Even while rid_q61 is still in-flight (another live Codex task running), a concurrent call stays on a1!
+    best_conc, _, _, rid_conc = router.pick_with_backup_auto_redeem(pool, job_size="micro", reserve=True)
+    assert best_conc is not None and best_conc.snapshot.alias == "a1"
+    router.release_reservation(pool, rid_q61)
+    router.release_reservation(pool, rid_conc)
+
+    # Scenario 2: Quiet window reached (0 live reservations AND 240s idle > 180s, e.g. Web 6 Pro review ran) -> cleanly rotates to a2!
+    with router.pool_lock(pool):
+        router._touch_active_account_unlocked(pool, "a1", now=now_live - 240.0)
+    best_quiet, _, _, rid_quiet = router.pick_with_backup_auto_redeem(pool, job_size="micro", reserve=True)
+    assert best_quiet is not None and best_quiet.snapshot.alias == "a2"
+    router.release_reservation(pool, rid_quiet)
+
+    # Scenario 3: Hard exhaustion mid-burst (a2 at 99% used, cannot auto-redeem -> tier != 1) MUST still fail over to a1 immediately!
+    snaps_a2_dead = [
+        _snap("a1", used_pct=10.0, resets_in_hours=140.0, voucher_exp_hours=[51.0], base_time=now_live, home_root=str(pool)),
+        _snap("a2", used_pct=99.0, resets_in_hours=150.0, voucher_exp_hours=[], base_time=now_live, home_root=str(pool)),
+    ]
+    monkeypatch.setattr(router, "_probe_all_with_generations", lambda root, **kw: (snaps_a2_dead, {"a1": 0, "a2": 0}))
+    with router.pool_lock(pool):
+        router._touch_active_account_unlocked(pool, "a2", now=now_live - 2.0)
+    best_failover, _, _, rid_fo = router.pick_with_backup_auto_redeem(pool, job_size="micro", reserve=True)
+    assert best_failover is not None and best_failover.snapshot.alias == "a1"
+    router.release_reservation(pool, rid_fo)
+
