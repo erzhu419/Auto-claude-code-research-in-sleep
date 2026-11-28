@@ -345,9 +345,9 @@ def test_r1_14_milp_blocked_with_voucher_and_50pct_redeem_floor():
 def test_r1_02_r1_07_dual_window_recovery_unknown_voucher_and_independent_b(tmp_path: Path):
     policy = router.BackupAutoRedeemPolicy(enabled=True)
 
-    # Peer probe error MUST block Trigger A
+    # Peer probe error MUST block Trigger A (voucher > 120h so single-account Trigger B does not apply)
     dec, _ = router.evaluate_backup_auto_redeem(
-        [_snap("a1", used_pct=99, resets_in_hours=120.0, voucher_exp_hours=[48.0]), _snap("a2", error="timeout")],
+        [_snap("a1", used_pct=99, resets_in_hours=120.0, voucher_exp_hours=[200.0]), _snap("a2", error="timeout")],
         policy=policy, expected_demand_windows=1.0, now=T0, accounts_root=tmp_path,
     )
     assert dec is None
@@ -1346,6 +1346,23 @@ def test_pool_wide_5day_zero_pct_auto_redeem_and_workspace_revoke_precedence(
     assert dec.trigger == "IMMINENT_VOUCHER_DEATH_RESCUE"
     assert dec.alias == "a1"
     assert dec.voucher.id == "v_a1_0"
+
+    # 1b. ordinary_usage_allowed=False at 95% (< 97% nominal floor, >= 50% hard floor) must pass BOTH evaluator and tx floor
+    snap_hard_blocked = _snap(
+        "a1", used_pct=95.0, resets_in_hours=120.0, voucher_exp_hours=[48.0], ordinary_allowed=False,
+    )
+    dec_hb, _ = router.evaluate_backup_auto_redeem(
+        [snap_hard_blocked, _snap("a2", used_pct=20.0, resets_in_hours=150.0)],
+        policy=policy, expected_demand_windows=1.0, now=T0, accounts_root=pool,
+    )
+    assert dec_hb is not None and dec_hb.trigger == "IMMINENT_VOUCHER_DEATH_RESCUE"
+    monkeypatch.setattr(router, "probe_account", lambda alias, home, timeout=20.0: snap_hard_blocked)
+    with router.pool_lock(pool):
+        tx_dry = router._execute_redeem_tx_unlocked(
+            pool, alias="a1", home=pool / "a1", credit_id=dec_hb.voucher.id,
+            min_used_pct=97.0, dry_run=True, force=False, source="manual",
+        )
+    assert tx_dry["ok"] is True and tx_dry["tx_state"] == "DRY_RUN"
 
     # 2. Not drained (90% used), or voucher >5d (150h), or natural reset <36h (20h) -> MUST NOT trigger B!
     for snaps_no in (

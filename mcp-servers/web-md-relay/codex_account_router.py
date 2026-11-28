@@ -2266,13 +2266,18 @@ def _execute_redeem_tx_unlocked(
         target = matches[0]
 
     used_pct = float(before.primary_used_pct)
-    if used_pct < min_used_pct and not force:
+    eff_min_used_pct = (
+        min(min_used_pct, MANUAL_REDEEM_MIN_USED_PCT)
+        if before.ordinary_usage_allowed is False
+        else min_used_pct
+    )
+    if used_pct < eff_min_used_pct and not force:
         return {
             "ok": False,
             "tx_state": "FAILED",
             "error": (
                 f"Refusing to redeem while usedPercent is {used_pct:.0f}% "
-                f"(< required floor {min_used_pct:.0f}%). Target voucher expires {fmt_ts(target.expires_at)}."
+                f"(< required floor {eff_min_used_pct:.0f}%). Target voucher expires {fmt_ts(target.expires_at)}."
             ),
             "before": before.to_dict(),
             "target_voucher": target.to_dict(),
