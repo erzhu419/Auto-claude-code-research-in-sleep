@@ -30,12 +30,13 @@ Use this skill for **fast, single-shot web review** of a local document or just-
    - Use the local file path(s) the user named, or the document just drafted/edited in this conversation.
    - If the user discussed a plan in chat without saving a file yet, save a clean Markdown summary of the plan to `<workspace>/reviews/<YYYYMMDD_HHMM>_draft_for_review.md` first and use that file.
    - `web_relay_send` natively attaches `.md`, `.txt`, `.json`, `.pdf` (and falls back cleanly under `mode: "auto"`).
-2. **Self-Containment Context Audit (CRITICAL for Fresh Web Threads)**:
+2. **Self-Containment Context Audit (CRITICAL for Fresh Web Threads — Minimal High-Signal Packaging)**:
    - A fresh ChatGPT / Gemini web thread has **ZERO memory** of prior chats, local repos, or unpublished manuscripts.
    - Before sending, scan the draft and prompt for any referenced external anchors (e.g., *"Paper 1"*, prior unpublished work, existing codebase/repo, baseline implementation, or prior experiment ledger).
-   - **NEVER** drop a bare title or project name without context:
-     - If the referenced file exists locally (e.g., Paper 1 PDF/tex/md, architecture doc, or repo summary), **attach it in `md_files`** (or attach a concise distilled `context_brief.md`) AND include any public GitHub/project URL if relevant.
-     - If the file is not locally accessible, inline a crisp, self-contained factual boundary in the prompt (exact scope, core method/theorems, and what is strictly out-of-scope / already settled in the prior work) — or explicitly tell the reviewer not to speculate on unseen prior work beyond that boundary.
+   - **NEVER** drop a bare title/project name without context, and **NEVER bulk-upload whole repos or noisy file dumps** (slow and dilutes attention):
+     - **Project / Repo URL first**: If a public GitHub/project URL exists in context or `git remote -v` (for the current or referenced prior project), include that URL explicitly in the prompt (note clearly if a repo is private so the web model does not try to fetch it).
+     - **Upload ONLY key documents (typically 1–3 files)**: Attach the target doc(s) plus at most 1–2 directly referenced core artifacts (e.g., Paper 1 PDF/tex/summary or a single concise distilled `context_brief.md`).
+     - **Inline concise factual boundaries**: For everything else (or when a file isn't attached), summarize the prior work's exact scope, core method/theorems, and hard boundary in a few crisp bullet points inside the prompt so the reviewer never has to guess.
 3. **Auto-draft the web review prompt (save the user from writing it)**:
    - Synthesize the background, goal, constraints, and any specific focus areas the user mentioned in the current conversation.
    - Ask the web reviewer for a sharp, structured critique:
