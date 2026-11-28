@@ -16,6 +16,28 @@ description: >-
 
 # Adaptive Neon-Hub Research Workflow (Code Hub & Paper Loop)
 
+## 0. Zero-Friction "Foolproof" Startup & Smart Entry-Point Auto-Detection
+
+Users may invoke this skill at **any point** in an ongoing project or conversation (after brainstorming a plan, right after a big code refactor + experiment run finishes, right after a web review comes back, or from scratch). **NEVER stop to interrogate the user with a multi-question setup wizard when the context already tells you what to do!**
+
+### Step 0A — Silent Context & Binding Scan (Do This First, Zero Questions)
+Before taking action, Neon inspects (1) the current conversation history, (2) workspace files / recent `git status` & `git log` / experiment logs, and (3) `web_relay_status` existing bindings:
+- **Auto-infer defaults silently**:
+  - Stage: `paper` only if the task is manuscript writing/revision; otherwise `code`.
+  - Existing web thread: If `web_relay_status` already has a bound ChatGPT `6 Pro` thread matching this project/conversation (e.g., `hegel`, `KG_op-bmp-review-gpt`, `<project>-code-gpt`), **reuse that alias automatically** rather than creating a stray duplicate (with automatic rollover / cross-profile failover if needed).
+  - Auto-initialize `workflow/ROADMAP.md` and `loop_controller.py configure` silently using smart defaults (`Carbon` + `Neon` + `Codex` + `6 Pro max`, `max_rounds=8`, `remind_after_rounds=4`) distilled from the existing plan/chat — **do NOT pause for a wizard** unless the workspace is completely blank and the user's goal is genuinely unspecified.
+
+### Step 0B — Auto-Detect Current Entry Phase & Jump Straight Into Step 1
+Announce in **1–2 concise lines** what starting phase you detected and what Step 1 you are launching, then **execute immediately**:
+
+| Detected Starting State (from chat + repo + logs) | Immediate First Action (Skip Earlier Steps!) |
+| :--- | :--- |
+| **`PLAN_READY`** — Concrete plan/architecture already exists in chat or docs (especially if already refined with GPT-6 Pro Web, e.g., ready to code) | Sync `workflow/ROADMAP.md` from the plan -> **IMMEDIATELY dispatch coding + tests via `/swarm` to Gemini Carbon** -> once built & tested, route post-build review (default: **GPT-6 Pro Web** to evaluate construction quality, test results, and next-step adjustments; use Codex only if targeted local bug/leakage forensics are needed). |
+| **`RESULTS_READY`** — Significant code changes (e.g., multi-thousand-line refactor/implementation) and/or experiment runs just finished and logs/results are ready to evaluate | **Do NOT re-code and do NOT dump overall result interpretation onto Codex.** Immediately distill change summary + experiment results/logs + public repo URL (minimal 1–3 key files) and **send straight to GPT-6 Pro Web** (reusing existing project thread if bound) to judge whether the changes make sense, what the results prove/expose, and what to adjust next -> then Neon triages and routes fixes. |
+| **`REVIEW_RETURNED`** — A fresh GPT-6 Pro Web or Codex review is already on disk / in chat | Jump straight to **Neon Triage** (cross-checking web claims against local code, filtering Codex pedantry) -> immediately dispatch accepted fixes via Decision 2B (Carbon `/swarm` for architectural/feature work vs Codex `workspace-write` for localized surgical precision defects). |
+| **`PAPER_DRAFT_READY`** — Manuscript/section draft ready for polish | Run **Paper Loop** (`<project>-paper-gemini`, Gemini Web Neon Max, NO Codex/Carbon). |
+| **`GREENFIELD`** — Brand-new project with no plan, no code, and ambiguous goal | Ask at most 2 concise clarifying questions, then align `workflow/ROADMAP.md` and start. |
+
 ## 1. Hub-and-Spoke Architecture (Empirical Model Strengths & Guardrails)
 
 Instead of a rigid mechanical 3-tier waterfall, **Gemini Neon** acts as the single long-context north-star hub and routes each **Review** and **Execution/Fix** step to whichever model fits the task best:
@@ -46,9 +68,9 @@ Do **NOT** mechanically force every minor iteration through `Carbon -> Codex -> 
 
 | Situation / Dominant Risk | Neon Routes Review To | Mandatory Guardrail |
 | :--- | :--- | :--- |
-| Risk of **detail slips, silent cheating, data/eval leakage, metric-ledger mismatch, or local edge-case bugs** in Gemini's code/experiments | **Codex (`read-only`)** (`gpt-6.2-sol` / `astra`, auto-routed across `~/.codex-accounts/*`) | Scope prompt strictly to concrete code/data facts. **Neon explicitly vetoes Codex's self-invented local thresholds or off-roadmap demands.** |
-| Need **deep analytical critique** on algorithm design, math/theory, code architecture, experimental validity, or top-venue reviewer objections | **ChatGPT Web `6 Pro` Max** (`web-md-relay`, `<project>-code-gpt`) | Minimal self-contained pack (public repo URL + 1–3 key docs + concise boundaries). Save full Markdown reply + auto-download & auto-extract all `.zip` attachments; **Neon verifies web claims against local code** to filter partial views. |
-| **Major milestone / pre-submission gate** | **Sequential Both**: Codex local ground-truth check -> `6 Pro` deep review | Reserve dual-review for genuine milestones so `6 Pro` audits clean, verified ledgers instead of local noise. |
+| **Evaluating overall construction quality, large multi-thousand-line changes, test/experiment results & logs, "what do these results mean & should we adjust the next step?"**, OR deep algorithmic/theoretical/architectural/reviewer-fatal critique | **ChatGPT Web `6 Pro` Max** (`web-md-relay`, reuse bound project thread if present, else `<project>-code-gpt`) — **DEFAULT for milestone/result evaluation** | Minimal self-contained pack (public repo URL + 1–3 key summary/result/log files + concise boundaries). Save full Markdown reply + auto-download & auto-extract all `.zip` attachments; **Neon verifies web claims against local code** to filter partial views. |
+| **Targeted local forensic audit**: checking specific modules for silent cheating, data/eval leakage, metric-ledger mismatch, or subtle local edge-case bugs where Web `6 Pro` cannot inspect every local file | **Codex (`read-only`)** (`gpt-6.2-sol` / `astra`, auto-routed across `~/.codex-accounts/*`) | Scope prompt strictly to concrete code/data facts (NEVER ask Codex to judge big-picture strategy or interpret overall experimental direction). **Neon explicitly vetoes Codex's self-invented local thresholds or off-roadmap demands.** |
+| **Major milestone / pre-submission gate** | **Sequential Both**: Codex targeted local fact-check -> `6 Pro` deep review | Reserve dual-review for genuine milestones so `6 Pro` audits clean, verified ledgers instead of local noise. |
 | Small mechanical edit already proven by deterministic tests/invariants | **Skip external review** | Keep momentum high and avoid unnecessary context fragmentation. |
 
 ### 2B. Dynamic Execution / Fix Router (修改环节 — Who Implements or Fixes?)
@@ -97,22 +119,15 @@ wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/codex_account_router.py" status
 wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/codex_account_router.py" plan --daily-load 1.0 --days 7
 ```
 
-## 5. Interactive Initialization Wizard (Run Once per Project Stage)
+## 5. Smart-Default Auto-Configuration (Zero Questionnaire Unless Greenfield)
 
-Each project maintains independent states (`workflow/loop_state_code.json` and `workflow/loop_state_paper.json`) and distinct web aliases (`<project>-code-gpt` and `<project>-paper-gemini`). When initializing a new project loop (use `ask_question` when available, else concise numbered choices), confirm:
-1. **Stage**: `code` (Adaptive Code/Experiment Hub) vs `paper` (Paper Loop with Gemini Web Neon Max, no Codex/Carbon).
-2. **Preferred Models & Permissions**:
-   - Neon Coordinator + Carbon `/swarm` workers (Code Hub).
-   - Local Codex (`gpt-6.2-sol` / `gpt-6.2-astra`, effort `xhigh`/`ultra`): confirm Neon may dynamically use Codex for both `read-only` ground-truth audits AND scoped `workspace-write` surgical defect fixes.
-   - Web Reviewer: `<project>-code-gpt` (`6 Pro` max) or `<project>-paper-gemini` (`Neon` max), `auto_relay` vs `manual_review`.
-3. **North-Star Roadmap (`workflow/ROADMAP.md`)**: Populate Section 1 from initial brainstorm/plan docs so every cycle aligns with the original thesis (and logs explicit `ROADMAP_UPDATE` entries when evidence warrants a principled pivot).
-4. **Convergence Gate** + `max_rounds` + `pause_each_round`:
-   - `P0 = 0`, `P1 = 0`, zero cheating/leakage, all prior issues closed;
-   - Neither Gemini nor GPT proposes new required directions/experiments;
-   - Zero ping-pong disagreement (`disagreement=aligned`);
-   - Agreed `workflow/ROADMAP.md` goal achieved (`goal_achieved=True`, valid git `commit_sha`, SHA256-verified evidence/attachments, `tests_verified=True`).
+Each project maintains independent states (`workflow/loop_state_code.json` and `workflow/loop_state_paper.json`) and distinct web aliases (reusing an existing matching bound alias such as `hegel` or `KG_op-bmp-review-gpt` when present, else `<project>-code-gpt` / `<project>-paper-gemini`).
+- **Default Behavior (Foolproof)**: Do **NOT** ask a 4-question setup wizard! Automatically infer stage (`code` vs `paper`), reuse existing bound web thread if available, populate `workflow/ROADMAP.md` from the active plan/conversation, and persist smart defaults silently via `loop_controller.py configure`:
+  - Neon Coordinator + Carbon `/swarm` workers + Codex (`gpt-6.2-sol`/`astra`, `read-only` audit & Neon-scoped `workspace-write` surgical fixes) + ChatGPT Web `6 Pro` max (or Gemini Web `Neon` max for Paper Loop);
+  - `max_rounds=8`, `remind_after_rounds=4`, Dual-Model Convergence Gate (`P0=0`, `P1=0`, no new required direction, `disagreement=aligned`, `goal_achieved=True`, valid `commit_sha`, `tests_verified=True`, SHA256-verified evidence).
+- **Only ask 1–2 brief questions** if the project is `GREENFIELD` (zero plan, zero code, unclear objective) or if the user explicitly asks to customize models/limits.
 
-Persist with `loop_controller.py configure`:
+Persist silently with `loop_controller.py configure`:
 ```bash
 LOOP_CLI="/home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/mcp-servers/web-md-relay/loop_controller.py"
 wsl -d Ubuntu-22.04 -- python3 "$LOOP_CLI" configure "<current_workspace_path>" \
