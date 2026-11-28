@@ -37,7 +37,7 @@ description: >-
 A research loop is a **`while should_continue:` loop**, NOT a fixed linear todo list:
 - **NEVER** create a hardcoded fixed-round `update_steps` checklist (e.g. "Step 1: Round 1, Step 2: Round 2, Step 3: Done") while an active research loop is running — there are no pre-known remaining steps!
 - Instead, use `update_focus` to display the live current phase (e.g. `"Round 2: running Tier-1 Codex audit"` -> `"Round 2: waiting for ChatGPT 6 Pro verdict"`).
-- **Atomic Full-Round Boundary**: Every iteration executes a full round (`next-round` -> implement/verify -> Tier-1 Codex -> push/handoff -> Tier-2 Web review + attachment flowback -> `record-round`). Even when human intervention is triggered (`ping_pong`, `strategic_fork`, or `pause_each_round`), finish recording the complete round before pausing!
+- **Atomic Full-Round Boundary & >4-Round Human Reminder**: Every iteration executes a full round (`next-round` -> implement/verify -> Tier-1 Codex -> push/handoff -> Tier-2 Web review + attachment flowback -> `record-round`). Even when human intervention is triggered (`ping_pong`, `strategic_fork`, `pause_each_round`, or exceeding `--remind-after-rounds 4` continuous rounds without convergence), finish recording the complete round before pausing so the user can manually `stop` (`loop_controller.py stop`) or `resume` (`loop_controller.py resume`, resetting the reminder counter).
 - For script-driven continuous execution, use `loop_controller.py while-loop` (and `run-cycle` for one automated Tier-1 -> push -> Tier-2 cycle).
 
 ## 3. Legacy / Existing Conversation Compatibility (No New Chat Required)

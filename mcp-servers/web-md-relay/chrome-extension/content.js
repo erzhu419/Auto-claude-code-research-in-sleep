@@ -294,6 +294,55 @@
     return controls;
   }
 
+  function escapeRegex(str) {
+    return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+
+  function versionBoundaryContains(haystack, needle) {
+    const h = String(haystack || "").toLowerCase();
+    const n = String(needle || "").toLowerCase().trim();
+    if (!n) return false;
+    const prefix = /^\d/.test(n) ? "(?<![.\\d])" : "(?<![a-z0-9])";
+    const suffix = /\d$/.test(n) ? "(?![.\\d])" : "(?![a-z0-9])";
+    try {
+      return new RegExp(`${prefix}${escapeRegex(n)}${suffix}`, "i").test(h);
+    } catch (_e) {
+      return h.includes(n);
+    }
+  }
+
+  function parseChatGptTarget(targetModel, targetEffort) {
+    const raw = String(targetModel || "").trim();
+    const hasPro = /\bpro\b/i.test(raw);
+    const hasMaxWord = /(最高|极高|超高|\bmax\b|\bultra\b|\bxhigh\b)/i.test(raw);
+    let baseCore = raw
+      .replace(/\b(pro|thinking|max|highest|ultra|xhigh|extra[\s-]*high|high|medium|standard|low|light)\b/gi, " ")
+      .replace(/(最高|极高|超高|超强|高强度|中等|中强度|低强度|高|中|低)/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    let baseNeedle = baseCore;
+    if (/^\d+(?:\.\d+)?$/.test(baseCore)) {
+      baseNeedle = `GPT-${baseCore}`;
+    } else if (/^(?:chat)?gpt\s+(\d+(?:\.\d+)?)$/i.test(baseCore)) {
+      baseNeedle = `GPT-${baseCore.replace(/^(?:chat)?gpt\s+/i, "")}`;
+    }
+    const effectiveEffort = targetEffort || (hasPro || hasMaxWord ? "max" : null);
+    return {
+      raw,
+      baseNeedle: baseNeedle || raw,
+      wantPro: hasPro,
+      effectiveEffort,
+    };
+  }
+
+  function isUtilityModelMenuItem(item) {
+    const a = (item.ariaLabel || "").trim();
+    if (/^(选择模型|重置为默认|强度|reset\s+to\s+default|select\s+model|effort|reasoning\s+effort)$/i.test(a)) {
+      return true;
+    }
+    return false;
+  }
+
   function matchScoreForText(item, needle) {
     const n = String(needle || "").trim().toLowerCase().replace(/\s+/g, " ");
     if (!n) return -1;
@@ -307,11 +356,14 @@
       .trim()
       .toLowerCase();
     if (firstLine === n) return 95;
-    if (firstLine.includes(n)) return 85 - Math.min(20, firstLine.length - n.length);
-    if (combined.includes(n)) return 70 - Math.min(30, combined.length / 5);
-    // Token match (e.g. "gpt 6 pro" -> "6 pro")
-    const tokens = n.split(/\s+/).filter((tok) => tok && tok !== "gpt" && tok !== "chatgpt" && tok !== "gemini");
-    if (tokens.length && tokens.every((tok) => combined.includes(tok))) {
+    if (versionBoundaryContains(firstLine, n)) return 88 - Math.min(20, Math.max(0, firstLine.length - n.length));
+    if (versionBoundaryContains(combined, n)) return 72 - Math.min(30, combined.length / 5);
+    // Token match (e.g. "gpt 6 pro" -> ["6", "pro"] with strict version boundaries so "6" never matches "6.2")
+    const tokens = n
+      .replace(/gpt-/g, "gpt ")
+      .split(/\s+/)
+      .filter((tok) => tok && tok !== "gpt" && tok !== "chatgpt" && tok !== "gemini");
+    if (tokens.length && tokens.every((tok) => versionBoundaryContains(combined, tok))) {
       return 60 - Math.min(20, combined.length / 10);
     }
     return -1;
@@ -367,34 +419,41 @@
     return null;
   }
 
-  function applySliderMax(el) {
+  async function applySliderMax(initialEl, site, wantPro) {
     try {
-      if (el.tagName === "INPUT") {
-        const maxVal = el.max !== "" ? el.max : "100";
+      if (initialEl && initialEl.tagName === "INPUT") {
+        const maxVal = initialEl.max !== "" ? initialEl.max : "100";
         const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
-        if (setter) setter.call(el, maxVal);
-        else el.value = maxVal;
-        el.dispatchEvent(new Event("input", { bubbles: true }));
-        el.dispatchEvent(new Event("change", { bubbles: true }));
+        if (setter) setter.call(initialEl, maxVal);
+        else initialEl.value = maxVal;
+        initialEl.dispatchEvent(new Event("input", { bubbles: true }));
+        initialEl.dispatchEvent(new Event("change", { bubbles: true }));
+        await sleep(160);
         return true;
       }
-      // Radix / ARIA role="slider": focus first, send End + repeated ArrowRight, and click right track edge
-      try { el.focus(); } catch (_e) {}
-      const fireKey = (key, code, keyCode) => {
-        el.dispatchEvent(new KeyboardEvent("keydown", { key, code, keyCode, which: keyCode, bubbles: true, cancelable: true }));
-        el.dispatchEvent(new KeyboardEvent("keyup", { key, code, keyCode, which: keyCode, bubbles: true, cancelable: true }));
+
+      const findLiveSlider = () => {
+        const ctrls = collectVisibleOverlayControls();
+        const found = ctrls.find(
+          (c) => !c.disabled && (c.role === "slider" || (c.el.tagName === "INPUT" && c.el.type === "range"))
+        );
+        return found ? found.el : (initialEl && document.contains(initialEl) ? initialEl : null);
       };
-      fireKey("End", "End", 35);
-      for (let step = 0; step < 6; step++) {
-        const cur = el.getAttribute("aria-valuenow");
-        const mx = el.getAttribute("aria-valuemax");
-        if (cur !== null && mx !== null && Number(cur) >= Number(mx)) break;
-        fireKey("ArrowRight", "ArrowRight", 39);
-      }
-      const curAfterKey = el.getAttribute("aria-valuenow");
-      const mxAfterKey = el.getAttribute("aria-valuemax");
-      if (curAfterKey === null || mxAfterKey === null || Number(curAfterKey) < Number(mxAfterKey)) {
-        const track = el.closest('[data-orientation="horizontal"], [role="group"]') || el.parentElement || el;
+
+      const readHeaderLabel = () => {
+        const ctrls = collectVisibleOverlayControls();
+        const hdr = ctrls.find((c) => /^(选择模型|select\s+model)$/i.test(c.ariaLabel || ""));
+        return (hdr && hdr.text) || detectModelLabel(site) || "";
+      };
+
+      const fireKey = (target, key, code, keyCode) => {
+        try { target.focus(); } catch (_e) {}
+        target.dispatchEvent(new KeyboardEvent("keydown", { key, code, keyCode, which: keyCode, bubbles: true, cancelable: true }));
+        target.dispatchEvent(new KeyboardEvent("keyup", { key, code, keyCode, which: keyCode, bubbles: true, cancelable: true }));
+      };
+
+      const clickTrackRightEdge = (target) => {
+        const track = target.closest('[data-orientation="horizontal"], [role="group"]') || target.parentElement || target;
         const rect = track.getBoundingClientRect();
         if (rect.width > 4 && rect.height > 2) {
           const clientX = Math.max(rect.left + 1, rect.right - 2);
@@ -402,6 +461,55 @@
           for (const evType of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) {
             track.dispatchEvent(new MouseEvent(evType, { bubbles: true, cancelable: true, clientX, clientY }));
           }
+        }
+      };
+
+      let el = findLiveSlider();
+      if (!el) return false;
+
+      // 1. Try End key first (some Radix sliders jump straight to max), then yield for React commit
+      fireKey(el, "End", "End", 35);
+      await sleep(160);
+
+      // 2. Step ArrowRight asynchronously (1 tick per React render) so multi-notch sliders
+      //    (e.g. ChatGPT GPT-6: 6 轻 -> 6 中 -> 6 高 -> 6 极高 -> 6 Pro) reach true max in ONE call!
+      let unchangedStreak = 0;
+      for (let step = 0; step < 8; step++) {
+        el = findLiveSlider();
+        if (!el) break;
+        const curRaw = el.getAttribute("aria-valuenow");
+        const maxRaw = el.getAttribute("aria-valuemax");
+        const beforeHdr = readHeaderLabel();
+        if (
+          curRaw !== null &&
+          maxRaw !== null &&
+          Number.isFinite(Number(curRaw)) &&
+          Number.isFinite(Number(maxRaw)) &&
+          Number(curRaw) >= Number(maxRaw)
+        ) {
+          break;
+        }
+        if (wantPro && /\bpro\b/i.test(beforeHdr)) {
+          break;
+        }
+
+        fireKey(el, "ArrowRight", "ArrowRight", 39);
+        await sleep(160);
+
+        el = findLiveSlider();
+        if (!el) break;
+        const afterRaw = el.getAttribute("aria-valuenow");
+        const afterHdr = readHeaderLabel();
+        if (afterRaw === curRaw && afterHdr === beforeHdr) {
+          unchangedStreak += 1;
+          if (unchangedStreak === 1) {
+            clickTrackRightEdge(el);
+            await sleep(160);
+          } else {
+            break;
+          }
+        } else {
+          unchangedStreak = 0;
         }
       }
       return true;
@@ -449,10 +557,15 @@
       return collectVisibleOverlayControls();
     };
 
+    const cgParsed = site === "chatgpt" ? parseChatGptTarget(targetModel, targetEffort) : null;
+    const effectiveEffort = cgParsed ? cgParsed.effectiveEffort : targetEffort;
+    const wantPro = Boolean(cgParsed && cgParsed.wantPro);
+
     // 1. Select target model if specified and not already active
     const alreadyOnTargetModel =
       Boolean(targetModel && beforeModel) &&
-      matchScoreForText({ text: beforeModel, ariaLabel: "", el: null }, targetModel) >= 60;
+      matchScoreForText({ text: beforeModel, ariaLabel: "", el: null }, targetModel) >= 60 &&
+      (!wantPro || /\bpro\b/i.test(beforeModel));
 
     if (targetModel && !alreadyOnTargetModel) {
       const controls = await ensureMenuOpen();
@@ -462,11 +575,22 @@
         role: c.role,
         disabled: c.disabled,
       }));
-      const scored = controls
-        .filter((c) => !c.disabled)
+      const modelCandidates = controls.filter((c) => !c.disabled && !isUtilityModelMenuItem(c));
+      let scored = modelCandidates
         .map((c) => ({ c, score: matchScoreForText(c, targetModel) }))
         .filter((x) => x.score > 0)
         .sort((a, b) => b.score - a.score);
+
+      // ChatGPT 2026 UI lists base families (e.g. "GPT-6", "GPT-6.2") as menuitemradio while
+      // "Pro" is the maximum notch on the intensity slider. Fall back to exact base family match!
+      if (!scored.length && cgParsed && cgParsed.baseNeedle && cgParsed.baseNeedle !== targetModel) {
+        const radiosFirst = modelCandidates.filter((c) => c.role === "menuitemradio");
+        const pool = radiosFirst.length ? radiosFirst : modelCandidates;
+        scored = pool
+          .map((c) => ({ c, score: matchScoreForText(c, cgParsed.baseNeedle) }))
+          .filter((x) => x.score > 0)
+          .sort((a, b) => b.score - a.score);
+      }
 
       if (scored.length) {
         const best = scored[0].c;
@@ -476,11 +600,11 @@
       }
     }
 
-    // 2. Select target effort if specified
-    if (targetEffort) {
+    // 2. Select target effort if specified (or implied by "6 Pro" / "最高")
+    if (effectiveEffort) {
       // First check if effort controls are already visible in the open overlay OR right inside composer area
       let controls = collectVisibleOverlayControls();
-      let picked = pickEffortControl(controls, targetEffort);
+      let picked = pickEffortControl(controls, effectiveEffort);
 
       if (!picked) {
         // Also check visible buttons/pills in the composer scope (e.g. a sibling thinking/effort toggle)
@@ -506,15 +630,15 @@
           effortTrigger.el.click();
           await sleep(450);
           controls = collectVisibleOverlayControls();
-          picked = pickEffortControl(controls, targetEffort);
+          picked = pickEffortControl(controls, effectiveEffort);
         }
       }
 
       if (!picked) {
-        // Re-open the model selector menu: Gemini ("思考等级") & ChatGPT ("思考时间"/"Reasoning effort")
+        // Re-open the model selector menu: Gemini ("思考等级") & ChatGPT ("强度" slider)
         // expose effort controls either inline or inside a submenu item inside the model menu.
         controls = await ensureMenuOpen();
-        picked = pickEffortControl(controls, targetEffort);
+        picked = pickEffortControl(controls, effectiveEffort);
 
         // Check for a dedicated effort submenu trigger inside the open menu (e.g. Gemini "思考等级")
         if (!picked) {
@@ -534,13 +658,19 @@
             const allNow = collectVisibleOverlayControls();
             const subControls = allNow.filter((c) => !parentEls.has(c.el));
             controls = subControls.length ? subControls : allNow;
-            picked = pickEffortControl(controls, targetEffort);
+            picked = pickEffortControl(controls, effectiveEffort);
           }
         }
 
         // Fallback: hover the active model row in case effort options appear in a flyout submenu
         if (!picked && targetModel) {
-          const activeRow = controls.find((c) => !c.disabled && matchScoreForText(c, targetModel) >= 60);
+          const activeRow = controls.find(
+            (c) =>
+              !c.disabled &&
+              !isUtilityModelMenuItem(c) &&
+              (matchScoreForText(c, targetModel) >= 60 ||
+                (cgParsed && matchScoreForText(c, cgParsed.baseNeedle) >= 60))
+          );
           if (activeRow) {
             const parentEls = new Set(controls.map((c) => c.el));
             activeRow.el.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
@@ -549,7 +679,7 @@
             const allNow = collectVisibleOverlayControls();
             const subControls = allNow.filter((c) => !parentEls.has(c.el));
             controls = subControls.length ? subControls : allNow;
-            picked = pickEffortControl(controls, targetEffort);
+            picked = pickEffortControl(controls, effectiveEffort);
           }
         }
       }
@@ -563,7 +693,7 @@
 
       if (picked) {
         if (picked.kind === "slider") {
-          applySliderMax(picked.control.el);
+          await applySliderMax(picked.control.el, site, wantPro);
           clickedEffortText = "slider:max";
         } else {
           clickedEffortText = picked.control.text || picked.control.ariaLabel;

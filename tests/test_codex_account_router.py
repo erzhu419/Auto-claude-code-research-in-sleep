@@ -1188,6 +1188,100 @@ Path(os.environ["LOOP_VERDICT_JSON"]).write_text(json.dumps(payload), encoding="
     assert router.read_active_loop_context(accounts_root=fake_pool, cwd=proj) is None
 
 
+def test_while_loop_remind_after_4_rounds_and_manual_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    """While-loop exceeding 4 continuous rounds (round 5 > 4) finishes round 5, triggers human reminder & pauses; user can stop or resume."""
+    proj = tmp_path / "remind_proj"
+    proj.mkdir()
+    fake_pool = tmp_path / "pool"
+    _make_fake_pool(fake_pool, ["a1"])
+    monkeypatch.setenv("CODEX_ACCOUNTS_ROOT", str(fake_pool))
+
+    assert loop_controller.main([
+        "configure", str(proj), "--loop-type", "code",
+        "--max-rounds", "10", "--remind-after-rounds", "4",
+    ]) == 0
+    capsys.readouterr()
+
+    non_converging_worker = tmp_path / "non_converging_worker.py"
+    non_converging_worker.write_text(
+        f"""#!/usr/bin/env python3
+import hashlib, json, os
+from pathlib import Path
+r = int(os.environ["LOOP_ROUND"])
+att = Path(os.environ["LOOP_ATTACHMENTS_DIR"]) / f"r{{r}}_audit.md"
+att.write_text(f"# Round {{r}} audit\\n", encoding="utf-8")
+sha = hashlib.sha256(att.read_bytes()).hexdigest()
+payload = {{
+    "verdict": "needs_targeted_fix",
+    "open_issues": [{{"id": f"D-{{r}}", "severity": "P0", "summary": f"open item from round {{r}}"}}],
+    "resolved_ids": [f"D-{{r - 1}}"] if r > 1 else [],
+    "disagreement": "aligned",
+    "goal_achieved": False,
+    "commit_sha": {VALID_SHA!r},
+    "evidence_files": [str(att)],
+    "verify_sha256": [f"{{att}}={{sha}}"],
+    "tests_verified": True,
+    "tier1_verdict": "needs_targeted_fix",
+    "tier2_verdict": "needs_targeted_fix",
+}}
+Path(os.environ["LOOP_VERDICT_JSON"]).write_text(json.dumps(payload), encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+
+    # Runs Rounds 1, 2, 3, 4 automatically, crosses >4 on Round 5, finishes Round 5, then pauses with human_reminder!
+    assert loop_controller.main([
+        "while-loop", str(proj), "--loop-type", "code", "--slug-prefix", "rem",
+        "--skip-codex-probe",
+        "--work-cmd", f"{sys.executable} {non_converging_worker}",
+    ]) == 0
+    out1 = json.loads(capsys.readouterr().out)
+    assert out1["rounds_executed"] == 5
+    assert [h["round"] for h in out1["history"]] == [1, 2, 3, 4, 5]
+    assert out1["final_status"] == "paused"
+    assert out1["reminder_triggered"] is True
+    assert any("human_reminder:" in r for r in out1["stop_reasons"])
+    assert router.read_active_loop_context(accounts_root=fake_pool, cwd=proj) is None
+
+    # User manually intervenes to STOP -> marks stopped_by_user, keeps auth revoked, further while-loop does 0 rounds!
+    assert loop_controller.main([
+        "stop", str(proj), "--loop-type", "code", "--reason", "user manual stop after >4 rounds reminder",
+    ]) == 0
+    stop_out = json.loads(capsys.readouterr().out)
+    assert stop_out["status"] == "stopped_by_user"
+    assert router.read_active_loop_context(accounts_root=fake_pool, cwd=proj) is None
+
+    assert loop_controller.main([
+        "while-loop", str(proj), "--loop-type", "code", "--slug-prefix", "rem",
+        "--skip-codex-probe",
+        "--work-cmd", f"{sys.executable} {non_converging_worker}",
+    ]) == 0
+    out_after_stop = json.loads(capsys.readouterr().out)
+    assert out_after_stop["rounds_executed"] == 0
+    assert out_after_stop["final_status"] == "stopped_by_user"
+
+    # Also verify resume path resets rounds_since_human_ack=0 and allows continuing cleanly
+    proj2 = tmp_path / "resume_proj"
+    proj2.mkdir()
+    assert loop_controller.main([
+        "configure", str(proj2), "--loop-type", "code",
+        "--max-rounds", "10", "--remind-after-rounds", "4",
+    ]) == 0
+    capsys.readouterr()
+    assert loop_controller.main([
+        "while-loop", str(proj2), "--loop-type", "code", "--slug-prefix", "res",
+        "--skip-codex-probe",
+        "--work-cmd", f"{sys.executable} {non_converging_worker}",
+    ]) == 0
+    assert json.loads(capsys.readouterr().out)["rounds_executed"] == 5
+    assert loop_controller.main(["resume", str(proj2), "--loop-type", "code", "--note", "keep going"]) == 0
+    res_out = json.loads(capsys.readouterr().out)
+    assert res_out["status"] == "active" and res_out["rounds_since_human_ack"] == 0
+    assert router.read_active_loop_context(accounts_root=fake_pool, cwd=proj2) is not None
+
+
 def test_sanitize_config_and_bridge_env(tmp_path: Path):
     raw = 'model = "gpt-6.1-terra"\nopenai_api_key = "sk-secret"\nnetwork_access = "enabled"\n'
     cleaned = router.sanitize_config_toml(raw)

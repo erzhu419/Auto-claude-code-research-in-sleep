@@ -1166,11 +1166,27 @@ async function runRelayJob(msg) {
 function modelLabelsMatch(actual, expected) {
   if (!expected) return true;
   if (!actual) return false;
-  const a = String(actual).trim().toLowerCase().replace(/\s+/g, " ");
-  const e = String(expected).trim().toLowerCase().replace(/\s+/g, " ");
+  const norm = (s) =>
+    String(s)
+      .trim()
+      .toLowerCase()
+      .replace(/^(?:chatgpt|gpt|gemini)[\s-]+/i, "")
+      .replace(/\s+/g, " ");
+  const a = norm(actual);
+  const e = norm(expected);
+  if (!a) return false;
   if (a === e) return true;
-  // Allow "ChatGPT 6 Pro" <-> "6 Pro" while keeping "6 Pro" distinct from "6.2 中"
-  return a.includes(e) || e.includes(a);
+  // Never let "6" / "6 极高" / "中" falsely satisfy "6 Pro"
+  if (/\bpro\b/.test(e) && !/\bpro\b/.test(a)) return false;
+  // Enforce version boundary so "6.2 pro" never matches "6 pro"
+  const esc = e.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const prefix = /^\d/.test(e) ? "(?<![.\\d])" : "(?<![a-z0-9])";
+  const suffix = /\d$/.test(e) ? "(?![.\\d])" : "(?![a-z0-9])";
+  try {
+    return new RegExp(`${prefix}${esc}${suffix}`, "i").test(a);
+  } catch (_e) {
+    return a.includes(e);
+  }
 }
 
 async function handleDaemonMessage(msg) {

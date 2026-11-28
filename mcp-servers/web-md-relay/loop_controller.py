@@ -42,7 +42,8 @@ import codex_routed_bin  # noqa: E402
 import daemon  # noqa: E402
 import workflow_init  # noqa: E402
 
-TERMINAL_OR_PAUSED_STATUSES = {"completed", "paused", "budget_exhausted", "disabled"}
+TERMINAL_OR_PAUSED_STATUSES = {"completed", "paused", "budget_exhausted", "disabled", "stopped_by_user"}
+TERMINAL_STATUSES = {"completed", "budget_exhausted", "stopped_by_user"}
 COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 BATCH_DIR_RE = re.compile(r"^batch_\d+")
 
@@ -96,6 +97,7 @@ CODE_LOOP_DEFAULTS: dict[str, Any] = {
     "termination": {
         "max_rounds": 8,
         "min_rounds_for_completion": 1,
+        "remind_after_rounds": 4,
         "require_zero_p0_and_prev_resolved": True,
         "require_zero_p1": True,
         "require_no_new_direction": True,
@@ -157,6 +159,7 @@ PAPER_LOOP_DEFAULTS: dict[str, Any] = {
     "termination": {
         "max_rounds": 8,
         "min_rounds_for_completion": 1,
+        "remind_after_rounds": 4,
         "require_zero_p0_and_prev_resolved": True,
         "require_zero_p1": False,
         "require_no_new_direction": True,
@@ -813,7 +816,17 @@ def evaluate_termination(st: dict[str, Any], round_rec: dict[str, Any]) -> tuple
         )
         status = "budget_exhausted"
 
-    # 4. Optional per-round human checkpoint (always AFTER completing full round)
+    # 4. Periodic human reminder after exceeding N continuous rounds (always AFTER completing full round)
+    remind_after = int(term.get("remind_after_rounds") or 0)
+    since_ack = int(st.get("rounds_since_human_ack") or 0)
+    if status == "active" and remind_after > 0 and since_ack > remind_after:
+        reasons.append(
+            f"human_reminder: completed {since_ack} continuous rounds (> {remind_after}-round threshold) "
+            "without convergence; paused for manual intervention (stop or resume)"
+        )
+        status = "paused"
+
+    # 5. Optional per-round human checkpoint (always AFTER completing full round)
     if status == "active" and term.get("pause_each_round"):
         reasons.append("pause_each_round enabled (awaiting user go-ahead for next round)")
         status = "paused"
@@ -879,7 +892,7 @@ def _open_next_round(
         st = load_state(root, lt)
         if not st:
             raise RuntimeError(f"loop_state not initialized in {root}; run 'configure' first")
-        if st.get("status") in {"completed", "budget_exhausted"} and not force:
+        if st.get("status") in TERMINAL_STATUSES and not force:
             return False, {
                 "ok": False,
                 "should_continue": False,
@@ -1182,6 +1195,7 @@ def _record_round_core(
         }
         existing_rounds.append(rec)
         st["rounds"] = existing_rounds
+        st["rounds_since_human_ack"] = int(st.get("rounds_since_human_ack") or 0) + 1
 
         should_continue, stop_reasons, next_status = evaluate_termination(st, rec)
         st["status"] = next_status
@@ -1199,6 +1213,8 @@ def _record_round_core(
         "round_record": rec,
         "should_continue": should_continue,
         "stop_reasons": stop_reasons,
+        "reminder_triggered": any("human_reminder:" in r for r in stop_reasons),
+        "rounds_since_human_ack": int(st_after.get("rounds_since_human_ack") or 0),
         "status": st_after["status"],
         "remaining_open_issues": st_after["open_issues"],
     }
@@ -1303,6 +1319,8 @@ def cmd_configure(args: argparse.Namespace) -> int:
         base["termination"]["max_rounds"] = max(1, int(args.max_rounds))
     if args.min_rounds is not None:
         base["termination"]["min_rounds_for_completion"] = max(1, int(args.min_rounds))
+    if getattr(args, "remind_after_rounds", None) is not None:
+        base["termination"]["remind_after_rounds"] = max(0, int(args.remind_after_rounds))
     if args.stop_when_zero_p1:
         base["termination"]["require_zero_p1"] = True
     if args.require_evidence:
@@ -1331,6 +1349,7 @@ def cmd_configure(args: argparse.Namespace) -> int:
             "roadmap_md": str(wf_dir / "ROADMAP.md"),
             "status": "active",
             "current_round": existing.get("current_round", 0) if keep_history else 0,
+            "rounds_since_human_ack": int(existing.get("rounds_since_human_ack") or 0) if keep_history else 0,
             "open_issues": existing.get("open_issues", []) if keep_history else [],
             "rounds": existing.get("rounds", []) if keep_history else [],
             **base,
@@ -1667,23 +1686,112 @@ def cmd_run_cycle(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_stop(args: argparse.Namespace) -> int:
+    """Manually stop a loop (e.g., after >4-round human reminder) and immediately revoke router auth."""
+    root = daemon.normalize_local_path(args.project_root)
+    lt = _resolve_loop_type(root, args.loop_type)
+    reason = args.reason or "manually stopped by user"
+    with loop_state_lock(root, lt):
+        st = load_state(root, lt)
+        if not st:
+            raise RuntimeError(f"loop_state not initialized in {root}")
+        st["status"] = "stopped_by_user"
+        st["stop_reason"] = reason
+        st["stopped_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        reasons = list(st.get("last_stop_reasons") or [])
+        reasons.append(f"stopped_by_user: {reason}")
+        st["last_stop_reasons"] = reasons[-10:]
+        save_state(root, st)
+        st_after = json.loads(json.dumps(st))
+
+    if st_after.get("loop_type") == "code":
+        sync_active_loop_router_context(st_after)
+
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "loop_type": st_after["loop_type"],
+                "status": st_after["status"],
+                "current_round": st_after.get("current_round", 0),
+                "stop_reason": reason,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_resume(args: argparse.Namespace) -> int:
+    """Resume a paused loop after human acknowledgement, resetting rounds_since_human_ack to 0."""
+    root = daemon.normalize_local_path(args.project_root)
+    lt = _resolve_loop_type(root, args.loop_type)
+    with loop_state_lock(root, lt):
+        st = load_state(root, lt)
+        if not st:
+            raise RuntimeError(f"loop_state not initialized in {root}")
+        cur_status = str(st.get("status") or "")
+        if cur_status in TERMINAL_STATUSES and not args.force:
+            raise RuntimeError(
+                f"cannot resume terminal status '{cur_status}'; reconfigure or pass --force"
+            )
+        st["status"] = "active"
+        st["rounds_since_human_ack"] = 0
+        st["last_human_ack_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        if args.note:
+            st["last_human_note"] = args.note
+        save_state(root, st)
+        st_after = json.loads(json.dumps(st))
+
+    if st_after.get("loop_type") == "code":
+        sync_active_loop_router_context(st_after)
+
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "loop_type": st_after["loop_type"],
+                "status": st_after["status"],
+                "current_round": st_after.get("current_round", 0),
+                "rounds_since_human_ack": 0,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
 def cmd_while_loop(args: argparse.Namespace) -> int:
-    """True while-loop executor: runs full rounds continuously until completed, budget_exhausted, or paused."""
+    """True while-loop executor: runs full rounds continuously until completed, budget_exhausted, stopped_by_user, or paused."""
     root = daemon.normalize_local_path(args.project_root)
     lt = _resolve_loop_type(root, args.loop_type)
     history: list[dict[str, Any]] = []
     final_status = "unknown"
     stop_reasons: list[str] = []
+    first_iter = True
 
     while True:
         st = load_state(root, lt)
         if not st:
             raise RuntimeError(f"loop_state not initialized in {root}; run 'configure' first")
         cur_status = str(st.get("status") or "")
-        if cur_status in {"completed", "budget_exhausted"}:
+        if cur_status in TERMINAL_STATUSES:
             final_status = cur_status
             stop_reasons = list(st.get("last_stop_reasons") or [])
             break
+
+        # Explicitly invoking while-loop on a paused loop acknowledges the prior human checkpoint
+        if first_iter and cur_status == "paused":
+            with loop_state_lock(root, lt):
+                st_p = load_state(root, lt)
+                if st_p and st_p.get("status") == "paused":
+                    st_p["status"] = "active"
+                    st_p["rounds_since_human_ack"] = 0
+                    st_p["last_human_ack_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+                    save_state(root, st_p)
+        first_iter = False
 
         next_r = len(st.get("rounds") or []) + 1
         slug = f"{args.slug_prefix}_r{next_r:02d}" if args.slug_prefix else None
@@ -1752,12 +1860,14 @@ def cmd_while_loop(args: argparse.Namespace) -> int:
             "batch": opened["batch"]["batch_name"],
             "status": recorded["status"],
             "should_continue": recorded["should_continue"],
+            "reminder_triggered": recorded.get("reminder_triggered", False),
+            "rounds_since_human_ack": recorded.get("rounds_since_human_ack", 0),
             "stop_reasons": recorded["stop_reasons"],
         })
         final_status = str(recorded["status"])
         stop_reasons = list(recorded["stop_reasons"])
 
-        # Human intervention (`paused`) or terminal (`completed` / `budget_exhausted`) stops ONLY after full round!
+        # Human intervention (`paused` / reminder) or terminal (`completed` / `budget_exhausted`) stops ONLY after full round!
         if not recorded["should_continue"]:
             break
 
@@ -1768,6 +1878,7 @@ def cmd_while_loop(args: argparse.Namespace) -> int:
                 "loop_type": lt,
                 "rounds_executed": len(history),
                 "final_status": final_status,
+                "reminder_triggered": any("human_reminder:" in r for r in stop_reasons),
                 "stop_reasons": stop_reasons,
                 "history": history,
             },
@@ -1831,6 +1942,7 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--anchor", action="append")
     sp.add_argument("--max-rounds", type=int)
     sp.add_argument("--min-rounds", type=int, help="Minimum rounds before completion gate can pass (default 1)")
+    sp.add_argument("--remind-after-rounds", type=int, help="Pause & remind human after exceeding N continuous rounds (default 4; 0 disables)")
     sp.add_argument("--stop-verdict", action="append")
     sp.add_argument("--stop-when-zero-p1", action="store_true")
     sp.add_argument("--require-evidence", action="store_true", help="Require verified commit+evidence+tests+dual approval (default on for code loop)")
@@ -1918,6 +2030,19 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--tier2-verdict", help="Tier-2 Web reviewer verdict (required for strict Code Loop completion)")
     sp.add_argument("--summary")
     sp.set_defaults(func=cmd_record_round)
+
+    sp = sub.add_parser("stop", help="Manually stop a loop and revoke workspace router authorization")
+    sp.add_argument("project_root")
+    sp.add_argument("--loop-type", choices=["code", "paper"])
+    sp.add_argument("--reason", help="Reason for manual stop")
+    sp.set_defaults(func=cmd_stop)
+
+    sp = sub.add_parser("resume", help="Resume a paused loop after human acknowledgement (resets reminder counter)")
+    sp.add_argument("project_root")
+    sp.add_argument("--loop-type", choices=["code", "paper"])
+    sp.add_argument("--note", help="Human guidance note logged on resume")
+    sp.add_argument("--force", action="store_true")
+    sp.set_defaults(func=cmd_resume)
 
     sp = sub.add_parser("status", help="Show code & paper loop configurations, round counts, and open issues")
     sp.add_argument("project_root")
