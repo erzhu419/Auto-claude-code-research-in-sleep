@@ -231,6 +231,12 @@ TOOLS: list[dict[str, Any]] = [
                 "model": {"type": "string", "description": "Model to select (defaults: 'Neon' on Gemini, '6 Pro' on ChatGPT)."},
                 "effort": {"type": "string", "description": "Reasoning effort to select (default 'max' for highest intensity)."},
                 "open_url": {"type": "string", "description": "Optional URL (e.g. ChatGPT Project '/g/g-p-.../project' or 'https://gemini.google.com/app')."},
+                "client_id": {"type": "string", "description": "Optional Chrome profile client_id (from web_relay_status) to pin this thread to a specific logged-in browser profile."},
+                "exclude_client_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional Chrome profile client_ids to skip (e.g. a profile whose ChatGPT 6 Pro hit quota downgrade).",
+                },
                 "force_bind": {"type": "boolean"},
             },
             "required": ["site"],
@@ -240,23 +246,30 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "web_relay_rollover",
         "description": (
-            "Handle ChatGPT/Gemini conversation length limits cleanly: silently opens a fresh "
-            "background tab inside the SAME ChatGPT Project (/g/g-p-.../project) or Gemini workspace "
-            "(never stealing window focus), verifies the active model label matches expected_model, "
-            "archives the maxed-out thread URL into bindings[alias].previous_threads, and rebinds "
-            "the alias ready for a rollover carryover .md handoff. If the model does not match "
-            "(e.g. defaulted to 6.2 instead of 6 Pro), returns needs_model_switch=true without "
-            "overwriting the alias so the user can switch model once."
+            "Handle ChatGPT/Gemini conversation length limits OR cross-profile ChatGPT Pro downgrade failover cleanly: "
+            "silently opens a fresh background tab (in the same Project for length-limit rollover, or on https://chatgpt.com/ "
+            "inside another signed-in Chrome profile when switch_profile=true), verifies expected_model, archives the old thread "
+            "into bindings[alias].previous_threads, and rebinds the alias ready for a context-carryover .md handoff."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "alias": {"type": "string", "description": "Bound project thread alias to roll over (e.g. 'hegel')."},
                 "expected_model": {"type": "string", "description": "Optional expected model label (e.g. '6 Pro'); defaults to the previous thread's recorded model_label."},
-                "open_url": {"type": "string", "description": "Optional explicit new-chat URL; defaults to the same ChatGPT Project /project URL or site home."},
+                "open_url": {"type": "string", "description": "Optional explicit new-chat URL; defaults to the same ChatGPT Project /project URL (or https://chatgpt.com/ when switch_profile=true)."},
                 "site": {"type": "string", "enum": ["chatgpt", "gemini"]},
+                "client_id": {"type": "string", "description": "Optional explicit target Chrome profile client_id."},
+                "exclude_client_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional Chrome profile client_ids to exclude when picking target profile.",
+                },
+                "switch_profile": {
+                    "type": "boolean",
+                    "description": "If true, switch to a DIFFERENT online Chrome profile serving the same site (auto-excluding the current profile and using clean site home URL for cross-account safety). Always attach a context carryover brief when sending on the new profile!",
+                },
                 "force_bind": {"type": "boolean", "description": "If true, rebind even when detected model differs from expected_model."},
-                "reason": {"type": "string", "description": "Archive note for the retired thread (default 'thread_limit_reached')."},
+                "reason": {"type": "string", "description": "Archive note for the retired thread (e.g. 'thread_limit_reached' or 'model_downgrade_failover')."},
             },
             "required": ["alias"],
             "additionalProperties": False,

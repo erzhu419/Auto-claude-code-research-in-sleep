@@ -172,6 +172,8 @@ def cmd_new_thread(args: argparse.Namespace) -> int:
         "model": args.model,
         "effort": args.effort,
         "open_url": args.open_url,
+        "client_id": args.client_id,
+        "exclude_client_ids": args.exclude_client_id or None,
         "force_bind": args.force_bind,
     }
     payload = {k: v for k, v in payload.items() if v is not None and v is not False}
@@ -198,6 +200,9 @@ def cmd_rollover(args: argparse.Namespace) -> int:
         "expected_model": args.expected_model,
         "open_url": args.open_url,
         "site": args.site,
+        "client_id": args.client_id,
+        "exclude_client_ids": args.exclude_client_id or None,
+        "switch_profile": args.switch_profile,
         "force_bind": args.force_bind,
         "reason": args.reason,
     }
@@ -287,6 +292,8 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--model", help="Target model (defaults: Neon on Gemini, 6 Pro on ChatGPT)")
     sp.add_argument("--effort", help="Target effort (default: max)")
     sp.add_argument("--open-url", help="Optional explicit URL (e.g. ChatGPT Project /project URL)")
+    sp.add_argument("--client-id", help="Optional target Chrome profile client_id")
+    sp.add_argument("--exclude-client-id", action="append", help="Chrome profile client_id(s) to exclude (repeatable)")
     sp.add_argument("--force-bind", action="store_true")
     sp.set_defaults(func=cmd_new_thread)
 
@@ -298,11 +305,14 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--effort")
     sp.set_defaults(func=cmd_select_model)
 
-    sp = sub.add_parser("rollover", help="Open a background new thread in the same Project and rebind alias")
+    sp = sub.add_parser("rollover", help="Open a background new thread (same Project or switched Chrome profile) and rebind alias")
     sp.add_argument("alias")
     sp.add_argument("--expected-model", help="Require matching model label (e.g. '6 Pro') before auto-rebinding")
-    sp.add_argument("--open-url", help="Explicit new-chat URL (defaults to same ChatGPT Project or site home)")
+    sp.add_argument("--open-url", help="Explicit new-chat URL (defaults to same ChatGPT Project or clean site home when switching profiles)")
     sp.add_argument("--site", choices=["chatgpt", "gemini"])
+    sp.add_argument("--client-id", help="Optional explicit target Chrome profile client_id")
+    sp.add_argument("--exclude-client-id", action="append", help="Chrome profile client_id(s) to exclude (repeatable)")
+    sp.add_argument("--switch-profile", action="store_true", help="Switch to a different online Chrome profile for failover (auto-excludes current profile)")
     sp.add_argument("--force-bind", action="store_true")
     sp.add_argument("--reason", default="thread_limit_reached")
     sp.set_defaults(func=cmd_rollover)

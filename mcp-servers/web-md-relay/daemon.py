@@ -46,6 +46,8 @@ STATE_DIR = Path(
 TOKEN_FILE = STATE_DIR / "token"
 PID_FILE = STATE_DIR / "daemon.pid"
 BINDINGS_FILE = STATE_DIR / "bindings.json"
+PROFILE_COOLDOWNS_FILE = STATE_DIR / "profile_cooldowns.json"
+DEFAULT_PROFILE_COOLDOWN_SEC = 3 * 3600.0
 JOBS_DIR = STATE_DIR / "jobs"
 LOG_FILE = STATE_DIR / "daemon.log"
 
@@ -439,6 +441,7 @@ class RelayJob:
     tab_id: int | None = None
     thread_url: str | None = None
     site: str | None = None
+    client_id: str | None = None
     expected_model: str | None = None
     model_label: str | None = None
     turn_model_slug: str | None = None
@@ -447,6 +450,8 @@ class RelayJob:
     model_downgrade_suspected: bool = False
     model_downgrade_severity: str | None = None  # "confirmed" | "suspected_fast_reply" | None
     model_downgrade_reason: str | None = None
+    alternate_profiles: list[str] = field(default_factory=list)
+    failover_recommended: bool = False
     delivery_mode: str | None = None
     phase_detail: str = ""
     waiting_reason: str | None = None
@@ -474,6 +479,7 @@ class RelayJob:
             "site": self.site,
             "tab_id": self.tab_id,
             "thread_url": self.thread_url,
+            "client_id": self.client_id,
             "expected_model": self.expected_model,
             "model_label": self.model_label,
             "turn_model_slug": self.turn_model_slug,
@@ -482,6 +488,8 @@ class RelayJob:
             "model_downgrade_suspected": self.model_downgrade_suspected,
             "model_downgrade_severity": self.model_downgrade_severity,
             "model_downgrade_reason": self.model_downgrade_reason,
+            "alternate_profiles": self.alternate_profiles,
+            "failover_recommended": self.failover_recommended,
             "target": self.target,
             "mode": self.mode,
             "delivery_mode": self.delivery_mode,
@@ -528,12 +536,98 @@ class RelayHub:
         self.ext_last_seen: float | None = None
         self.tabs: list[dict[str, Any]] = []
         self.bindings: dict[str, dict[str, Any]] = self._load_bindings()
+        self.profile_cooldowns: dict[str, dict[str, Any]] = self._load_profile_cooldowns()
         self.jobs: dict[str, RelayJob] = {}
         self._load_persisted_jobs()
         self._tab_locks: dict[str, asyncio.Lock] = {}
         self._pending_rpc: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._job_tasks: dict[str, asyncio.Task[None]] = {}
         self._job_clients: dict[str, str] = {}
+
+    def _load_profile_cooldowns(self) -> dict[str, dict[str, Any]]:
+        if PROFILE_COOLDOWNS_FILE.is_file():
+            try:
+                data = json.loads(PROFILE_COOLDOWNS_FILE.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    now = time.time()
+                    return {
+                        k: v for k, v in data.items()
+                        if isinstance(v, dict) and float(v.get("expires_at") or 0.0) > now
+                    }
+            except (OSError, ValueError):
+                pass
+        return {}
+
+    def _save_profile_cooldowns(self) -> None:
+        ensure_state_dir()
+        now = time.time()
+        live = {
+            k: v for k, v in self.profile_cooldowns.items()
+            if isinstance(v, dict) and float(v.get("expires_at") or 0.0) > now
+        }
+        self.profile_cooldowns = live
+        atomic_write_text(PROFILE_COOLDOWNS_FILE, json.dumps(live, ensure_ascii=False, indent=2) + "\n")
+
+    @staticmethod
+    def _cooldown_key(client_id: str, site: str) -> str:
+        return f"{client_id}::{site.lower()}"
+
+    def mark_profile_cooldown(
+        self,
+        client_id: str | None,
+        site: str | None,
+        *,
+        reason: str = "model_downgrade",
+        severity: str | None = None,
+        duration_sec: float = DEFAULT_PROFILE_COOLDOWN_SEC,
+    ) -> None:
+        if not client_id or not site:
+            return
+        now = time.time()
+        self.profile_cooldowns[self._cooldown_key(client_id, site)] = {
+            "client_id": client_id,
+            "site": site.lower(),
+            "reason": reason,
+            "severity": severity,
+            "marked_at": now,
+            "expires_at": now + max(60.0, float(duration_sec)),
+        }
+        self._save_profile_cooldowns()
+
+    def get_profile_cooldown(self, client_id: str, site: str | None) -> dict[str, Any] | None:
+        if not client_id or not site:
+            return None
+        rec = self.profile_cooldowns.get(self._cooldown_key(client_id, site))
+        if not isinstance(rec, dict):
+            return None
+        if float(rec.get("expires_at") or 0.0) <= time.time():
+            self.profile_cooldowns.pop(self._cooldown_key(client_id, site), None)
+            return None
+        return rec
+
+    def find_alternate_profiles(
+        self,
+        site: str | None,
+        *,
+        exclude_client_ids: list[str] | set[str] | None = None,
+        only_healthy: bool = True,
+    ) -> list[str]:
+        if not site:
+            return []
+        excl = set(exclude_client_ids or [])
+        cands: list[tuple[int, int, float, str]] = []
+        for c in self._active_clients():
+            if c.client_id in excl:
+                continue
+            site_tabs = [t for t in c.tabs if t.get("site") == site]
+            if not site_tabs:
+                continue
+            cooled = self.get_profile_cooldown(c.client_id, site) is not None
+            if only_healthy and cooled:
+                continue
+            cands.append((0 if cooled else 1, len(site_tabs), c.last_seen, c.client_id))
+        cands.sort(reverse=True)
+        return [cid for _, _, _, cid in cands]
 
     @property
     def ext_ws(self) -> WebSocketConnection | None:
@@ -569,6 +663,9 @@ class RelayHub:
         target: dict[str, Any] | None = None,
         site: str | None = None,
         client_id: str | None = None,
+        exclude_client_ids: list[str] | set[str] | None = None,
+        prefer_non_cooled: bool = True,
+        require_site_tab: bool = False,
     ) -> ExtClient:
         active = self._active_clients()
         if not active:
@@ -576,50 +673,72 @@ class RelayHub:
                 "Chrome extension is not connected to daemon. "
                 "Load the unpacked extension in Chrome and confirm its badge shows ON."
             )
-        if len(active) == 1:
-            return active[0]
+        excl = {str(x).strip() for x in (exclude_client_ids or []) if x}
+        pool = [c for c in active if c.client_id not in excl]
+        if not pool:
+            raise RuntimeError(
+                f"No alternate Chrome profile available (excluded={sorted(excl)}, connected={[c.client_id for c in active]})."
+            )
 
         tgt = target or {}
-        # 1. Explicit client_id or saved binding client_id
+        want_site = site or tgt.get("site")
+        if require_site_tab and want_site:
+            site_pool = [c for c in pool if any(t.get("site") == want_site for t in c.tabs)]
+            if not site_pool:
+                raise RuntimeError(
+                    f"No alternate Chrome profile has an open '{want_site}' tab "
+                    f"(excluded={sorted(excl)}). Open {want_site} in another signed-in Chrome profile first."
+                )
+            pool = site_pool
+
+        if len(pool) == 1:
+            return pool[0]
+
+        # 1. Explicit client_id or saved binding client_id (unless excluded)
         want_cid = client_id or tgt.get("client_id")
         if not want_cid and tgt.get("alias"):
             b = self.bindings.get(str(tgt["alias"]))
             if b:
                 want_cid = b.get("client_id")
+        if want_cid in excl:
+            want_cid = None
 
-        # 2. Exact open tab_id match across profiles (highest truth!)
+        # 2. Exact open tab_id match across eligible profiles (highest truth!)
         want_tab_id = tgt.get("tab_id")
         if want_tab_id is not None:
-            for c in active:
+            for c in pool:
                 if any(t.get("tab_id") == want_tab_id for t in c.tabs):
                     return c
 
-        # 3. Exact conversation thread_url match across profiles
+        # 3. Exact conversation thread_url match across eligible profiles
         want_url = (tgt.get("thread_url") or "").split("?")[0].split("#")[0].rstrip("/")
         if want_url and is_specific_conversation_url(want_url):
-            for c in active:
+            for c in pool:
                 for t in c.tabs:
                     tu = (t.get("url") or "").split("?")[0].split("#")[0].rstrip("/")
                     if tu == want_url or tu.startswith(want_url + "/"):
                         return c
 
-        if want_cid and want_cid in self.ext_clients and not self.ext_clients[want_cid].ws.closed:
-            return self.ext_clients[want_cid]
+        if want_cid:
+            for c in pool:
+                if c.client_id == want_cid:
+                    return c
 
-        # 4. Site affinity: prefer the Chrome profile that already has active chats on this site
-        want_site = site or tgt.get("site")
+        # 4. Site affinity (prefer healthy non-cooled profiles for want_site first!)
         if want_site:
-            def _site_score(c: ExtClient) -> tuple[int, int, float]:
+            def _site_score(c: ExtClient) -> tuple[int, int, int, int, float]:
                 site_tabs = [t for t in c.tabs if t.get("site") == want_site]
+                has_site = 1 if site_tabs else 0
+                non_cooled = 1 if (not prefer_non_cooled or self.get_profile_cooldown(c.client_id, want_site) is None) else 0
                 specific = sum(1 for t in site_tabs if is_specific_conversation_url(t.get("url")))
-                return (specific, len(site_tabs), c.last_seen)
+                return (has_site, non_cooled, specific, len(site_tabs), c.last_seen)
 
-            ranked = sorted(active, key=_site_score, reverse=True)
-            if _site_score(ranked[0])[1] > 0:
+            ranked = sorted(pool, key=_site_score, reverse=True)
+            if _site_score(ranked[0])[0] > 0:
                 return ranked[0]
 
-        # 5. Fallback: most recently active profile
-        return max(active, key=lambda c: c.last_seen)
+        # 5. Fallback: most recently active eligible profile
+        return max(pool, key=lambda c: c.last_seen)
 
     def _load_bindings(self) -> dict[str, dict[str, Any]]:
         if BINDINGS_FILE.is_file():
@@ -813,6 +932,8 @@ class RelayHub:
         model: str | None = None,
         effort: str | None = None,
         open_url: str | None = None,
+        client_id: str | None = None,
+        exclude_client_ids: list[str] | None = None,
         auto_bind: bool = True,
         force_bind: bool = False,
     ) -> dict[str, Any]:
@@ -832,7 +953,13 @@ class RelayHub:
         req_effort = effort if effort is not None else def_effort
         target_url = open_url or ("https://gemini.google.com/app" if site == "gemini" else "https://chatgpt.com/")
 
-        client = self._pick_client(site=site)
+        client = self._pick_client(
+            site=site,
+            client_id=client_id,
+            exclude_client_ids=exclude_client_ids,
+            prefer_non_cooled=True,
+            require_site_tab=bool(exclude_client_ids),
+        )
         res = await self.rpc_extension(
             "open_new_thread",
             {
@@ -871,6 +998,7 @@ class RelayHub:
             "ok": True,
             "alias": final_alias,
             "site": res.get("site") or site,
+            "client_id": client.client_id,
             "bound": bool(binding),
             "needs_model_switch": bool(req_model and not model_matches),
             "waiting_human": waiting_human,
@@ -892,6 +1020,9 @@ class RelayHub:
         select_effort: str | None = None,
         open_url: str | None = None,
         site: str | None = None,
+        client_id: str | None = None,
+        exclude_client_ids: list[str] | None = None,
+        switch_profile: bool = False,
         force_bind: bool = False,
         reason: str = "thread_limit_reached",
     ) -> dict[str, Any]:
@@ -907,14 +1038,40 @@ class RelayHub:
                 target_site = "chatgpt"
             elif "gemini.google.com" in low:
                 target_site = "gemini"
-        target_url = open_url or derive_new_thread_url(old.get("thread_url") if old else None, target_site)
-        exp_model = expected_model if expected_model is not None else (old.get("model_label") if old else None)
 
-        client = self._pick_client(
-            target={"alias": alias, "site": target_site, "tab_id": old.get("tab_id") if old else None, "thread_url": old.get("thread_url") if old else None},
-            site=target_site,
-            client_id=old.get("client_id") if old else None,
-        )
+        old_cid = old.get("client_id") if old else None
+        excl = [str(x).strip() for x in (exclude_client_ids or []) if x]
+        if switch_profile and old_cid and old_cid not in excl:
+            excl.append(old_cid)
+            if any(k in reason.lower() for k in ("downgrade", "quota", "limit", "failover")):
+                self.mark_profile_cooldown(old_cid, target_site, reason=reason)
+
+        # Cross-account safety: NEVER open Account A's private ChatGPT Project (/g/g-p-.../project) inside Account B!
+        if open_url:
+            target_url = open_url
+        elif switch_profile or (client_id and old_cid and client_id != old_cid):
+            target_url = "https://gemini.google.com/app" if target_site == "gemini" else "https://chatgpt.com/"
+        else:
+            target_url = derive_new_thread_url(old.get("thread_url") if old else None, target_site)
+
+        exp_model = expected_model if expected_model is not None else (old.get("model_label") if old else None)
+        eff = select_effort or ("max" if (exp_model and re.search(r"\bpro\b|neon", exp_model, re.I)) else None)
+
+        if switch_profile or client_id or excl:
+            client = self._pick_client(
+                site=target_site,
+                client_id=client_id,
+                exclude_client_ids=excl,
+                prefer_non_cooled=True,
+                require_site_tab=bool(switch_profile or excl),
+            )
+        else:
+            client = self._pick_client(
+                target={"alias": alias, "site": target_site, "tab_id": old.get("tab_id") if old else None, "thread_url": old.get("thread_url") if old else None},
+                site=target_site,
+                client_id=old_cid,
+            )
+
         res = await self.rpc_extension(
             "open_new_thread",
             {
@@ -922,7 +1079,7 @@ class RelayHub:
                 "site": target_site or "chatgpt",
                 "expected_model": exp_model,
                 "select_model": exp_model,
-                "select_effort": select_effort,
+                "select_effort": eff,
             },
             timeout=45.0,
             client=client,
@@ -934,6 +1091,7 @@ class RelayHub:
         actual_model = res.get("model_label")
         model_matches = bool(res.get("model_matches", True))
         should_rebind = (not waiting_human) and (model_matches or force_bind or not exp_model)
+        switched = bool(old_cid and client.client_id != old_cid)
 
         if should_rebind:
             binding = self._upsert_binding(
@@ -951,6 +1109,9 @@ class RelayHub:
                 "ok": True,
                 "alias": alias,
                 "rebound": True,
+                "switched_profile": switched,
+                "previous_client_id": old_cid,
+                "client_id": client.client_id,
                 "needs_model_switch": False,
                 "waiting_human": None,
                 "expected_model": exp_model,
@@ -1035,6 +1196,8 @@ class RelayHub:
 
         if msg.get("tab_id") is not None:
             job.tab_id = msg["tab_id"]
+        if client is not None:
+            job.client_id = client.client_id
         if msg.get("model_label"):
             job.model_label = str(msg["model_label"])
         if msg.get("turn_model_slug"):
@@ -1053,8 +1216,9 @@ class RelayHub:
 
         # Evaluate downgrade BEFORE mutating alias binding so a downgraded reply never clobbers expected "6 Pro"
         if msg.get("event") == "completed":
+            eff_site = msg.get("site") or job.site
             suspected, sev, reason = assess_model_downgrade(
-                site=msg.get("site") or job.site,
+                site=eff_site,
                 expected_model=job.expected_model,
                 actual_model_label=job.model_label,
                 turn_model_slug=job.turn_model_slug,
@@ -1068,6 +1232,21 @@ class RelayHub:
             job.model_downgrade_suspected = suspected
             job.model_downgrade_severity = sev
             job.model_downgrade_reason = reason
+            if suspected:
+                active_cid = job.client_id or (client.client_id if client else None)
+                self.mark_profile_cooldown(
+                    active_cid,
+                    eff_site,
+                    reason=reason or "model_downgrade",
+                    severity=sev,
+                )
+                alts = self.find_alternate_profiles(
+                    eff_site,
+                    exclude_client_ids=[active_cid] if active_cid else None,
+                    only_healthy=True,
+                )
+                job.alternate_profiles = alts
+                job.failover_recommended = bool(alts)
 
         preserve_model = job.expected_model if (job.model_downgrade_suspected and job.expected_model) else job.model_label
         if msg.get("thread_url"):
@@ -1389,6 +1568,7 @@ class RelayHub:
             "site": job.site,
             "tab_id": job.tab_id,
             "thread_url": job.thread_url,
+            "client_id": job.client_id,
             "expected_model": job.expected_model,
             "model_label": job.model_label,
             "turn_model_slug": job.turn_model_slug,
@@ -1397,6 +1577,8 @@ class RelayHub:
             "model_downgrade_suspected": job.model_downgrade_suspected,
             "model_downgrade_severity": job.model_downgrade_severity,
             "model_downgrade_reason": job.model_downgrade_reason,
+            "alternate_profiles": job.alternate_profiles,
+            "failover_recommended": job.failover_recommended,
             "thread_limit_reached": job.thread_limit_reached,
             "suggested_new_thread_url": job.suggested_new_thread_url,
             "target": job.target,
@@ -1582,6 +1764,7 @@ class RelayHub:
                     return
 
                 self._job_clients[job.job_id] = chosen_client.client_id
+                job.client_id = chosen_client.client_id
                 job.state = "dispatching"
                 job.phase_detail = "dispatching to Chrome extension"
                 self._notify_job(job)
@@ -1715,6 +1898,7 @@ class RelayHub:
                     "tabs_count": len(c.tabs),
                     "sites": sorted({str(t.get("site")) for t in c.tabs if t.get("site")}),
                     "last_seen_sec_ago": round(time.time() - c.last_seen, 1),
+                    "chatgpt_cooldown": self.get_profile_cooldown(c.client_id, "chatgpt"),
                 }
                 for c in active_clients
             ],
@@ -2019,6 +2203,8 @@ class RelayServer:
                     model=body.get("model"),
                     effort=body.get("effort"),
                     open_url=body.get("open_url"),
+                    client_id=body.get("client_id"),
+                    exclude_client_ids=body.get("exclude_client_ids"),
                     auto_bind=bool(body.get("auto_bind", True)),
                     force_bind=bool(body.get("force_bind", False)),
                 )
@@ -2059,6 +2245,9 @@ class RelayServer:
                     select_effort=body.get("select_effort"),
                     open_url=body.get("open_url"),
                     site=body.get("site"),
+                    client_id=body.get("client_id"),
+                    exclude_client_ids=body.get("exclude_client_ids"),
+                    switch_profile=bool(body.get("switch_profile", False)),
                     force_bind=bool(body.get("force_bind", False)),
                     reason=str(body.get("reason") or "thread_limit_reached"),
                 )

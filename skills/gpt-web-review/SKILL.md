@@ -79,12 +79,18 @@ Use this skill for **fast, single-shot web review** of a local document or just-
    - If `state == "waiting_human"`, pause and tell the user what Chrome needs (login / verification), then resume polling after they confirm.
    - If `length_limit_detected == true` on a reused thread, call `web_relay_rollover` with a brief carryover summary and resend.
    - Note: the daemon automatically downloads all attachment cards into `attachments_dir` and safely auto-extracts any `.zip` files (Zip-Slip / symlink / zip-bomb guarded), returning `extracted_dir` and `extracted_files` in the job result.
-4. **Silent `6 Pro` Downgrade Guard (Quota Cap Detection — CRITICAL)**:
+4. **Silent `6 Pro` Downgrade Guard & Auto Cross-Profile Failover WITH Context Carryover (CRITICAL)**:
    - ChatGPT Web can silently hit its `6 Pro` quota cap and fall back to a cheaper/faster model while keeping the conversation alive (true `6 Pro` deep reviews typically think for many minutes, often 10–25+ min, whereas a downgraded cheaper model finishes in ~1–3 min).
-   - On completion, ALWAYS check `model_downgrade_suspected`, `model_downgrade_severity`, `model_downgrade_reason`, `model_label`, `turn_model_slug`, `thinking_sec`, and `elapsed_sec`:
+   - On completion, ALWAYS check `model_downgrade_suspected`, `model_downgrade_severity`, `model_downgrade_reason`, `model_label`, `turn_model_slug`, `thinking_sec`, `elapsed_sec`, `failover_recommended`, and `alternate_profiles`:
      - If `model_downgrade_suspected == true` (rate-limit banner, model label/slug drifted away from `6 Pro`, OR suspiciously fast `< 3–3.5 min` reply on a heavy document review):
        - **DO NOT** treat it as a valid `6 Pro` audit!
-       - Clearly report the exact telemetry (`model_label`, `turn_model_slug`, `thinking_sec`, `elapsed_sec`, `downgrade_notice`) to the user, flag the saved reply as likely downgraded, and **recommend switching to another ChatGPT Pro account in Chrome** (or another connected Chrome profile) so you can resend the exact same package on a fresh `6 Pro` thread.
+       - **If `failover_recommended == true` (another healthy ChatGPT Pro Chrome profile is online in `alternate_profiles`, max 1 retry per healthy profile)**:
+         1. **ALWAYS carry full context across accounts** (the backup Chrome profile is a separate ChatGPT account with ZERO shared memory or Projects):
+            - *If Turn 1 got downgraded*: keep the **exact same self-contained original `md_files` + full original prompt** (repo URL + 1–3 key docs + factual boundaries).
+            - *If Turn 2+ (reused thread) got downgraded*: write a concise, self-contained `<base_dir>/<YYYYMMDD_HHMM>_account_switch_context_brief.md` distilling project goal/URL, key decisions from all prior valid turns on the old account (excluding the discarded downgraded reply), current verified state, and this turn's exact review question; attach `[context_brief.md, <key_docs...>]`.
+         2. Call `web_relay_rollover(alias=..., expected_model="6 Pro", switch_profile=true, reason="model_downgrade_failover")` (daemon automatically puts the degraded profile in 3h cooldown, opens a clean `https://chatgpt.com/` `6 Pro` max tab on the healthy alternate Chrome profile without leaking private Project URLs across accounts, and rebinds the alias).
+         3. Re-run `web_relay_send` into a fresh `output_md` (e.g. `..._retry_p2_gpt6pro_review.md`) + fresh `attachments_dir`, poll until done, and verify the new reply is genuinely `6 Pro`.
+       - **If NO healthy alternate profile remains** (all connected ChatGPT profiles degraded, or only 1 ChatGPT profile connected): stop, report exact telemetry (`model_label`, `turn_model_slug`, `thinking_sec`, `elapsed_sec`, `downgrade_notice`), mark the saved file as suspected downgraded, and ask the user to switch ChatGPT Pro account in Chrome before resending.
 
 ### Step 4 — Read Everything Back & Present Actionable Synthesis
 
