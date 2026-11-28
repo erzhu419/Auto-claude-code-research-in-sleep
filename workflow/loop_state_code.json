@@ -4,9 +4,172 @@
   "wsl_project_root": "/home/erzhu419/mine_code/Auto-claude-code-research-in-sleep",
   "roadmap_md": "/home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/workflow/ROADMAP.md",
   "status": "running",
-  "current_round": 1,
-  "open_issues": [],
-  "rounds": [],
+  "current_round": 2,
+  "open_issues": [
+    {
+      "id": "R1-01",
+      "severity": "P0",
+      "source": "tier1+tier2",
+      "summary": "Cross-process race & 95% auto floor recheck in backup auto-redeem",
+      "status": "open",
+      "opened_round": 1
+    },
+    {
+      "id": "R1-02",
+      "severity": "P0",
+      "source": "tier1+tier2",
+      "summary": "Incomplete pool evidence, missing/past reset, NaN/Inf demand in backup guards",
+      "status": "open",
+      "opened_round": 1
+    },
+    {
+      "id": "R1-03",
+      "severity": "P0",
+      "source": "tier1+tier2",
+      "summary": "Pool-wide active_loop_context bleeds across projects and stays armed on disable",
+      "status": "open",
+      "opened_round": 1
+    },
+    {
+      "id": "R1-04",
+      "severity": "P0",
+      "source": "tier1+tier2",
+      "summary": "Fail-open fallback to default ~/.codex when routed selection fails/empty",
+      "status": "open",
+      "opened_round": 1
+    },
+    {
+      "id": "R1-05",
+      "severity": "P0",
+      "source": "tier1+tier2",
+      "summary": "Premature completed on max_rounds / ledger contradiction in evaluate_termination",
+      "status": "open",
+      "opened_round": 1
+    },
+    {
+      "id": "R1-06",
+      "severity": "P0",
+      "source": "tier2_elevated",
+      "summary": "Empty {} consume response treated as ok=True instead of checking outcome",
+      "status": "open",
+      "opened_round": 1
+    },
+    {
+      "id": "R1-07",
+      "severity": "P1",
+      "source": "tier1+tier2",
+      "summary": "Trigger A early returns suppress independent Trigger B imminent rescue",
+      "status": "open",
+      "opened_round": 1
+    },
+    {
+      "id": "R1-08",
+      "severity": "P1",
+      "source": "tier1+tier2",
+      "summary": "Fragile argv parsing for resume forms, --version, and path substring job-size",
+      "status": "open",
+      "opened_round": 1
+    },
+    {
+      "id": "R1-09",
+      "severity": "P0",
+      "source": "tier2_elevated",
+      "summary": "run-codex misses thread affinity capture and falls into selection on resume miss",
+      "status": "open",
+      "opened_round": 1
+    },
+    {
+      "id": "R1-10",
+      "severity": "P1",
+      "source": "tier1+tier2",
+      "summary": "Concurrent thread_accounts.json lost updates and silent alias overwrite",
+      "status": "open",
+      "opened_round": 1
+    },
+    {
+      "id": "R1-11",
+      "severity": "P0",
+      "source": "tier2_elevated",
+      "summary": "Cache resurrection race + concurrent headroom oversubscription without reservations",
+      "status": "open",
+      "opened_round": 1
+    },
+    {
+      "id": "R1-12",
+      "severity": "P1",
+      "source": "tier1+tier2",
+      "summary": "Pinned resumes use subprocess.call without SIGTERM/SIGINT forwarding",
+      "status": "open",
+      "opened_round": 1
+    },
+    {
+      "id": "R1-13",
+      "severity": "P1",
+      "source": "tier1+tier2",
+      "summary": "Blended intra-wave score can invert SRPT order (84% ahead of 85%)",
+      "status": "open",
+      "opened_round": 1
+    },
+    {
+      "id": "R1-14",
+      "severity": "P1",
+      "source": "tier1+tier2",
+      "summary": "MILP ignores ordinary_usage_allowed=false and secondary window limits",
+      "status": "open",
+      "opened_round": 1
+    },
+    {
+      "id": "R1-15",
+      "severity": "P0",
+      "source": "tier2_elevated",
+      "summary": "Unmerged stale routing save can overwrite terminal loop_state_code.json",
+      "status": "open",
+      "opened_round": 1
+    },
+    {
+      "id": "R1-16",
+      "severity": "P0",
+      "source": "tier2_added",
+      "summary": "Crash-safe PREPARED->SENT->CONFIRMED/FAILED/UNKNOWN consume tx state machine",
+      "status": "open",
+      "opened_round": 1
+    },
+    {
+      "id": "R1-17",
+      "severity": "P0",
+      "source": "tier2_added",
+      "summary": "Auth epoch & TOCTOU re-verification serialized between revoke and consume commit",
+      "status": "open",
+      "opened_round": 1
+    },
+    {
+      "id": "R1-18",
+      "severity": "P1",
+      "source": "tier2_added",
+      "summary": "Bind commit SHA, round ID, artifact/attachment SHA256, and test status into ledger",
+      "status": "open",
+      "opened_round": 1
+    }
+  ],
+  "rounds": [
+    {
+      "round": 1,
+      "batch": "03_diagnosis/batch_001_r01_e2e_audit",
+      "verdict": "needs_targeted_fix",
+      "p0_count": 11,
+      "p1_count": 7,
+      "unresolved_prev_count": 0,
+      "resolved_ids": [],
+      "new_issues_count": 18,
+      "new_direction_proposed": false,
+      "disagreement_status": "minor",
+      "goal_achieved": false,
+      "roadmap_updated": false,
+      "strategic_fork": false,
+      "summary": "Round 1 complete: Tier-1 Codex (zl701465) + git push ad6cbe0 + Tier-2 ChatGPT 6 Pro + silent attachment r01_web_pro_review.md (10681B); 18 must-fix items queued for Round 2.",
+      "recorded_at": "2026-11-28T12:06:50+0800"
+    }
+  ],
   "loop_type": "code",
   "steps": {
     "triage_and_plan": {
@@ -85,8 +248,8 @@
     "roadmap_anchor": "workflow/ROADMAP.md",
     "note": "Antigravity (Gemini) drives breakthroughs & owns final decisions; GPT (Codex Tier-1 + ChatGPT 6 Pro Tier-2) guards rigor against cheating, leakage, and shortcuts. Concrete P0 bugs/leaks/ledger mismatches MUST be fixed; overly conservative scope cuts may be overruled with written rationale. Every round cross-checks workflow/ROADMAP.md and may explicitly propose a ROADMAP_UPDATE if an initial framing proved too vague or flawed."
   },
-  "updated_at": "2026-11-28T11:58:15+0800",
-  "active_batch": "03_diagnosis/batch_001_r01_e2e_audit",
+  "updated_at": "2026-11-28T12:16:45+0800",
+  "active_batch": "03_diagnosis/batch_002_r02_e2e_closure",
   "codex_routing_last": {
     "selected": {
       "alias": "zl701465",
@@ -94,8 +257,9 @@
       "codex_home": "/home/erzhu419/.codex-accounts/zl701465",
       "tier": 1,
       "tier_label": "OPTIMAL_FREE",
-      "used_pct": 90.0,
-      "remaining_pct": 10.0,
+      "used_pct": 93.0,
+      "reserved_pct": 0.0,
+      "remaining_pct": 7.0,
       "is_cold": false,
       "bucket_type": "VOUCHER_UNLOCK",
       "effective_deadline": 1796068064.0,
@@ -103,23 +267,24 @@
       "resets_at": 1796119346,
       "resets_at_str": "12-01 18:02",
       "wave_index": 0,
-      "rho_natural_per_day": 0.0307,
-      "rho_voucher_chain_per_day": 0.292,
-      "score": 113.5713,
+      "rho_natural_per_day": 0.0216,
+      "rho_voucher_chain_per_day": 0.285,
+      "score": 109.7275,
       "available_vouchers": 4,
       "credits_balance": 9977.4279045,
       "alerts": [
         "DRAIN_URGENT_VOUCHER: 2 voucher(s) expiring within 4d (earliest 12-01 03:47)"
       ],
-      "reason": "wave 0 VOUCHER_UNLOCK (12-01 03:47), sunk=90% (rem 10% to unlock 100% reset), chain=29.2%/d, reset=12-01 18:02",
+      "reason": "wave 0 VOUCHER_UNLOCK (12-01 03:47), sunk=93% (rem 7% to unlock 100% reset), chain=28.5%/d, reset=12-01 18:02",
       "error": null
     },
     "ranked_summary": [
       {
         "alias": "zl701465",
         "email": "zl701465@gmail.com",
-        "used_pct": 90.0,
-        "remaining_pct": 10.0,
+        "used_pct": 93.0,
+        "reserved_pct": 0.0,
+        "remaining_pct": 7.0,
         "tier_label": "OPTIMAL_FREE",
         "bucket_type": "VOUCHER_UNLOCK",
         "effective_deadline_str": "12-01 03:47"
@@ -128,6 +293,7 @@
         "alias": "erzhu419-gmail",
         "email": "erzhu419@gmail.com",
         "used_pct": 25.0,
+        "reserved_pct": 0.0,
         "remaining_pct": 75.0,
         "tier_label": "OPTIMAL_FREE",
         "bucket_type": "VOUCHER_UNLOCK",
@@ -137,13 +303,15 @@
         "alias": "erzhu419-me",
         "email": "erzhu419@me.com",
         "used_pct": 6.0,
+        "reserved_pct": 0.0,
         "remaining_pct": 94.0,
         "tier_label": "OPTIMAL_FREE",
         "bucket_type": "VOUCHER_UNLOCK",
         "effective_deadline_str": "12-01 04:17"
       }
     ],
-    "expected_demand_windows": 0.18,
+    "expected_demand_windows": 0.09,
+    "auth_epoch": 2,
     "backup_auto_redeem_policy": {
       "enabled": true,
       "min_all_natural_reset_hours": 24.0,
@@ -168,6 +336,8 @@
         "alert": "DRAIN_URGENT_VOUCHER: 2 voucher(s) expiring within 4d (earliest 12-01 04:17)"
       }
     ],
-    "resolved_at": "2026-11-28T11:58:15+0800"
-  }
+    "resolved_at": "2026-11-28T12:16:45+0800"
+  },
+  "last_stop_reasons": [],
+  "state_version": 3
 }

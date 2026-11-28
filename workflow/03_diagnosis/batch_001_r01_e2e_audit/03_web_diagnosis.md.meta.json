@@ -1,0 +1,52 @@
+{
+  "job_id": "22b9a289861a4141",
+  "kind": "send",
+  "site": "chatgpt",
+  "tab_id": 1622377038,
+  "thread_url": "https://chatgpt.com/c/6b0a52d8-78b4-83ee-92b1-2e139b60a31c",
+  "model_label": "中",
+  "thread_limit_reached": false,
+  "suggested_new_thread_url": "https://chatgpt.com/",
+  "target": {
+    "alias": "Auto-claude-code-research-in-sleep-code-gpt",
+    "site": "chatgpt",
+    "tab_id": 1622377038,
+    "thread_url": "https://chatgpt.com/",
+    "open_new_tab": false
+  },
+  "delivery_mode": "attach:file_input",
+  "attachment_paths": [
+    "/home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/workflow/03_diagnosis/batch_001_r01_e2e_audit/01_handoff.md",
+    "/home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/workflow/03_diagnosis/batch_001_r01_e2e_audit/02_codex_audit.md"
+  ],
+  "downloaded_attachments": [
+    {
+      "name": "r01_web_pro_review.md",
+      "path": "/home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/workflow/03_diagnosis/batch_001_r01_e2e_audit/attachments/r01_web_pro_review.md",
+      "size_bytes": 10681,
+      "mime": "text/markdown"
+    }
+  ],
+  "output_md": "/home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/workflow/03_diagnosis/batch_001_r01_e2e_audit/03_web_diagnosis.md",
+  "response_chars": 4465,
+  "duration_sec": 85.6,
+  "captured_at": "2026-11-28T12:06:05+0800",
+  "thoughts_chars": 15,
+  "download_debug": [
+    {
+      "summary": {
+        "clicked": 1,
+        "directCount": 0,
+        "hookedCount": 1,
+        "interceptedCount": 0
+      }
+    },
+    {
+      "source": "anchor_hook",
+      "url": "blob://https://chatgpt.com/ce1afdf1-0851-45a7-b168-214b8fa862ca",
+      "attempts": [
+        "tab(include):ok:10681B"
+      ]
+    }
+  ]
+}
