@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
-"""Configurable 3-Tier Research Loop Controller (Code Loop & Paper Loop).
+"""Configurable 3-Tier Research Loop Controller (Code Loop & Paper Loop) with True While-Loop Engine.
 
 Hardened invariants (R1-03, R1-04, R1-05, R1-09, R1-11, R1-15, R1-17, R1-18):
-  - Per-loop stable file lock (`.loop_state_<type>.lock`) + monotonic `state_version`
-    prevents stale routing probes from reviving completed/paused/budget_exhausted loops.
-  - Non-nested locking discipline: releases per-loop lock before acquiring router pool.lock.
+  - Per-loop stable file lock (`.loop_state_<type>.lock`) + monotonic `(loop_id, state_version)`
+    CAS prevents stale probes or delayed `"running"` publishes from reviving revoked/terminal loops.
+  - Non-nested locking discipline: releases per-loop lock before acquiring router locks.
+  - Strict contiguous round sequence (must open and record 1, 2, ... sequentially; never skip Round 1).
   - Distinct non-success terminal status `budget_exhausted` at `max_rounds` (never false `completed`).
   - Ledger single-source-of-truth validation rejecting contradictory `p0_count`/`p1_count`,
-    explicit `goal_achieved=True` requirement, `min_rounds_for_completion`, and idempotent
-    `record-round` (identical replay succeeds; conflicting duplicate rejected).
-  - Workspace-scoped authorization sync/revocation in `loop_contexts.json` on every configure,
-    next-round, disable, pause, completion, or budget exhaustion.
-  - Unified fail-closed `run-codex` with shared thread-event capture, pre-selection resume
-    validation, quota reservation release, and process-group signal supervision.
-  - Verifiable evidence ledger binding commit SHA, round ID, artifact/attachment SHA256
-    hashes, and test verification status.
+    explicit `goal_achieved=True` requirement, `min_rounds_for_completion`, and full-payload
+    idempotent `record-round` (identical replay succeeds; ANY field/issue change rejected).
+  - Strictly fail-closed `run-codex` even when discovered pool is empty (NEVER falls back to `~/.codex`),
+    pre-selection resume affinity verification, quota reservations for BOTH fresh and resume runs,
+    and process-group signal supervision.
+  - Mandatory verifiable evidence & dual-model approval by default for Code Loop completion:
+    valid hex `commit_sha`, active-batch non-empty evidence files with SHA256 verification
+    (rejecting cross-round/tampered artifacts), `tests_verified=True`, and approved Tier-1/Tier-2 verdicts.
+  - True `while-loop` & `run-cycle` execution: loops until `should_continue == False`, pausing for
+    human decisions ONLY after completing a full round.
 """
 
 from __future__ import annotations
@@ -31,7 +34,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import codex_account_router as acct_router  # noqa: E402
@@ -40,6 +43,8 @@ import daemon  # noqa: E402
 import workflow_init  # noqa: E402
 
 TERMINAL_OR_PAUSED_STATUSES = {"completed", "paused", "budget_exhausted", "disabled"}
+COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+BATCH_DIR_RE = re.compile(r"^batch_\d+")
 
 CODE_LOOP_DEFAULTS: dict[str, Any] = {
     "loop_type": "code",
@@ -96,7 +101,8 @@ CODE_LOOP_DEFAULTS: dict[str, Any] = {
         "require_no_new_direction": True,
         "require_zero_disagreement": True,
         "require_goal_achieved": True,
-        "require_evidence_for_completion": False,
+        "require_evidence_for_completion": True,
+        "require_dual_verdicts_for_completion": True,
         "stop_on_verdicts": ["ready_for_paper", "milestone_passed", "code_stage_complete", "pass"],
         "pause_on_ping_pong": True,
         "pause_on_strategic_fork": True,
@@ -157,6 +163,7 @@ PAPER_LOOP_DEFAULTS: dict[str, Any] = {
         "require_zero_disagreement": True,
         "require_goal_achieved": True,
         "require_evidence_for_completion": False,
+        "require_dual_verdicts_for_completion": False,
         "stop_on_verdicts": ["accept", "minor_revision", "ready_to_submit", "paper_stage_complete"],
         "pause_on_ping_pong": True,
         "pause_on_strategic_fork": True,
@@ -244,16 +251,21 @@ def merge_codex_routing_state(
     routing_result: dict[str, Any],
     *,
     expected_round: int | None = None,
+    expected_loop_id: str | None = None,
+    expected_state_version: int | None = None,
 ) -> dict[str, Any]:
-    """Merge routing metadata into latest loop_state_code.json under per-loop lock without reviving terminal states (R1-15)."""
+    """CAS-guarded merge of routing metadata into loop_state_code.json without reviving terminal/reset loops (R1-15)."""
     with loop_state_lock(root, "code"):
         latest = load_state(root, "code")
         if not latest:
             return {}
         if latest.get("status") in TERMINAL_OR_PAUSED_STATUSES:
-            # Terminal/paused loop MUST NOT be revived by a stale probe completion!
+            return latest
+        if expected_loop_id is not None and str(latest.get("loop_id") or "") != str(expected_loop_id):
             return latest
         if expected_round is not None and int(latest.get("current_round") or 0) != int(expected_round):
+            return latest
+        if expected_state_version is not None and int(latest.get("state_version") or 0) != int(expected_state_version):
             return latest
         latest["codex_routing_last"] = routing_result
         auto_ev = routing_result.get("backup_auto_redeem_event")
@@ -266,6 +278,10 @@ def merge_codex_routing_state(
 
 
 # ─── Evidence & Git Helpers (R1-18) ─────────────────────────────────────────
+
+def is_valid_commit_sha(sha: str | None) -> bool:
+    return isinstance(sha, str) and bool(COMMIT_SHA_RE.fullmatch(sha.strip()))
+
 
 def compute_file_sha256(path: Path) -> str:
     h = hashlib.sha256()
@@ -285,24 +301,53 @@ def detect_git_commit(root: Path) -> str | None:
         )
         if r.returncode == 0:
             sha = r.stdout.strip()
-            return sha or None
+            return sha if is_valid_commit_sha(sha) else None
     except Exception:
         pass
     return None
 
 
+def _is_within_dir(path: Path, parent: Path) -> bool:
+    try:
+        p_real = os.path.realpath(str(path))
+        par_real = os.path.realpath(str(parent))
+        return os.path.commonpath([p_real, par_real]) == par_real
+    except ValueError:
+        return False
+
+
+def _detect_other_batch_violation(path: Path, workflow_dir: Path | None, active_batch_dir: Path | None) -> bool:
+    if workflow_dir is None or active_batch_dir is None:
+        return False
+    if _is_within_dir(path, active_batch_dir):
+        return False
+    if not _is_within_dir(path, workflow_dir):
+        return False
+    try:
+        rel = Path(os.path.realpath(str(path))).relative_to(Path(os.path.realpath(str(workflow_dir))))
+    except ValueError:
+        return False
+    return any(BATCH_DIR_RE.match(part) for part in rel.parts)
+
+
 def collect_and_verify_evidence(
     evidence_paths: list[str],
     verify_pairs: list[str],
+    *,
+    active_batch_dir: Path | None = None,
+    workflow_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Hash all referenced round artifacts/attachments and verify any expected SHA256 digests (R1-18)."""
+    """Hash all referenced round artifacts/attachments, verify SHA256 digests, and bind batch locality (R1-18)."""
     expected_map: dict[str, str] = {}
     for pair in verify_pairs:
         if "=" not in pair:
             raise ValueError(f"--verify-sha256 must be PATH=HEX, got {pair!r}")
         raw_p, raw_hex = pair.rsplit("=", 1)
         norm_p = str(daemon.normalize_local_path(raw_p))
-        expected_map[norm_p] = raw_hex.strip().lower()
+        hex_clean = raw_hex.strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", hex_clean):
+            raise ValueError(f"--verify-sha256 expected 64-char hex digest, got {raw_hex!r}")
+        expected_map[norm_p] = hex_clean
 
     all_paths: list[Path] = []
     seen: set[str] = set()
@@ -330,11 +375,16 @@ def collect_and_verify_evidence(
             raise ValueError(
                 f"evidence SHA256 mismatch for {p}: expected={exp}, actual={digest}"
             )
+        in_active = _is_within_dir(p, active_batch_dir) if active_batch_dir is not None else True
+        cross_batch = _detect_other_batch_violation(p, workflow_dir, active_batch_dir)
         records.append({
             "path": str(p),
             "name": p.name,
             "size_bytes": size,
             "sha256": digest,
+            "sha256_asserted": exp is not None,
+            "in_active_batch": in_active,
+            "cross_batch_violation": cross_batch,
             "verified": True,
         })
     return records
@@ -375,8 +425,9 @@ def sync_active_loop_router_context(
     *,
     upcoming_round: int | None = None,
     accounts_root: Path | None = None,
+    before_publish_hook: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
-    """Publish or revoke workspace-scoped authorization in loop_contexts.json (call OUTSIDE loop_state_lock)."""
+    """Publish or revoke workspace-scoped authorization in loop_contexts.json with version guard (R1-03, R1-17)."""
     codex_step = (st.get("steps") or {}).get("codex_audit") or {}
     routing_cfg = codex_step.get("account_routing") or {}
     proj_root = st.get("wsl_project_root") or ""
@@ -389,10 +440,13 @@ def sync_active_loop_router_context(
         and routing_cfg.get("mode", "auto") != "off"
     )
     status = str(st.get("status") or "")
+    loop_id = str(st.get("loop_id") or "")
+    state_ver = int(st.get("state_version") or 0)
     expected_demand = estimate_remaining_loop_demand(st, upcoming_round=upcoming_round) if routing_enabled else 0.0
 
     ctx = {
-        "loop_id": st.get("loop_id") or "",
+        "loop_id": loop_id,
+        "state_version": state_ver,
         "project_name": st.get("project_name"),
         "wsl_project_root": proj_root,
         "loop_type": st.get("loop_type"),
@@ -407,16 +461,25 @@ def sync_active_loop_router_context(
     }
 
     if root.is_dir() and proj_root:
+        if before_publish_hook is not None:
+            before_publish_hook()
         try:
             if (not routing_enabled) or (status in TERMINAL_OR_PAUSED_STATUSES):
-                acct_router.revoke_loop_context(proj_root, accounts_root=root, reason=status or "disabled")
+                epoch = acct_router.revoke_loop_context(
+                    proj_root,
+                    accounts_root=root,
+                    reason=status or "disabled",
+                    loop_id=loop_id or None,
+                    state_version=state_ver,
+                )
                 ctx["authorized"] = False
+                ctx["applied"] = True
+                ctx["auth_epoch"] = epoch
             else:
-                acct_router.write_active_loop_context(ctx, accounts_root=root)
-                live_ctx = acct_router.read_active_loop_context(accounts_root=root, cwd=proj_root)
-                if live_ctx:
-                    ctx["auth_epoch"] = live_ctx.get("auth_epoch")
-                    ctx["authorized"] = bool(live_ctx.get("authorized"))
+                _p, applied, epoch = acct_router.write_active_loop_context(ctx, accounts_root=root)
+                ctx["applied"] = bool(applied)
+                ctx["auth_epoch"] = epoch
+                ctx["authorized"] = bool(applied)
         except OSError:
             pass
     return ctx
@@ -463,7 +526,7 @@ def resolve_loop_codex_routing(
         job_size=ctx["job_size"],
         force_alias=force_alias,
         use_cache=use_cache,
-        backup_policy=backup_policy if backup_policy.enabled else None,
+        backup_policy=backup_policy if (backup_policy.enabled and ctx.get("authorized")) else None,
         expected_demand_windows=ctx["expected_demand_windows"],
         dry_run_backup=dry_run_backup,
         reserve=reserve,
@@ -632,16 +695,24 @@ def build_round_prompt_injection(
 
 
 def evaluate_termination(st: dict[str, Any], round_rec: dict[str, Any]) -> tuple[bool, list[str], str]:
-    """Evaluate 4-condition dual-model convergence gate & trusted termination rules (R1-05, R1-18).
+    """Evaluate 4-condition dual-model convergence gate & strict evidence/revision binding (R1-05, R1-18).
 
     Returns (should_continue, reasons, next_status).
     next_status in {'active', 'paused', 'completed', 'budget_exhausted'}.
     """
     term = st.get("termination") or {}
+    steps = st.get("steps") or {}
     reasons: list[str] = []
     status = "active"
 
-    round_num = int(round_rec.get("round") or len(st.get("rounds") or []))
+    rounds_list = list(st.get("rounds") or [])
+    round_nums = [int(r.get("round") or 0) for r in rounds_list]
+    contiguous_history = (
+        len(round_nums) >= 1
+        and round_nums == list(range(1, len(round_nums) + 1))
+    )
+
+    round_num = int(round_rec.get("round") or len(rounds_list))
     max_rounds = int(term.get("max_rounds") or 8)
     min_rounds = int(term.get("min_rounds_for_completion") or 1)
     verdict = str(round_rec.get("verdict") or "").strip().lower()
@@ -653,13 +724,16 @@ def evaluate_termination(st: dict[str, Any], round_rec: dict[str, Any]) -> tuple
     goal_achieved = round_rec.get("goal_achieved")
     strategic_fork = bool(round_rec.get("strategic_fork", False))
     tests_verified = round_rec.get("tests_verified")
+    commit_sha = round_rec.get("commit_sha")
     evidence_files = round_rec.get("evidence_files") or []
+    tier1_verdict = str(round_rec.get("tier1_verdict") or "").strip().lower()
+    tier2_verdict = str(round_rec.get("tier2_verdict") or "").strip().lower()
 
     stop_verdicts = {str(v).lower() for v in (term.get("stop_on_verdicts") or [])}
-    # Require explicit goal_achieved=True (never silently infer completion from verdict alone, R1-05)
+    approved_reviewer_verdicts = stop_verdicts | {"approved", "pass"}
     explicit_goal_ok = (goal_achieved is True) and (not stop_verdicts or verdict in stop_verdicts)
 
-    # 1. Safety brakes (PAUSE for human tie-break)
+    # 1. Safety brakes (PAUSE for human tie-break — only AFTER completing current round)
     if term.get("pause_on_ping_pong", True) and disagreement == "ping_pong":
         reasons.append("dual-model ping-pong disagreement detected (needs human tie-break)")
         status = "paused"
@@ -670,21 +744,65 @@ def evaluate_termination(st: dict[str, Any], round_rec: dict[str, Any]) -> tuple
 
     # 2. Dual-Model Convergence Completion Gate (ALL required invariants must hold)
     if status != "paused":
-        cond_min_rounds = round_num >= min_rounds
+        cond_history = contiguous_history and len(round_nums) >= min_rounds and round_num >= min_rounds
         cond_p0 = (not term.get("require_zero_p0_and_prev_resolved", True)) or (p0 == 0 and unresolved_prev == 0)
         cond_p1 = (not term.get("require_zero_p1", True)) or (p1 == 0)
         cond_no_new_dir = (not term.get("require_no_new_direction", True)) or (not new_dir)
         cond_aligned = (not term.get("require_zero_disagreement", True)) or (disagreement == "aligned")
         cond_goal = (not term.get("require_goal_achieved", True)) or explicit_goal_ok
         cond_tests = tests_verified is not False
-        cond_evidence = (not term.get("require_evidence_for_completion", False)) or (
-            bool(evidence_files) and tests_verified is True
-        )
 
-        if cond_min_rounds and cond_p0 and cond_p1 and cond_no_new_dir and cond_aligned and cond_goal and cond_tests and cond_evidence:
+        require_ev = bool(term.get("require_evidence_for_completion", st.get("loop_type") == "code"))
+        if require_ev:
+            ev_non_empty = len(evidence_files) > 0
+            ev_all_verified = all(
+                bool(e.get("verified")) and bool(e.get("sha256")) and not bool(e.get("cross_batch_violation"))
+                for e in evidence_files
+            )
+            ev_has_active_batch = (
+                any(bool(e.get("in_active_batch")) for e in evidence_files)
+                if round_rec.get("batch")
+                else True
+            )
+            cond_evidence = (
+                is_valid_commit_sha(commit_sha)
+                and tests_verified is True
+                and ev_non_empty
+                and ev_all_verified
+                and ev_has_active_batch
+            )
+        else:
+            cond_evidence = True
+
+        require_dual = bool(
+            term.get("require_dual_verdicts_for_completion", False)
+            and st.get("loop_type") == "code"
+        )
+        need_t1 = require_dual and bool((steps.get("codex_audit") or {}).get("enabled", True))
+        need_t2 = require_dual and bool((steps.get("web_audit") or {}).get("enabled", True))
+        cond_t1 = (tier1_verdict in approved_reviewer_verdicts) if need_t1 else (
+            (not tier1_verdict) or (tier1_verdict in approved_reviewer_verdicts)
+        )
+        cond_t2 = (tier2_verdict in approved_reviewer_verdicts) if need_t2 else (
+            (not tier2_verdict) or (tier2_verdict in approved_reviewer_verdicts)
+        )
+        cond_reviewers = cond_t1 and cond_t2
+
+        if (
+            cond_history
+            and cond_p0
+            and cond_p1
+            and cond_no_new_dir
+            and cond_aligned
+            and cond_goal
+            and cond_tests
+            and cond_evidence
+            and cond_reviewers
+        ):
             reasons.append(
                 f"dual-model convergence reached (round={round_num}/{max_rounds}, verdict='{verdict}', "
-                "P0=0, P1=0, prev_resolved=all, no_new_direction=true, disagreement='aligned', goal_achieved=true)"
+                f"commit='{commit_sha or '-'}', P0=0, P1=0, prev_resolved=all, "
+                "no_new_direction=true, disagreement='aligned', goal_achieved=true)"
             )
             status = "completed"
 
@@ -695,13 +813,395 @@ def evaluate_termination(st: dict[str, Any], round_rec: dict[str, Any]) -> tuple
         )
         status = "budget_exhausted"
 
-    # 4. Optional per-round human checkpoint
+    # 4. Optional per-round human checkpoint (always AFTER completing full round)
     if status == "active" and term.get("pause_each_round"):
         reasons.append("pause_each_round enabled (awaiting user go-ahead for next round)")
         status = "paused"
 
     should_continue = status == "active"
     return should_continue, reasons, status
+
+
+# ─── Internal Shared Round Operations ───────────────────────────────────────
+
+def _normalize_issue_tuples(issues: list[dict[str, Any]]) -> list[tuple[str, str, str, str]]:
+    return sorted(
+        (
+            str(x.get("id") or ""),
+            str(x.get("severity") or "P0").upper(),
+            str(x.get("source") or "audit"),
+            str(x.get("summary") or ""),
+        )
+        for x in issues
+    )
+
+
+def _canonical_round_signature(rec: dict[str, Any]) -> dict[str, Any]:
+    """Full normalized payload hash/signature for strict R1-15 idempotency check."""
+    return {
+        "round": rec.get("round"),
+        "batch": rec.get("batch"),
+        "verdict": rec.get("verdict"),
+        "p0_count": rec.get("p0_count"),
+        "p1_count": rec.get("p1_count"),
+        "resolved_ids": sorted(str(x) for x in (rec.get("resolved_ids") or [])),
+        "added_issues": _normalize_issue_tuples(list(rec.get("added_issues") or [])),
+        "new_direction_proposed": bool(rec.get("new_direction_proposed", False)),
+        "disagreement_status": rec.get("disagreement_status"),
+        "goal_achieved": rec.get("goal_achieved"),
+        "roadmap_updated": bool(rec.get("roadmap_updated", False)),
+        "strategic_fork": bool(rec.get("strategic_fork", False)),
+        "commit_sha": rec.get("commit_sha"),
+        "tests_verified": rec.get("tests_verified"),
+        "tier1_verdict": rec.get("tier1_verdict"),
+        "tier2_verdict": rec.get("tier2_verdict"),
+        "summary": rec.get("summary") or "",
+        "evidence_hashes": sorted(
+            (str(e.get("path") or ""), str(e.get("sha256") or ""))
+            for e in (rec.get("evidence_files") or [])
+        ),
+    }
+
+
+def _open_next_round(
+    root: Path,
+    loop_type: str | None = None,
+    *,
+    slug: str | None = None,
+    force: bool = False,
+    fresh_quota: bool = False,
+    dry_run_backup: bool = False,
+    skip_codex_probe: bool = False,
+) -> tuple[bool, dict[str, Any]]:
+    lt = _resolve_loop_type(root, loop_type)
+
+    with loop_state_lock(root, lt):
+        st = load_state(root, lt)
+        if not st:
+            raise RuntimeError(f"loop_state not initialized in {root}; run 'configure' first")
+        if st.get("status") in {"completed", "budget_exhausted"} and not force:
+            return False, {
+                "ok": False,
+                "should_continue": False,
+                "status": st.get("status"),
+                "reason": f"loop is already in terminal status '{st.get('status')}'; reconfigure or pass --force",
+            }
+
+        max_rounds = int((st.get("termination") or {}).get("max_rounds") or 8)
+        recorded_count = len(st.get("rounds") or [])
+        cur_round = int(st.get("current_round") or 0)
+        if cur_round > recorded_count and not force:
+            return False, {
+                "ok": False,
+                "should_continue": False,
+                "status": st.get("status"),
+                "reason": f"round {cur_round} is still open and unrecorded; call record-round first or pass --force",
+            }
+        next_num = recorded_count + 1
+        if next_num > max_rounds and not force:
+            return False, {
+                "ok": False,
+                "should_continue": False,
+                "reason": f"max_rounds ({max_rounds}) already reached; reconfigure or pass --force",
+            }
+
+        stage_key = "diagnosis" if st["loop_type"] == "code" else "revise"
+        eff_slug = slug or f"r{next_num:02d}_{st['loop_type']}"
+        wf = root / "workflow"
+        stage = workflow_init.STAGE_MAP[stage_key]
+        stage_dir = wf / stage
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        max_b = 0
+        for child in stage_dir.iterdir():
+            if child.is_dir():
+                m = re.match(r"^batch_(\d+)", child.name)
+                if m:
+                    max_b = max(max_b, int(m.group(1)))
+        batch_name = f"batch_{max_b + 1:03d}_{workflow_init.sanitize_slug(eff_slug)}"
+        batch_dir = stage_dir / batch_name
+        att_dir = batch_dir / "attachments"
+        att_dir.mkdir(parents=True, exist_ok=True)
+        paths = {k: str(batch_dir / fname) for k, fname in workflow_init.STAGE_FILES[stage].items()}
+        paths["batch_dir"] = str(batch_dir)
+        paths["attachments_dir"] = str(att_dir)
+        batch_info = {"stage": stage, "batch_name": batch_name, "paths": paths}
+
+        st["current_round"] = next_num
+        st["status"] = "running"
+        st["active_batch"] = f"{stage}/{batch_name}"
+        save_state(root, st)
+        st_snapshot = json.loads(json.dumps(st))
+        exp_loop_id = st_snapshot.get("loop_id")
+        exp_ver = int(st_snapshot.get("state_version") or 0)
+
+    # Probe Codex routing OUTSIDE per-loop lock, then CAS-merge safely under lock (R1-15, R1-17)
+    codex_routing, _ = resolve_loop_codex_routing(
+        st_snapshot,
+        upcoming_round=next_num,
+        use_cache=not fresh_quota,
+        dry_run_backup=dry_run_backup,
+        skip_probe=skip_codex_probe,
+        reserve=False,
+    )
+    if codex_routing is not None and not codex_routing.get("skipped"):
+        st_latest = merge_codex_routing_state(
+            root,
+            codex_routing,
+            expected_round=next_num,
+            expected_loop_id=exp_loop_id,
+            expected_state_version=exp_ver,
+        )
+    else:
+        st_latest = st_snapshot
+
+    prompt_pack = build_round_prompt_injection(root, st_latest, next_num, batch_info, codex_routing=codex_routing)
+    prompt_file = Path(batch_info["paths"]["batch_dir"]) / "00_round_prompt_injection.md"
+    daemon.atomic_write_text(prompt_file, prompt_pack)
+    batch_info["paths"]["prompt_injection_md"] = str(prompt_file)
+
+    return True, {
+        "ok": True,
+        "round": next_num,
+        "max_rounds": max_rounds,
+        "loop_type": st_latest["loop_type"],
+        "roadmap_md": str(root / "workflow" / "ROADMAP.md"),
+        "steps": st_latest["steps"],
+        "codex_routing": codex_routing,
+        "open_issues_count": len([i for i in st_latest.get("open_issues", []) if i.get("status", "open") != "resolved"]),
+        "batch": batch_info,
+        "prompt_injection_md": str(prompt_file),
+    }
+
+
+def _record_round_core(
+    root: Path,
+    loop_type: str | None,
+    *,
+    round_override: int | None = None,
+    verdict: str,
+    p0_count_arg: int | None = None,
+    p1_count_arg: int | None = None,
+    resolved_ids_in: list[str] | None = None,
+    new_issues_in: list[str] | None = None,
+    open_issues_list: list[Any] | None = None,
+    new_direction_proposed: bool = False,
+    disagreement: str = "aligned",
+    goal_achieved: bool | None = None,
+    roadmap_updated: bool = False,
+    strategic_fork: bool = False,
+    commit_sha_arg: str | None = None,
+    evidence_files_in: list[str] | None = None,
+    verify_sha256_in: list[str] | None = None,
+    tests_verified: bool | None = None,
+    tier1_verdict: str | None = None,
+    tier2_verdict: str | None = None,
+    summary: str = "",
+) -> dict[str, Any]:
+    lt = _resolve_loop_type(root, loop_type)
+
+    # Peek active_batch before lock so we can verify evidence locality cleanly without holding lock during hashing
+    pre_st = load_state(root, lt)
+    active_batch_rel = pre_st.get("active_batch") if isinstance(pre_st, dict) else None
+    wf_dir = root / "workflow"
+    active_batch_dir = (wf_dir / active_batch_rel) if active_batch_rel else None
+
+    evidence_records = collect_and_verify_evidence(
+        list(evidence_files_in or []),
+        list(verify_sha256_in or []),
+        active_batch_dir=active_batch_dir,
+        workflow_dir=wf_dir,
+    )
+    commit_sha = commit_sha_arg if commit_sha_arg is not None else detect_git_commit(root)
+
+    with loop_state_lock(root, lt):
+        st = load_state(root, lt)
+        if not st:
+            raise RuntimeError(f"loop_state not initialized in {root}")
+
+        existing_rounds = list(st.get("rounds") or [])
+        active_round = int(st.get("current_round") or 0)
+        round_num = int(round_override) if round_override is not None else active_round
+        if round_num < 1:
+            raise ValueError("no active round opened; call 'next-round' before 'record-round'")
+
+        resolved_ids = set(resolved_ids_in or [])
+
+        # Parse newly added issues cleanly
+        added_issues: list[dict[str, Any]] = []
+        for idx, item in enumerate(open_issues_list or [], 1):
+            if isinstance(item, str):
+                entry = {
+                    "id": f"R{round_num}-{idx}",
+                    "severity": "P0",
+                    "source": "audit",
+                    "summary": item,
+                    "status": "open",
+                    "opened_round": round_num,
+                }
+            elif isinstance(item, dict):
+                entry = {
+                    "id": str(item.get("id") or f"R{round_num}-{idx}"),
+                    "severity": str(item.get("severity") or "P0").upper(),
+                    "source": str(item.get("source") or "audit"),
+                    "summary": str(item.get("summary") or ""),
+                    "status": "open",
+                    "opened_round": round_num,
+                }
+            else:
+                continue
+            added_issues.append(entry)
+        for idx, txt in enumerate(new_issues_in or [], len(added_issues) + 1):
+            added_issues.append({
+                "id": f"R{round_num}-{idx}",
+                "severity": "P0",
+                "source": "audit",
+                "summary": txt,
+                "status": "open",
+                "opened_round": round_num,
+            })
+
+        # Idempotency check if round_num was already recorded (R1-15: full normalized payload!)
+        prior_same = next((r for r in existing_rounds if int(r.get("round") or -1) == round_num), None)
+        if prior_same is not None:
+            candidate_rec = {
+                "round": round_num,
+                "batch": prior_same.get("batch"),
+                "verdict": verdict,
+                "p0_count": p0_count_arg if p0_count_arg is not None else prior_same.get("p0_count"),
+                "p1_count": p1_count_arg if p1_count_arg is not None else prior_same.get("p1_count"),
+                "resolved_ids": sorted(resolved_ids),
+                "added_issues": added_issues,
+                "new_direction_proposed": bool(new_direction_proposed),
+                "disagreement_status": disagreement,
+                "goal_achieved": goal_achieved,
+                "roadmap_updated": bool(roadmap_updated),
+                "strategic_fork": bool(strategic_fork),
+                "commit_sha": commit_sha,
+                "tests_verified": tests_verified,
+                "tier1_verdict": tier1_verdict,
+                "tier2_verdict": tier2_verdict,
+                "summary": summary or "",
+                "evidence_files": evidence_records,
+            }
+            if _canonical_round_signature(candidate_rec) == _canonical_round_signature(prior_same):
+                return {
+                    "ok": True,
+                    "idempotent_replay": True,
+                    "loop_type": st["loop_type"],
+                    "round_record": prior_same,
+                    "should_continue": st.get("status") == "active",
+                    "stop_reasons": st.get("last_stop_reasons") or [],
+                    "status": st.get("status"),
+                    "remaining_open_issues": st.get("open_issues") or [],
+                }
+            raise ValueError(
+                f"conflicting duplicate record-round for round {round_num} "
+                f"(payload mismatch against existing recorded round)"
+            )
+
+        # Enforce strict contiguous round progression & active round check (R1-05)
+        expected_next = len(existing_rounds) + 1
+        existing_nums = [int(r.get("round") or 0) for r in existing_rounds]
+        if existing_nums != list(range(1, expected_next)):
+            raise ValueError(
+                f"corrupted non-contiguous round history {existing_nums}; refusing to record round {round_num}"
+            )
+        if round_num != expected_next:
+            raise ValueError(
+                f"non-contiguous round {round_num}: expected round {expected_next} "
+                f"(cannot skip rounds or record out of order)"
+            )
+        if active_round != expected_next or st.get("status") != "running":
+            raise ValueError(
+                f"round {round_num} is not currently active (status={st.get('status')!r}, current_round={active_round}); "
+                "call 'next-round' first"
+            )
+
+        # Re-verify evidence locality against authoritative locked active_batch
+        locked_batch = st.get("active_batch")
+        if locked_batch and locked_batch != active_batch_rel:
+            evidence_records = collect_and_verify_evidence(
+                list(evidence_files_in or []),
+                list(verify_sha256_in or []),
+                active_batch_dir=wf_dir / locked_batch,
+                workflow_dir=wf_dir,
+            )
+
+        # Update open ledger (single source of truth, R1-05)
+        new_open_list: list[dict[str, Any]] = []
+        unresolved_prev = 0
+        for item in st.get("open_issues") or []:
+            if item.get("id") in resolved_ids:
+                item["status"] = "resolved"
+                item["resolved_round"] = round_num
+            elif item.get("status", "open") != "resolved":
+                unresolved_prev += 1
+                new_open_list.append(item)
+
+        merged_open = new_open_list + added_issues
+        ledger_p0 = sum(1 for x in merged_open if str(x.get("severity", "")).upper() == "P0")
+        ledger_p1 = sum(1 for x in merged_open if str(x.get("severity", "")).upper() == "P1")
+
+        # Reject caller counts contradicting open ledger entries (R1-05)
+        if p0_count_arg is not None and int(p0_count_arg) < ledger_p0:
+            raise ValueError(
+                f"p0_count={p0_count_arg} contradicts open issue ledger (ledger has {ledger_p0} open P0 entries)"
+            )
+        if p1_count_arg is not None and int(p1_count_arg) < ledger_p1:
+            raise ValueError(
+                f"p1_count={p1_count_arg} contradicts open issue ledger (ledger has {ledger_p1} open P1 entries)"
+            )
+        p0_count = int(p0_count_arg) if p0_count_arg is not None else ledger_p0
+        p1_count = int(p1_count_arg) if p1_count_arg is not None else ledger_p1
+
+        st["open_issues"] = merged_open
+        rec = {
+            "round": round_num,
+            "batch": locked_batch,
+            "verdict": verdict,
+            "p0_count": p0_count,
+            "p1_count": p1_count,
+            "ledger_p0_count": ledger_p0,
+            "ledger_p1_count": ledger_p1,
+            "unresolved_prev_count": unresolved_prev,
+            "resolved_ids": sorted(resolved_ids),
+            "added_issues": added_issues,
+            "new_issues_count": len(added_issues),
+            "new_direction_proposed": bool(new_direction_proposed),
+            "disagreement_status": disagreement,
+            "goal_achieved": goal_achieved,
+            "roadmap_updated": bool(roadmap_updated),
+            "strategic_fork": bool(strategic_fork),
+            "commit_sha": commit_sha,
+            "tests_verified": tests_verified,
+            "tier1_verdict": tier1_verdict,
+            "tier2_verdict": tier2_verdict,
+            "evidence_files": evidence_records,
+            "summary": summary or "",
+            "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        }
+        existing_rounds.append(rec)
+        st["rounds"] = existing_rounds
+
+        should_continue, stop_reasons, next_status = evaluate_termination(st, rec)
+        st["status"] = next_status
+        st["last_stop_reasons"] = stop_reasons
+        save_state(root, st)
+        st_after = json.loads(json.dumps(st))
+
+    # Non-nested context sync/revocation outside loop_state_lock (R1-03, R1-17)
+    if st_after.get("loop_type") == "code":
+        sync_active_loop_router_context(st_after)
+
+    return {
+        "ok": True,
+        "loop_type": st_after["loop_type"],
+        "round_record": rec,
+        "should_continue": should_continue,
+        "stop_reasons": stop_reasons,
+        "status": st_after["status"],
+        "remaining_open_issues": st_after["open_issues"],
+    }
 
 
 # ─── Commands ────────────────────────────────────────────────────────────────
@@ -807,6 +1307,9 @@ def cmd_configure(args: argparse.Namespace) -> int:
         base["termination"]["require_zero_p1"] = True
     if args.require_evidence:
         base["termination"]["require_evidence_for_completion"] = True
+    if getattr(args, "no_require_evidence", False):
+        base["termination"]["require_evidence_for_completion"] = False
+        base["termination"]["require_dual_verdicts_for_completion"] = False
     if args.pause_each_round:
         base["termination"]["pause_each_round"] = True
     if args.no_pause_on_fork:
@@ -820,7 +1323,7 @@ def cmd_configure(args: argparse.Namespace) -> int:
         existing = load_state(root, args.loop_type)
         keep_history = (existing.get("loop_type") == args.loop_type) and (not args.reset)
         state = {
-            "schema_version": 3,
+            "schema_version": 4,
             "loop_id": existing.get("loop_id") if keep_history and existing.get("loop_id") else f"loop_{uuid.uuid4().hex[:10]}",
             "state_version": int(existing.get("state_version") or 0),
             "project_name": root.name,
@@ -839,7 +1342,6 @@ def cmd_configure(args: argparse.Namespace) -> int:
                 )
         p = save_state(root, state)
 
-    # Non-nested sync/revocation of workspace context in router registry (R1-03, R1-17)
     if args.loop_type == "code":
         sync_active_loop_router_context(state)
 
@@ -849,305 +1351,64 @@ def cmd_configure(args: argparse.Namespace) -> int:
 
 def cmd_next_round(args: argparse.Namespace) -> int:
     root = daemon.normalize_local_path(args.project_root)
-    lt = _resolve_loop_type(root, args.loop_type)
-
-    with loop_state_lock(root, lt):
-        st = load_state(root, lt)
-        if not st:
-            raise RuntimeError(f"loop_state not initialized in {root}; run 'configure' first")
-        if st.get("status") in {"completed", "budget_exhausted"} and not args.force:
-            print(
-                json.dumps(
-                    {
-                        "ok": False,
-                        "should_continue": False,
-                        "status": st.get("status"),
-                        "reason": f"loop is already in terminal status '{st.get('status')}'; reconfigure or pass --force",
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                )
-            )
-            return 1
-
-        max_rounds = int((st.get("termination") or {}).get("max_rounds") or 8)
-        next_num = int(st.get("current_round") or 0) + 1
-        if next_num > max_rounds and not args.force:
-            print(
-                json.dumps(
-                    {
-                        "ok": False,
-                        "should_continue": False,
-                        "reason": f"max_rounds ({max_rounds}) already reached; reconfigure or pass --force",
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                )
-            )
-            return 1
-
-        stage_key = "diagnosis" if st["loop_type"] == "code" else "revise"
-        slug = args.slug or f"r{next_num:02d}_{st['loop_type']}"
-        wf = root / "workflow"
-        stage = workflow_init.STAGE_MAP[stage_key]
-        stage_dir = wf / stage
-        stage_dir.mkdir(parents=True, exist_ok=True)
-        max_b = 0
-        for child in stage_dir.iterdir():
-            if child.is_dir():
-                m = re.match(r"^batch_(\d+)", child.name)
-                if m:
-                    max_b = max(max_b, int(m.group(1)))
-        batch_name = f"batch_{max_b + 1:03d}_{workflow_init.sanitize_slug(slug)}"
-        batch_dir = stage_dir / batch_name
-        att_dir = batch_dir / "attachments"
-        att_dir.mkdir(parents=True, exist_ok=True)
-        paths = {k: str(batch_dir / fname) for k, fname in workflow_init.STAGE_FILES[stage].items()}
-        paths["batch_dir"] = str(batch_dir)
-        paths["attachments_dir"] = str(att_dir)
-        batch_info = {"stage": stage, "batch_name": batch_name, "paths": paths}
-
-        st["current_round"] = next_num
-        st["status"] = "running"
-        st["active_batch"] = f"{stage}/{batch_name}"
-        save_state(root, st)
-        st_snapshot = json.loads(json.dumps(st))
-
-    # Probe Codex routing OUTSIDE per-loop lock, then merge safely under lock (R1-15, R1-17)
-    codex_routing, _ = resolve_loop_codex_routing(
-        st_snapshot,
-        upcoming_round=next_num,
-        use_cache=not getattr(args, "fresh_quota", False),
+    ok, payload = _open_next_round(
+        root,
+        args.loop_type,
+        slug=args.slug,
+        force=bool(args.force),
+        fresh_quota=bool(getattr(args, "fresh_quota", False)),
         dry_run_backup=bool(getattr(args, "dry_run_backup", False)),
-        skip_probe=bool(getattr(args, "skip_codex_probe", False)),
-        reserve=False,
+        skip_codex_probe=bool(getattr(args, "skip_codex_probe", False)),
     )
-    if codex_routing is not None and not codex_routing.get("skipped"):
-        st_latest = merge_codex_routing_state(root, codex_routing, expected_round=next_num)
-    else:
-        st_latest = st_snapshot
-
-    prompt_pack = build_round_prompt_injection(root, st_latest, next_num, batch_info, codex_routing=codex_routing)
-    prompt_file = Path(batch_info["paths"]["batch_dir"]) / "00_round_prompt_injection.md"
-    daemon.atomic_write_text(prompt_file, prompt_pack)
-    batch_info["paths"]["prompt_injection_md"] = str(prompt_file)
-
-    print(
-        json.dumps(
-            {
-                "ok": True,
-                "round": next_num,
-                "max_rounds": max_rounds,
-                "loop_type": st_latest["loop_type"],
-                "roadmap_md": str(root / "workflow" / "ROADMAP.md"),
-                "steps": st_latest["steps"],
-                "codex_routing": codex_routing,
-                "open_issues_count": len([i for i in st_latest.get("open_issues", []) if i.get("status", "open") != "resolved"]),
-                "batch": batch_info,
-                "prompt_injection_md": str(prompt_file),
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
-    )
-    return 0
-
-
-def _canonical_round_signature(rec: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "round": rec.get("round"),
-        "verdict": rec.get("verdict"),
-        "p0_count": rec.get("p0_count"),
-        "p1_count": rec.get("p1_count"),
-        "resolved_ids": rec.get("resolved_ids"),
-        "new_issues_count": rec.get("new_issues_count"),
-        "new_direction_proposed": rec.get("new_direction_proposed"),
-        "disagreement_status": rec.get("disagreement_status"),
-        "goal_achieved": rec.get("goal_achieved"),
-        "roadmap_updated": rec.get("roadmap_updated"),
-        "strategic_fork": rec.get("strategic_fork"),
-        "commit_sha": rec.get("commit_sha"),
-        "tests_verified": rec.get("tests_verified"),
-        "evidence_hashes": [(e.get("path"), e.get("sha256")) for e in (rec.get("evidence_files") or [])],
-    }
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0 if ok else 1
 
 
 def cmd_record_round(args: argparse.Namespace) -> int:
     root = daemon.normalize_local_path(args.project_root)
-    lt = _resolve_loop_type(root, args.loop_type)
+    open_issues_list: list[Any] = []
+    if args.open_issues_json:
+        raw_new = json.loads(args.open_issues_json)
+        if not isinstance(raw_new, list):
+            raise ValueError("--open-issues-json must be a JSON list")
+        open_issues_list = raw_new
 
-    # Verify evidence files & SHA256 before taking lock
-    evidence_records = collect_and_verify_evidence(
-        list(args.evidence_file or []),
-        list(args.verify_sha256 or []),
-    )
-    commit_sha = args.commit_sha or detect_git_commit(root)
+    goal_flag: bool | None = None
+    if args.goal_achieved:
+        goal_flag = True
+    elif args.not_goal_achieved:
+        goal_flag = False
+
     tests_verified: bool | None = None
     if args.tests_passed:
         tests_verified = True
     elif args.tests_failed:
         tests_verified = False
 
-    with loop_state_lock(root, lt):
-        st = load_state(root, lt)
-        if not st:
-            raise RuntimeError(f"loop_state not initialized in {root}")
-
-        round_num = int(args.round or st.get("current_round") or 1)
-        resolved_ids = set(args.resolved_id or [])
-
-        # Parse newly added issues first (pure computation)
-        added_issues: list[dict[str, Any]] = []
-        if args.open_issues_json:
-            raw_new = json.loads(args.open_issues_json)
-            if not isinstance(raw_new, list):
-                raise ValueError("--open-issues-json must be a JSON list")
-            for idx, item in enumerate(raw_new, 1):
-                if isinstance(item, str):
-                    entry = {"id": f"R{round_num}-{idx}", "severity": "P0", "source": "audit", "summary": item, "status": "open", "opened_round": round_num}
-                elif isinstance(item, dict):
-                    entry = {
-                        "id": str(item.get("id") or f"R{round_num}-{idx}"),
-                        "severity": str(item.get("severity") or "P0"),
-                        "source": str(item.get("source") or "audit"),
-                        "summary": str(item.get("summary") or ""),
-                        "status": "open",
-                        "opened_round": round_num,
-                    }
-                else:
-                    continue
-                added_issues.append(entry)
-        for idx, txt in enumerate(args.new_issue or [], len(added_issues) + 1):
-            added_issues.append(
-                {"id": f"R{round_num}-{idx}", "severity": "P0", "source": "audit", "summary": txt, "status": "open", "opened_round": round_num}
-            )
-
-        goal_flag: bool | None = None
-        if args.goal_achieved:
-            goal_flag = True
-        elif args.not_goal_achieved:
-            goal_flag = False
-
-        # Idempotency check if round_num was already recorded (R1-15)
-        existing_rounds = list(st.get("rounds") or [])
-        prior_same = next((r for r in existing_rounds if int(r.get("round") or -1) == round_num), None)
-        if prior_same is not None:
-            candidate_sig = {
-                "round": round_num,
-                "verdict": args.verdict,
-                "p0_count": args.p0_count if args.p0_count is not None else prior_same.get("p0_count"),
-                "p1_count": args.p1_count if args.p1_count is not None else prior_same.get("p1_count"),
-                "resolved_ids": sorted(resolved_ids),
-                "new_issues_count": len(added_issues),
-                "new_direction_proposed": bool(args.new_direction_proposed),
-                "disagreement_status": args.disagreement,
-                "goal_achieved": goal_flag,
-                "roadmap_updated": bool(args.roadmap_updated),
-                "strategic_fork": bool(args.strategic_fork),
-                "commit_sha": commit_sha,
-                "tests_verified": tests_verified,
-                "evidence_hashes": [(e.get("path"), e.get("sha256")) for e in evidence_records],
-            }
-            if candidate_sig == _canonical_round_signature(prior_same):
-                print(
-                    json.dumps(
-                        {
-                            "ok": True,
-                            "idempotent_replay": True,
-                            "loop_type": st["loop_type"],
-                            "round_record": prior_same,
-                            "should_continue": st.get("status") == "active",
-                            "stop_reasons": st.get("last_stop_reasons") or [],
-                            "status": st.get("status"),
-                            "remaining_open_issues": st.get("open_issues") or [],
-                        },
-                        ensure_ascii=False,
-                        indent=2,
-                    )
-                )
-                return 0
-            raise ValueError(
-                f"conflicting duplicate record-round for round {round_num} (existing verdict={prior_same.get('verdict')!r})"
-            )
-
-        # Update open ledger (single source of truth, R1-05)
-        new_open_list: list[dict[str, Any]] = []
-        unresolved_prev = 0
-        for item in st.get("open_issues") or []:
-            if item.get("id") in resolved_ids:
-                item["status"] = "resolved"
-                item["resolved_round"] = round_num
-            elif item.get("status", "open") != "resolved":
-                unresolved_prev += 1
-                new_open_list.append(item)
-
-        merged_open = new_open_list + added_issues
-        ledger_p0 = sum(1 for x in merged_open if str(x.get("severity", "")).upper() == "P0")
-        ledger_p1 = sum(1 for x in merged_open if str(x.get("severity", "")).upper() == "P1")
-
-        # Reject caller counts contradicting open ledger entries (R1-05)
-        if args.p0_count is not None and int(args.p0_count) < ledger_p0:
-            raise ValueError(
-                f"p0_count={args.p0_count} contradicts open issue ledger (ledger has {ledger_p0} open P0 entries)"
-            )
-        if args.p1_count is not None and int(args.p1_count) < ledger_p1:
-            raise ValueError(
-                f"p1_count={args.p1_count} contradicts open issue ledger (ledger has {ledger_p1} open P1 entries)"
-            )
-        p0_count = int(args.p0_count) if args.p0_count is not None else ledger_p0
-        p1_count = int(args.p1_count) if args.p1_count is not None else ledger_p1
-
-        st["open_issues"] = merged_open
-        rec = {
-            "round": round_num,
-            "batch": st.get("active_batch"),
-            "verdict": args.verdict,
-            "p0_count": p0_count,
-            "p1_count": p1_count,
-            "ledger_p0_count": ledger_p0,
-            "ledger_p1_count": ledger_p1,
-            "unresolved_prev_count": unresolved_prev,
-            "resolved_ids": sorted(resolved_ids),
-            "new_issues_count": len(added_issues),
-            "new_direction_proposed": bool(args.new_direction_proposed),
-            "disagreement_status": args.disagreement,
-            "goal_achieved": goal_flag,
-            "roadmap_updated": bool(args.roadmap_updated),
-            "strategic_fork": bool(args.strategic_fork),
-            "commit_sha": commit_sha,
-            "tests_verified": tests_verified,
-            "evidence_files": evidence_records,
-            "summary": args.summary or "",
-            "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        }
-        existing_rounds.append(rec)
-        st["rounds"] = existing_rounds
-
-        should_continue, stop_reasons, next_status = evaluate_termination(st, rec)
-        st["status"] = next_status
-        st["last_stop_reasons"] = stop_reasons
-        save_state(root, st)
-        st_after = json.loads(json.dumps(st))
-
-    # Non-nested context sync/revocation outside loop_state_lock (R1-03, R1-17)
-    if st_after.get("loop_type") == "code":
-        sync_active_loop_router_context(st_after)
-
-    print(
-        json.dumps(
-            {
-                "ok": True,
-                "loop_type": st_after["loop_type"],
-                "round_record": rec,
-                "should_continue": should_continue,
-                "stop_reasons": stop_reasons,
-                "status": st_after["status"],
-                "remaining_open_issues": st_after["open_issues"],
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
+    out = _record_round_core(
+        root,
+        args.loop_type,
+        round_override=args.round,
+        verdict=args.verdict,
+        p0_count_arg=args.p0_count,
+        p1_count_arg=args.p1_count,
+        resolved_ids_in=list(args.resolved_id or []),
+        new_issues_in=list(args.new_issue or []),
+        open_issues_list=open_issues_list,
+        new_direction_proposed=bool(args.new_direction_proposed),
+        disagreement=args.disagreement,
+        goal_achieved=goal_flag,
+        roadmap_updated=bool(args.roadmap_updated),
+        strategic_fork=bool(args.strategic_fork),
+        commit_sha_arg=args.commit_sha,
+        evidence_files_in=list(args.evidence_file or []),
+        verify_sha256_in=list(args.verify_sha256 or []),
+        tests_verified=tests_verified,
+        tier1_verdict=args.tier1_verdict,
+        tier2_verdict=args.tier2_verdict,
+        summary=args.summary or "",
     )
+    print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -1158,6 +1419,8 @@ def cmd_codex_route(args: argparse.Namespace) -> int:
         if not st:
             raise RuntimeError(f"code loop_state not initialized in {root}; run 'configure --loop-type code' first")
         expected_round = int(st.get("current_round") or 0)
+        expected_loop_id = st.get("loop_id")
+        expected_ver = int(st.get("state_version") or 0)
         st_snap = json.loads(json.dumps(st))
 
     routing, _ = resolve_loop_codex_routing(
@@ -1167,19 +1430,27 @@ def cmd_codex_route(args: argparse.Namespace) -> int:
         reserve=False,
     )
     if routing is not None and not routing.get("skipped"):
-        merge_codex_routing_state(root, routing, expected_round=expected_round)
+        merge_codex_routing_state(
+            root,
+            routing,
+            expected_round=expected_round,
+            expected_loop_id=expected_loop_id,
+            expected_state_version=expected_ver,
+        )
     print(json.dumps({"ok": True, "codex_routing": routing}, ensure_ascii=False, indent=2))
     return 0
 
 
 def cmd_run_codex(args: argparse.Namespace) -> int:
-    """Run Tier-1 Codex audit fail-closed with shared thread capture, reservation & signal supervision (R1-04/09/11/12)."""
+    """Run Tier-1 Codex audit strictly fail-closed with shared thread capture, reservation & supervision."""
     root = daemon.normalize_local_path(args.project_root)
     with loop_state_lock(root, "code"):
         st = load_state(root, "code")
         if not st:
             raise RuntimeError(f"code loop_state not initialized in {root}; run 'configure --loop-type code' first")
         expected_round = int(st.get("current_round") or 0)
+        expected_loop_id = st.get("loop_id")
+        expected_ver = int(st.get("state_version") or 0)
         st_snap = json.loads(json.dumps(st))
 
     codex_step = (st_snap.get("steps") or {}).get("codex_audit") or {}
@@ -1203,15 +1474,21 @@ def cmd_run_codex(args: argparse.Namespace) -> int:
         and os.environ.get("CODEX_ROUTER_DISABLED", "").strip().lower() not in ("1", "true", "yes")
     )
     accounts_root = acct_router.get_accounts_root()
-    has_pool = bool(acct_router.discover_accounts(accounts_root))
 
     chosen_alias: str | None = None
     chosen_home: str | None = None
     chosen_email: str | None = None
     res_id: str | None = None
 
-    if routing_enabled and has_pool:
-        # 1. Resume path: validate thread affinity BEFORE any account selection or redeem (R1-09)
+    if routing_enabled:
+        # Strict fail-closed (R1-04): NEVER fall back to default ~/.codex even when discovered pool is empty!
+        if not acct_router.discover_accounts(accounts_root):
+            raise acct_router.RoutingError(
+                f"No usable isolated Codex accounts found under '{accounts_root}' (fail-closed; "
+                "set CODEX_ROUTER_DISABLED=1 or --codex-account-mode off for explicit default-home execution)"
+            )
+
+        # 1. Resume path: validate thread affinity BEFORE any account selection/consume + reserve headroom (R1-09, R1-11)
         if args.resume:
             pinned = acct_router.lookup_thread_account(args.resume, accounts_root=accounts_root)
             if not pinned:
@@ -1226,6 +1503,12 @@ def cmd_run_codex(args: argparse.Namespace) -> int:
             chosen_alias = str(pinned.get("alias") or "")
             chosen_home = str(home_path)
             chosen_email = pinned.get("email")
+            if chosen_alias:
+                res_id = acct_router.reserve_for_alias(
+                    accounts_root,
+                    alias=chosen_alias,
+                    job_size=acct_router.effort_to_job_size(str(effort)),
+                )
         else:
             # 2. Fresh execution: fail-closed selection + atomic reservation (R1-04, R1-11)
             routing, res_id = resolve_loop_codex_routing(
@@ -1236,12 +1519,18 @@ def cmd_run_codex(args: argparse.Namespace) -> int:
                 accounts_root=accounts_root,
             )
             if routing is not None and not routing.get("skipped"):
-                merge_codex_routing_state(root, routing, expected_round=expected_round)
+                merge_codex_routing_state(
+                    root,
+                    routing,
+                    expected_round=expected_round,
+                    expected_loop_id=expected_loop_id,
+                    expected_state_version=expected_ver,
+                )
             sel = (routing or {}).get("selected")
             if not sel or not sel.get("codex_home"):
                 if res_id:
                     acct_router.release_reservation(accounts_root, res_id)
-                raise acct_router.RoutingError("No available isolated Codex account (fail-closed)")
+                raise acct_router.RoutingError("No available isolated Codex account with sufficient headroom (fail-closed)")
             home_path = Path(str(sel["codex_home"]))
             if not home_path.is_dir() or not (home_path / "auth.json").is_file():
                 if res_id:
@@ -1293,6 +1582,200 @@ def cmd_run_codex(args: argparse.Namespace) -> int:
             acct_router.release_reservation(accounts_root, res_id)
         if chosen_alias:
             acct_router.invalidate_cache(accounts_root, chosen_alias)
+
+
+def cmd_run_cycle(args: argparse.Namespace) -> int:
+    """Execute one atomic automated review cycle inside the active batch (Tier-1 Codex -> optional push -> Tier-2 Web)."""
+    root = daemon.normalize_local_path(args.project_root)
+    lt = _resolve_loop_type(root, args.loop_type)
+    st = load_state(root, lt)
+    if not st or not st.get("active_batch"):
+        raise RuntimeError(f"no active batch for {lt} loop in {root}; run 'next-round' first")
+
+    batch_dir = root / "workflow" / st["active_batch"]
+    att_dir = batch_dir / "attachments"
+    att_dir.mkdir(parents=True, exist_ok=True)
+    steps = st.get("steps") or {}
+    relay_cli = Path(__file__).resolve().parent / "relay_cli.py"
+    result: dict[str, Any] = {"ok": True, "batch": st["active_batch"], "round": st.get("current_round")}
+
+    # 1. Optional Tier-1 Codex (Code Loop only)
+    if lt == "code" and (steps.get("codex_audit") or {}).get("enabled", True) and not args.skip_codex:
+        codex_prompt = daemon.normalize_local_path(args.codex_prompt_file) if args.codex_prompt_file else (batch_dir / "00_round_prompt_injection.md")
+        codex_out = batch_dir / "02_codex_audit.md"
+        rc_c = main([
+            "run-codex", str(root),
+            "--prompt-file", str(codex_prompt),
+            "-o", str(codex_out),
+        ])
+        result["codex_rc"] = rc_c
+        result["codex_audit_md"] = str(codex_out)
+        if rc_c != 0:
+            result["ok"] = False
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return rc_c
+
+    # 2. Optional git push
+    if args.push or (steps.get("handoff_and_push") or {}).get("auto_push"):
+        push_r = subprocess.run(["git", "-C", str(root), "push", "origin", "HEAD"], capture_output=True, text=True)
+        result["git_push_rc"] = push_r.returncode
+        if push_r.returncode != 0:
+            result["git_push_stderr"] = push_r.stderr.strip()[-500:]
+
+    # 3. Tier-2 Web Relay send & silent attachment flowback
+    web_step = steps.get("web_audit" if lt == "code" else "web_review") or {}
+    if web_step.get("enabled", True) and not args.skip_web:
+        alias = args.web_alias or web_step.get("alias")
+        if not alias:
+            raise ValueError("web alias not configured")
+        md_files = [str(daemon.normalize_local_path(f)) for f in (args.md_file or [])]
+        if not md_files:
+            for cand_name in ("01_handoff.md", "02_codex_audit.md"):
+                cand = batch_dir / cand_name
+                if cand.is_file():
+                    md_files.append(str(cand))
+        web_out = batch_dir / ("03_web_diagnosis.md" if lt == "code" else "03_web_review.md")
+        web_prompt = args.web_prompt or (
+            f"请严格按附件与 Round {st.get('current_round')} 要求完成审计，并在结尾给出结构化双模型收敛声明与 .md 附件。"
+        )
+        cmd = [
+            sys.executable, str(relay_cli), "send",
+            "-a", str(alias),
+            "-p", web_prompt,
+            "-o", str(web_out),
+            "--download-attachments",
+            "--attachments-dir", str(att_dir),
+            "--wait",
+        ]
+        for mf in md_files:
+            cmd += ["-f", mf]
+        wr = subprocess.run(cmd, capture_output=True, text=True)
+        result["web_relay_rc"] = wr.returncode
+        result["web_out_md"] = str(web_out)
+        if wr.returncode != 0:
+            result["ok"] = False
+            result["web_relay_stderr"] = wr.stderr.strip()[-500:]
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return wr.returncode
+        att_digests = []
+        for f in sorted(att_dir.iterdir()):
+            if f.is_file() and f.stat().st_size > 0:
+                att_digests.append({"path": str(f), "name": f.name, "size_bytes": f.stat().st_size, "sha256": compute_file_sha256(f)})
+        result["attachments"] = att_digests
+
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_while_loop(args: argparse.Namespace) -> int:
+    """True while-loop executor: runs full rounds continuously until completed, budget_exhausted, or paused."""
+    root = daemon.normalize_local_path(args.project_root)
+    lt = _resolve_loop_type(root, args.loop_type)
+    history: list[dict[str, Any]] = []
+    final_status = "unknown"
+    stop_reasons: list[str] = []
+
+    while True:
+        st = load_state(root, lt)
+        if not st:
+            raise RuntimeError(f"loop_state not initialized in {root}; run 'configure' first")
+        cur_status = str(st.get("status") or "")
+        if cur_status in {"completed", "budget_exhausted"}:
+            final_status = cur_status
+            stop_reasons = list(st.get("last_stop_reasons") or [])
+            break
+
+        next_r = len(st.get("rounds") or []) + 1
+        slug = f"{args.slug_prefix}_r{next_r:02d}" if args.slug_prefix else None
+        ok, opened = _open_next_round(
+            root,
+            lt,
+            slug=slug,
+            force=False,
+            fresh_quota=bool(args.fresh_quota),
+            dry_run_backup=bool(args.dry_run_backup),
+            skip_codex_probe=bool(args.skip_codex_probe),
+        )
+        if not ok:
+            final_status = str(opened.get("status") or cur_status or "stopped")
+            stop_reasons = [str(opened.get("reason") or "could not open next round")]
+            break
+
+        batch_dir = Path(opened["batch"]["paths"]["batch_dir"])
+        verdict_json_path = batch_dir / "05_round_verdict.json"
+        env = os.environ.copy()
+        env.update({
+            "LOOP_PROJECT_ROOT": str(root),
+            "LOOP_TYPE": str(opened["loop_type"]),
+            "LOOP_ROUND": str(opened["round"]),
+            "LOOP_BATCH_DIR": str(batch_dir),
+            "LOOP_ATTACHMENTS_DIR": str(opened["batch"]["paths"]["attachments_dir"]),
+            "LOOP_PROMPT_INJECTION_MD": str(opened["prompt_injection_md"]),
+            "LOOP_VERDICT_JSON": str(verdict_json_path),
+            "LOOP_STATE_PATH": str(state_path(root, lt)),
+        })
+
+        proc = subprocess.run(args.work_cmd, shell=True, cwd=str(root), env=env)
+        if proc.returncode != 0:
+            raise RuntimeError(f"while-loop round {opened['round']} work_cmd failed with rc={proc.returncode}")
+        if not verdict_json_path.is_file():
+            raise FileNotFoundError(
+                f"while-loop round {opened['round']} work_cmd did not write {verdict_json_path}"
+            )
+        vp = json.loads(verdict_json_path.read_text(encoding="utf-8"))
+
+        recorded = _record_round_core(
+            root,
+            lt,
+            round_override=int(opened["round"]),
+            verdict=str(vp["verdict"]),
+            p0_count_arg=vp.get("p0_count"),
+            p1_count_arg=vp.get("p1_count"),
+            resolved_ids_in=list(vp.get("resolved_ids") or []),
+            new_issues_in=list(vp.get("new_issues") or []),
+            open_issues_list=list(vp.get("open_issues") or []),
+            new_direction_proposed=bool(vp.get("new_direction_proposed", False)),
+            disagreement=str(vp.get("disagreement") or "aligned"),
+            goal_achieved=vp.get("goal_achieved"),
+            roadmap_updated=bool(vp.get("roadmap_updated", False)),
+            strategic_fork=bool(vp.get("strategic_fork", False)),
+            commit_sha_arg=vp.get("commit_sha"),
+            evidence_files_in=list(vp.get("evidence_files") or []),
+            verify_sha256_in=list(vp.get("verify_sha256") or []),
+            tests_verified=vp.get("tests_verified"),
+            tier1_verdict=vp.get("tier1_verdict"),
+            tier2_verdict=vp.get("tier2_verdict"),
+            summary=str(vp.get("summary") or ""),
+        )
+        history.append({
+            "round": opened["round"],
+            "batch": opened["batch"]["batch_name"],
+            "status": recorded["status"],
+            "should_continue": recorded["should_continue"],
+            "stop_reasons": recorded["stop_reasons"],
+        })
+        final_status = str(recorded["status"])
+        stop_reasons = list(recorded["stop_reasons"])
+
+        # Human intervention (`paused`) or terminal (`completed` / `budget_exhausted`) stops ONLY after full round!
+        if not recorded["should_continue"]:
+            break
+
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "loop_type": lt,
+                "rounds_executed": len(history),
+                "final_status": final_status,
+                "stop_reasons": stop_reasons,
+                "history": history,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -1350,7 +1833,8 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--min-rounds", type=int, help="Minimum rounds before completion gate can pass (default 1)")
     sp.add_argument("--stop-verdict", action="append")
     sp.add_argument("--stop-when-zero-p1", action="store_true")
-    sp.add_argument("--require-evidence", action="store_true", help="Require verified evidence files + passing tests for completion")
+    sp.add_argument("--require-evidence", action="store_true", help="Require verified commit+evidence+tests+dual approval (default on for code loop)")
+    sp.add_argument("--no-require-evidence", action="store_true", help="Explicitly disable strict evidence/dual-verdict completion gate")
     sp.add_argument("--final-standard")
     sp.add_argument("--pause-each-round", action="store_true")
     sp.add_argument("--no-pause-on-fork", action="store_true")
@@ -1387,6 +1871,28 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--dry-run-backup", action="store_true")
     sp.set_defaults(func=cmd_run_codex)
 
+    sp = sub.add_parser("run-cycle", help="Run one atomic Tier-1 Codex -> optional push -> Tier-2 Web Pro cycle for active batch")
+    sp.add_argument("project_root")
+    sp.add_argument("--loop-type", choices=["code", "paper"])
+    sp.add_argument("--codex-prompt-file")
+    sp.add_argument("--md-file", action="append")
+    sp.add_argument("--web-alias")
+    sp.add_argument("--web-prompt")
+    sp.add_argument("--push", action="store_true")
+    sp.add_argument("--skip-codex", action="store_true")
+    sp.add_argument("--skip-web", action="store_true")
+    sp.set_defaults(func=cmd_run_cycle)
+
+    sp = sub.add_parser("while-loop", help="True while-loop executor running full rounds until completed, paused, or budget_exhausted")
+    sp.add_argument("project_root")
+    sp.add_argument("--loop-type", choices=["code", "paper"])
+    sp.add_argument("--slug-prefix")
+    sp.add_argument("--work-cmd", required=True, help="Shell command executing one round and writing $LOOP_VERDICT_JSON")
+    sp.add_argument("--fresh-quota", action="store_true")
+    sp.add_argument("--dry-run-backup", action="store_true")
+    sp.add_argument("--skip-codex-probe", action="store_true")
+    sp.set_defaults(func=cmd_while_loop)
+
     sp = sub.add_parser("record-round", help="Record round verdict/convergence signals and evaluate termination gates")
     sp.add_argument("project_root")
     sp.add_argument("--loop-type", choices=["code", "paper"])
@@ -1408,6 +1914,8 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--verify-sha256", action="append", help="Expected PATH=SHA256 digest assertion")
     sp.add_argument("--tests-passed", action="store_true")
     sp.add_argument("--tests-failed", action="store_true")
+    sp.add_argument("--tier1-verdict", help="Tier-1 Codex reviewer verdict (required for strict Code Loop completion)")
+    sp.add_argument("--tier2-verdict", help="Tier-2 Web reviewer verdict (required for strict Code Loop completion)")
     sp.add_argument("--summary")
     sp.set_defaults(func=cmd_record_round)
 

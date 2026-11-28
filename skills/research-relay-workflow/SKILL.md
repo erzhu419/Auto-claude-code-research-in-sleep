@@ -6,8 +6,9 @@ description: >-
   CLI fallback). Supports separate Code Loop (<project>-code-gpt) and Paper Loop
   (<project>-paper-gemini, excludes Codex) under the same project, interactive setup of
   per-step models/efforts (Carbon / Neon / Codex GPT / ChatGPT 6 Pro Max / Gemini Neon
-  Max), a living workflow/ROADMAP.md north-star anchor, and a 4-condition Dual-Model
-  Convergence completion gate with ping-pong disagreement detection.
+  Max), a living workflow/ROADMAP.md north-star anchor, a true while-loop execution model
+  (no fixed-round todo checklists; pauses for human input only after a full round), and a
+  strict verifiable 4-condition Dual-Model Convergence completion gate.
 ---
 
 # Configurable 3-Tier Research Relay Loop (Code Loop & Paper Loop)
@@ -31,27 +32,38 @@ description: >-
    - **Paper Loop**: Gemini Web **Neon (highest effort)**, standardized alias **`<project>-paper-gemini`** (syncs with desktop Gemini App; Codex disabled).
    - Supports both **auto-relay** (silent background Chrome extension + silent attachment downloads + auto length-limit rollover) and **manual-review** (package `.md` + push).
 
-## 2. Legacy / Existing Conversation Compatibility (No New Chat Required)
+## 2. True `while`-Loop Orchestration & UI Rule (NO Fixed-Round Checklists!)
+
+A research loop is a **`while should_continue:` loop**, NOT a fixed linear todo list:
+- **NEVER** create a hardcoded fixed-round `update_steps` checklist (e.g. "Step 1: Round 1, Step 2: Round 2, Step 3: Done") while an active research loop is running — there are no pre-known remaining steps!
+- Instead, use `update_focus` to display the live current phase (e.g. `"Round 2: running Tier-1 Codex audit"` -> `"Round 2: waiting for ChatGPT 6 Pro verdict"`).
+- **Atomic Full-Round Boundary**: Every iteration executes a full round (`next-round` -> implement/verify -> Tier-1 Codex -> push/handoff -> Tier-2 Web review + attachment flowback -> `record-round`). Even when human intervention is triggered (`ping_pong`, `strategic_fork`, or `pause_each_round`), finish recording the complete round before pausing!
+- For script-driven continuous execution, use `loop_controller.py while-loop` (and `run-cycle` for one automated Tier-1 -> push -> Tier-2 cycle).
+
+## 3. Legacy / Existing Conversation Compatibility (No New Chat Required)
 
 If running inside an old conversation where `web-md-relay` / `codex` MCP tools are not
 loaded, use the 100%-equivalent WSL CLI tools via `run_command`:
 ```bash
 RELAY_DIR="/home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/mcp-servers/web-md-relay"
-# Create & auto-bind standardized project+task thread with max effort:
+# Create & auto-bind standardized project+task thread with max effort (opens in same Chrome window):
 wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/relay_cli.py" new-thread --site chatgpt --project "<workspace>" --task-type code --model "6 Pro" --effort max
 wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/relay_cli.py" new-thread --site gemini  --project "<workspace>" --task-type paper --model "Neon"  --effort max
 # Send / Read / Rollover:
 wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/relay_cli.py" send -a <alias> -f <in.md> -p "<prompt>" -o <out.md> --download-attachments --attachments-dir <att_dir> --wait
 wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/relay_cli.py" read-last -a <alias> -o <out.md> --download-attachments --attachments-dir <att_dir>
 wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/relay_cli.py" rollover <alias> --expected-model "6 Pro"
-# Tier-1 Codex (code loop ONLY — automatically routes across isolated ~/.codex-accounts/* with backup auto-redeem):
+# Tier-1 Codex (code loop ONLY — strictly fail-closed multi-account routing across ~/.codex-accounts/*):
 wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/loop_controller.py" run-codex "<wsl_project_root>" --prompt-file <prompt.md> -o <codex_out.md>
+# Atomic cycle or continuous while-loop:
+wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/loop_controller.py" run-cycle "<wsl_project_root>" --loop-type code --push
+wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/loop_controller.py" while-loop "<wsl_project_root>" --loop-type code --work-cmd "<round_runner_cmd>"
 # Inspect 3-account quota / voucher status & 7-day MILP plan anytime:
 wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/codex_account_router.py" status
 wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/codex_account_router.py" plan --daily-load 1.0 --days 7
 ```
 
-## 3. Interactive Initialization Wizard (Run Once per Task Stage)
+## 4. Interactive Initialization Wizard (Run Once per Task Stage)
 
 Because one project often runs **Code Stage** first and **Paper Stage** second, each project
 keeps two independent loop states (`workflow/loop_state_code.json` and `workflow/loop_state_paper.json`)
@@ -66,11 +78,11 @@ let the user pick:
    - Tier-2 Web reviewer: auto-create/bind `<project>-code-gpt` (`6 Pro` max) or `<project>-paper-gemini` (`Neon` max), OR attach an existing bound alias; choose `auto_relay` vs `manual_review`.
 3. **North-Star Roadmap (`workflow/ROADMAP.md`)**: Populate Section 1 from the initial brainstorm/plan/web-architecture docs so EVERY round cross-checks against the original framework (and may explicitly log a `ROADMAP_UPDATE` when evidence shows early ideas were too vague or flawed).
 4. **Final Completion Standard (Dual-Model Convergence Gate)** + `max_rounds` + `pause_each_round`:
-   - **Code Stage Done Gate** (ALL 4 must hold):
-     1. Experimental results converged & main-contribution ablations hold (`P0 = 0`, zero cheating/leakage, all prior issues closed).
+   - **Code Stage Done Gate** (ALL 4 + verifiable evidence MUST hold by default):
+     1. Experimental results converged & main-contribution ablations hold (`P0 = 0`, `P1 = 0`, zero cheating/leakage, all prior issues closed).
      2. **Neither Gemini nor GPT proposes any new next direction or required experiment.**
-     3. **Zero ping-pong disagreement between Gemini and GPT** (e.g. Gemini edits → GPT asks to revert).
-     4. Both agree the final code-stage target in `workflow/ROADMAP.md` is achieved.
+     3. **Zero ping-pong disagreement between Gemini and GPT** (e.g. Gemini edits -> GPT asks to revert).
+     4. Both agree the final code-stage target in `workflow/ROADMAP.md` is achieved (`goal_achieved=True`, valid git `commit_sha`, active-batch SHA256-verified evidence/attachments, `tests_verified=True`, and approved `tier1_verdict` + `tier2_verdict`).
    - **Paper Stage Done Gate** (same 4 conditions, interacting with **Gemini Web Neon Max** instead of GPT/Codex).
 
 Persist with `loop_controller.py configure`:
@@ -85,49 +97,50 @@ wsl -d Ubuntu-22.04 -- python3 "$LOOP_CLI" configure "<current_workspace_path>" 
   --max-rounds 8 [--pause-each-round] [--target-venue "..."] [--anchor "..."]
 ```
 
-## 4. Per-Round Execution & Convergence Recording
+## 5. Per-Round Execution & Convergence Recording
 
-1. **Start Round & Auto-Inject Checklist**:
+Loop continuously (`while should_continue:`):
+1. **Open Round & Auto-Inject Checklist**:
    ```bash
    wsl -d Ubuntu-22.04 -- python3 "$LOOP_CLI" next-round "<current_workspace_path>" --loop-type <code|paper> --slug "<slug>"
    ```
-   Always read `00_round_prompt_injection.md` — it embeds:
-   - `workflow/ROADMAP.md` north-star alignment check (+ explicit `ROADMAP_UPDATE` permission);
-   - Mandatory Previous-Issue Resolution Checklist (`RESOLVED` / `PARTIAL` / `UNRESOLVED`);
-   - Dual-Model Convergence fields (`new_direction_proposed`, `disagreement_status`, `goal_achieved`, `verdict`).
-2. **Code Loop Round (`code`)**:
-   - Neon Triage & Plan (checking `workflow/ROADMAP.md`) → Carbon implement & bounded parallel experiments → Tier-1 Codex `read-only` audit (auto-routed across isolated `~/.codex-accounts/*` via Bucket-EDF + Wave-SRPT; fix local P0s before escalating!) → Neon summary/process `.md` handoff + push → Tier-2 `<project>-code-gpt` (`6 Pro` max, `download_attachments=true`, auto-rollover if maxed).
-   - **Human-in-the-loop boundary**: Keep code → summary `.md` → Tier-1 Codex → Web push/poll → fix cycling automatically without interrupting the user for account switching or routine quota handling; pause for the user ONLY on true research decisions (strategic fork, ping-pong disagreement, roadmap pivot, or final convergence sign-off).
-3. **Paper Loop Round (`paper`, NO Codex)**:
-   - Neon manuscript handoff (latest `.md`/`.tex`/`.docx`/`.pdf` + change ledger) → `<project>-paper-gemini` (`Neon` max, `download_attachments=true`) → Neon cross-checks reviewer claims against local data/code, applies cohesive revisions ("牵一发动全身"), strips AI/code-agent tone, logs `04_revision_log.md`.
-4. **Record Round & Evaluate 4-Point Convergence Gate**:
+   Always read `00_round_prompt_injection.md` — it embeds `workflow/ROADMAP.md` north-star alignment, mandatory Previous-Issue Resolution Checklist, and Dual-Model Convergence fields.
+2. **Execute Complete Round Body**:
+   - **Code Loop (`code`)**: Neon Triage & Plan -> Carbon implement & bounded parallel experiments -> Tier-1 Codex `read-only` audit (auto-routed across isolated `~/.codex-accounts/*`) -> Neon summary/process `.md` handoff + push -> Tier-2 `<project>-code-gpt` (`6 Pro` max, `download_attachments=true`, auto-rollover if maxed).
+   - **Paper Loop (`paper`, NO Codex)**: Neon manuscript handoff -> `<project>-paper-gemini` (`Neon` max, `download_attachments=true`) -> Neon cross-checks claims against local data/code, applies cohesive revisions ("牵一发动全身"), strips AI/code-agent tone, logs `04_revision_log.md`.
+   - **Human-in-the-loop boundary**: Keep cycling automatically without interrupting for account switching or routine quota handling; pause for the user ONLY after finishing a full round when a true research decision arises (strategic fork, ping-pong disagreement, roadmap pivot, budget exhaustion, or final convergence sign-off).
+3. **Record Round & Evaluate Convergence Gate**:
    ```bash
    wsl -d Ubuntu-22.04 -- python3 "$LOOP_CLI" record-round "<current_workspace_path>" \
      --loop-type <code|paper> --verdict <verdict> --p0-count <N> --p1-count <M> \
      [--resolved-id <id> ...] [--open-issues-json '<json>'] \
      [--new-direction-proposed] --disagreement <aligned|minor|ping_pong> \
-     [--goal-achieved | --not-goal-achieved] [--roadmap-updated] [--strategic-fork]
+     [--goal-achieved | --not-goal-achieved] [--roadmap-updated] [--strategic-fork] \
+     [--commit-sha <sha>] [--evidence-file <path> ...] [--verify-sha256 <path=hex> ...] \
+     [--tests-passed | --tests-failed] [--tier1-verdict <v>] [--tier2-verdict <v>]
    ```
-   - If `disagreement == "ping_pong"` or `strategic_fork`: loop **auto-pauses** and surfaces both models' arguments for a single human tie-break.
-   - If `should_continue == true`: start next round; if `status == "completed"`: report convergence proof cleanly and update `workflow/PROJECT_STATE.md`.
+   - `should_continue == true` -> immediately continue the `while` loop into the next round.
+   - `status == "paused"` -> stop cleanly after this finished round and present both models' arguments for a single human decision.
+   - `status == "completed"` -> verified convergence proof recorded & workspace router authorization revoked.
+   - `status == "budget_exhausted"` -> non-success budget cap reached & workspace router authorization automatically revoked.
 
-## 5. Automatic Thread Length-Limit Rollover
+## 6. Automatic Thread Length-Limit Rollover
 
 Whenever `error_code == "thread_limit_reached"` or `thread_limit_reached == true`:
 1. Harvest final reply & attachments from maxed-out thread (`read_last`, `download_attachments=true`).
 2. Write self-contained `workflow/05_handoff/batch_NNN_rollover/01_rollover_brief.md` (Neon) distilling `ROADMAP.md`, `PROJECT_STATE.md`, verified ledger, and open issues.
-3. Call `web_relay_rollover(alias=..., expected_model=...)` (auto-opens same ChatGPT Project `/project` or Gemini `/app` in background, auto-selects expected model + max effort, archives old thread into `previous_threads`, rebinds alias).
+3. Call `web_relay_rollover(alias=..., expected_model=...)` (auto-opens same ChatGPT Project `/project` or Gemini `/app` in the same Chrome window, auto-selects expected model + max effort, archives old thread into `previous_threads`, rebinds alias).
 4. Resend `[01_rollover_brief.md, <current_input_md>]` + prompt; daemon auto-locks the new `/c/<id>` or `/app/<id>` on turn 1.
 
-## 6. Automatic Multi-Account Codex Routing & Guarded Backup Auto-Redeem (Code Loop)
+## 7. Automatic Multi-Account Codex Routing & Guarded Backup Auto-Redeem (Code Loop)
 
-- **Zero-Interference Account Pool**: Isolated `CODEX_HOME` profiles under `~/.codex-accounts/<alias>/` (never modifies `~/.codex/` or Windows Desktop `C:\Users\erzhu\.codex/`).
+- **Zero-Interference Account Pool**: Isolated `CODEX_HOME` profiles under `~/.codex-accounts/<alias>/` (never modifies `~/.codex/` or Windows Desktop `C:\Users\erzhu\.codex/`). Strictly fail-closed when routing is enabled (never falls back to default `~/.codex` unless `CODEX_ROUTER_DISABLED=1`).
 - **Transparent MCP + CLI Routing**:
-  - `codex_wsl_bridge.py` injects `codex_routed_bin.py` automatically, so Antigravity `codex` MCP picks the optimal account per new thread and pins `threadId -> alias` so `codex-reply` stays on the owning account.
-  - `loop_controller.py next-round` / `codex-route` / `run-codex` synchronize active remaining loop demand into `~/.codex-accounts/_router_state/active_loop_context.json` so both MCP and CLI share the exact same policy.
+  - `codex_wsl_bridge.py` injects `codex_routed_bin.py` automatically, routing new threads across isolated homes and pinning `threadId -> alias` so `resume`/`fork`/`codex-reply` stays on the owning account.
+  - `loop_controller.py` synchronizes workspace-scoped authorization (`loop_id`, `state_version`, monotonic `auth_epoch`) into `~/.codex-accounts/_router_state/loop_contexts.json` and atomically revokes it on pause, completion, disable, or budget exhaustion.
 - **Two-Stage Voucher Policy (Manual Primary + Unattended Backup Safety Net)**:
-  1. **Primary (Manual Advisory)**: While any account has free included quota (`usedPercent < 97%`), routes via Bucket-EDF + Same-Wave SRPT and emits advisory alerts (`REDEEM_NOW_FULL`, `DRAIN_URGENT_VOUCHER`). Users manually run `codex_account_router.py redeem <alias>`.
-  2. **Backup Auto-Redeem (Unattended Overnight Safety Net)**: Enabled in Code Loop (`--no-backup-auto-redeem` to opt out) and triggers `account/rateLimitResetCredit/consume` **ONLY** when ALL guards hold simultaneously (audited in `auto_redeem_audit.jsonl`, 6h per-account cooldown, fresh non-cached re-probe before redeeming):
-     - **Trigger A (`ALL_ACCOUNTS_EXHAUSTED_BACKUP`)**: All accounts hit `0%` free quota (`used >= 97%` or `ordinaryUsageAllowed=false`) with no manual redeem yet **AND** earliest natural reset across all accounts is `>= 24h` away (candidate's own reset `>= 36h`) **AND** remaining Code Loop expected demand `>= 0.25` weekly windows **AND** candidate is `>= 95%` used with an available voucher.
-     - **Trigger B (`IMMINENT_VOUCHER_DEATH_RESCUE`)**: An already-drained account (`used >= 95%`) has a voucher expiring in `<= 2h` while its natural reset is `>= 36h` away and remaining loop demand `>= 0.25` windows.
-     - Automatically disarms once `loop_controller.py record-round` marks the loop `completed` or `paused`.
+  1. **Primary (Manual Advisory)**: While any account has free included quota (`usedPercent < 97%`), routes via Bucket-EDF + Strict Same-Wave SRPT and emits advisory alerts (`REDEEM_NOW_FULL`, `DRAIN_URGENT_VOUCHER`). Users manually run `codex_account_router.py redeem <alias>`.
+  2. **Backup Auto-Redeem (Unattended Overnight Safety Net)**: Enabled in Code Loop (`--no-backup-auto-redeem` to opt out), backed by a single-source-of-truth fsynced transaction journal (`consume_tx.json`), per-account 6h cooldown, in-lock full-pool fresh re-probe, and bound workspace `auth_epoch` check:
+     - **Trigger A (`ALL_ACCOUNTS_EXHAUSTED_BACKUP`)**: All accounts hit `0%` free quota with no manual redeem yet **AND** earliest dual-window natural recovery across all accounts is `>= 24h` away (candidate reset `>= 36h`) **AND** remaining Code Loop demand `>= 0.25` weekly windows **AND** candidate is `>= 95%` used with a known-expiry available voucher.
+     - **Trigger B (`IMMINENT_VOUCHER_DEATH_RESCUE`)**: An already-drained account (`used >= 95%`) has a voucher expiring in `<= 2h` while its natural reset is `>= 36h` away and remaining loop demand `>= 0.25` windows (independent of peer reset time).
+     - Automatically disarms once `loop_controller.py` marks the loop `completed`, `paused`, `disabled`, or `budget_exhausted`.

@@ -1,23 +1,31 @@
 #!/usr/bin/env python3
 """Multi-account Codex quota & reset-voucher optimizer and router.
 
-Hardened zero-interference design (R1-01..R1-17):
+Fully hardened zero-interference design (all R1-01..R1-18 invariants enforced):
   - Isolated CODEX_HOME profiles under ~/.codex-accounts/<alias>/.
   - NEVER writes to ~/.codex/ or C:\\Users\\erzhu\\.codex/.
-  - Cross-process safety via stable lock files (fcntl.flock) in strict lock order:
+  - Strict lock hierarchy using stable dedicated lock files (fcntl.flock):
       pool.lock -> cache.lock -> threads.lock
-  - Crash-safe consume transaction state machine (fsynced before RPC send):
+  - Single-source-of-truth durable transaction journal (`consume_tx.json`):
       PREPARED -> SENT -> CONFIRMED | FAILED | UNKNOWN
-    Any SENT/UNKNOWN transaction freezes automatic consumption until reconciled.
-  - Workspace-scoped authorization registry (`loop_contexts.json`) keyed by
-    canonical realpath with monotonic `auth_epoch`, re-verified under `pool.lock`
-    immediately prior to commit.
-  - Generation-tracked quota cache + PID-tracked quota reservations so concurrent
-    jobs cannot oversubscribe remaining headroom or resurrect invalidated entries.
-  - Decoupled Trigger A (all-exhausted backup) & Trigger B (imminent voucher
-    rescue) sharing strict finiteness, completeness, reset-horizon, and cooldown gates.
-  - Strict lexicographic same-wave SRPT for VOUCHER_UNLOCK buckets & burn-rate
-    ordering for NATURAL_EXPIRY buckets; dual-window + ordinary-eligibility MILP.
+    * Fsynced before RPC send.
+    * Cooldown derived directly from durable CONFIRMED records in `consume_tx.json`
+      (survives crash between CONFIRMED and human audit append).
+    * Corrupt/unreadable journal fails closed (freezes consumption).
+    * Retention pruning NEVER drops unresolved SENT/UNKNOWN or active-cooldown CONFIRMED rows.
+    * Pending SENT/UNKNOWN freezes BOTH automatic AND non-forced manual consumption.
+  - Strict workspace-scoped authorization (`loop_contexts.json`) keyed by canonical realpath
+    with monotonic `auth_epoch` + `(loop_id, state_version)` monotonicity (prevents stale
+    delayed `"running"` publishes from resurrecting revoked authorization). Automatic consume
+    ALWAYS requires a bound workspace + epoch (no unbound bypass).
+  - Re-probes entire pool inside `pool.lock` before automatic consume and binds exact
+    `(alias, trigger, voucher.id, auth_epoch)` across decision and commit.
+  - Effective dual-window recovery timing + strict voucher expiry & finiteness checks.
+  - Generation-tracked cache (re-probes invalidated aliases before admission) + live-PID-safe
+    strict Tier-1 quota reservations (never oversubscribes single tight account; resumes also
+    reserve; live PIDs are never dropped by TTL).
+  - Strict lexicographic same-wave SRPT; dual-window + ordinary-eligibility + 50% manual
+    redemption floor MILP planner.
 """
 
 from __future__ import annotations
@@ -46,6 +54,7 @@ ACCOUNTS_ROOT_DEFAULT = Path.home() / ".codex-accounts"
 CACHE_TTL_DEFAULT_SEC = 60.0
 RESERVATION_TTL_DEFAULT_SEC = 7200.0
 CREDITS_GUARD_USED_PCT = 97.0
+MANUAL_REDEEM_MIN_USED_PCT = 50.0
 VOUCHER_FULL_ALERT_PCT = 95.0
 VOUCHER_SOON_ALERT_HOURS = 6.0
 VOUCHER_DRAIN_URGENT_HOURS = 72.0
@@ -65,7 +74,6 @@ SENSITIVE_CONFIG_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Codex CLI option specs for accurate argv parsing (R1-08)
 GLOBAL_VALUE_OPTS = {
     "-c", "--config",
     "-m", "--model",
@@ -99,22 +107,19 @@ EXEC_VALUE_OPTS = {
 PASSTHROUGH_SUBCOMMANDS = {
     "help", "login", "logout", "doctor", "features", "completion",
     "app-server", "mcp", "plugin", "update", "sandbox", "debug",
-    "apply", "archive", "delete", "unarchive", "fork", "queue",
+    "apply", "archive", "delete", "unarchive", "queue",
     "agents", "cloud", "exec-server", "remote-control",
     "migrate-rollouts", "migrate-nfs-db",
 }
+THREAD_BOUND_SUBCOMMANDS = {"resume", "fork"}
 
 
 class RoutingError(RuntimeError):
     """Fail-closed routing error (must not silently fall back to default ~/.codex)."""
 
 
-class AuthorizationRevokedError(RoutingError):
-    """Raised when workspace authorization was revoked or epoch changed before commit."""
-
-
-class PendingTransactionFreezeError(RoutingError):
-    """Raised when an unresolved SENT/UNKNOWN consume tx freezes automatic consumption."""
+class JournalCorruptionError(RoutingError):
+    """Raised when durable consume_tx.json is corrupt/unreadable (fail-closed freeze)."""
 
 
 def local_tz() -> dt.tzinfo:
@@ -161,7 +166,7 @@ def _locks_dir(accounts_root: Path) -> Path:
 
 @contextlib.contextmanager
 def file_lock(lock_path: Path) -> Iterator[None]:
-    """Acquire an advisory exclusive OS lock on a stable lock file (never on replaced JSON inodes)."""
+    """Acquire an exclusive advisory OS lock on a stable lock file (never a replaced JSON inode)."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     try:
@@ -176,6 +181,10 @@ def file_lock(lock_path: Path) -> Iterator[None]:
 
 def pool_lock(accounts_root: Path) -> contextlib.AbstractContextManager[None]:
     return file_lock(_locks_dir(accounts_root) / "pool.lock")
+
+
+def contexts_lock(accounts_root: Path) -> contextlib.AbstractContextManager[None]:
+    return file_lock(_locks_dir(accounts_root) / "contexts.lock")
 
 
 def cache_lock(accounts_root: Path) -> contextlib.AbstractContextManager[None]:
@@ -225,19 +234,23 @@ def _read_json(path: Path, default: Any) -> Any:
         return default
 
 
-def _pid_is_alive(pid: int) -> bool:
+def _pid_status(pid: int) -> str:
+    """Return 'alive', 'dead', or 'unknown' (conservative: 'unknown' is never prematurely pruned)."""
     if pid <= 0:
-        return False
+        return "unknown"
     try:
         os.kill(pid, 0)
-        return True
+        return "alive"
     except ProcessLookupError:
-        return False
+        return "dead"
     except PermissionError:
-        return True
+        return "alive"
     except OSError:
-        # Unknown status -> conservatively treat as alive so we don't prematurely release
-        return True
+        return "unknown"
+
+
+def _pid_is_alive(pid: int) -> bool:
+    return _pid_status(pid) != "dead"
 
 
 def _is_finite_number(val: Any) -> bool:
@@ -307,11 +320,11 @@ class AccountSnapshot:
 @dataclasses.dataclass
 class ScoredAccount:
     snapshot: AccountSnapshot
-    tier: int  # 1=OPTIMAL_FREE, 2=TIGHT_FREE_FINISH, 3=CREDITS_FALLBACK, 4=UNAVAILABLE
+    tier: int
     tier_label: str
     remaining_eff: float
     is_cold: bool
-    bucket_type: str  # VOUCHER_UNLOCK | NATURAL_EXPIRY | CREDITS_ONLY | UNAVAILABLE
+    bucket_type: str
     effective_deadline: Optional[float]
     wave_index: int
     rho_natural: float
@@ -354,12 +367,13 @@ class ScoredAccount:
 
 @dataclasses.dataclass
 class ParsedCodexArgv:
-    kind: str  # passthrough | exec_new | resume | interactive
+    kind: str  # passthrough | exec_new | resume | fork | interactive | unknown_subcmd
     thread_id: Optional[str] = None
     is_last: bool = False
     effective_cwd: Optional[str] = None
     reasoning_effort: Optional[str] = None
     job_size: str = "medium"
+    subcommand: Optional[str] = None
 
 
 @dataclasses.dataclass
@@ -392,7 +406,7 @@ class BackupAutoRedeemPolicy:
 
 @dataclasses.dataclass
 class AutoRedeemDecision:
-    trigger: str  # ALL_ACCOUNTS_EXHAUSTED_BACKUP | IMMINENT_VOUCHER_DEATH_RESCUE
+    trigger: str
     alias: str
     email: Optional[str]
     voucher: ResetCredit
@@ -418,7 +432,7 @@ class AutoRedeemDecision:
         }
 
 
-# ─── Codex CLI Argv Parser (R1-08, R1-03) ───────────────────────────────────
+# ─── Codex CLI Argv Parser (R1-08, R1-09) ───────────────────────────────────
 
 def _extract_effort_from_config_arg(val: str) -> Optional[str]:
     m = re.match(r"^\s*model_reasoning_effort\s*=\s*['\"]?([A-Za-z0-9_-]+)['\"]?\s*$", val)
@@ -436,8 +450,60 @@ def effort_to_job_size(effort: Optional[str]) -> str:
     return "medium"
 
 
+def _parse_thread_bound_tail(
+    args: Sequence[str],
+    start: int,
+    *,
+    kind: str,
+    effective_cwd: Optional[str],
+    effort: Optional[str],
+) -> ParsedCodexArgv:
+    tid: Optional[str] = None
+    is_last = False
+    i = start
+    while i < len(args):
+        tok = args[i]
+        if tok in ("-h", "--help"):
+            return ParsedCodexArgv(kind="passthrough")
+        if tok == "--last":
+            is_last = True
+            i += 1
+            continue
+        if tok == "--":
+            if i + 1 < len(args) and tid is None and args[i + 1] != "-":
+                tid = args[i + 1]
+            break
+        if tok.startswith("-") and tok != "-":
+            opt_name = tok.split("=", 1)[0]
+            has_eq = "=" in tok
+            if opt_name in EXEC_VALUE_OPTS:
+                val = tok.split("=", 1)[1] if has_eq else (args[i + 1] if i + 1 < len(args) else "")
+                if opt_name in ("-C", "--cd") and val:
+                    effective_cwd = val
+                elif opt_name in ("-c", "--config") and val:
+                    eff = _extract_effort_from_config_arg(val)
+                    if eff:
+                        effort = eff
+                i += 1 if has_eq else 2
+                continue
+            i += 1
+            continue
+        if tid is None and tok != "-":
+            tid = tok
+        i += 1
+    return ParsedCodexArgv(
+        kind=kind,
+        thread_id=tid,
+        is_last=is_last,
+        effective_cwd=effective_cwd,
+        reasoning_effort=effort,
+        job_size=effort_to_job_size(effort),
+        subcommand=kind,
+    )
+
+
 def parse_codex_argv(argv: Sequence[str]) -> ParsedCodexArgv:
-    """Parse Codex CLI argv accurately (R1-08): global flags, exec/resume forms, -C, effort."""
+    """Parse Codex CLI argv cleanly (R1-08): handles global flags, exec help/resume/fork, unknown cmds."""
     args = list(argv)
     if not args:
         return ParsedCodexArgv(kind="interactive")
@@ -447,7 +513,6 @@ def parse_codex_argv(argv: Sequence[str]) -> ParsedCodexArgv:
     i = 0
     subcmd: Optional[str] = None
 
-    # 1. Scan global flags before the first subcommand / positional
     while i < len(args):
         tok = args[i]
         if tok in ("-h", "--help", "-V", "--version"):
@@ -483,67 +548,29 @@ def parse_codex_argv(argv: Sequence[str]) -> ParsedCodexArgv:
         )
 
     if subcmd in PASSTHROUGH_SUBCOMMANDS:
-        return ParsedCodexArgv(kind="passthrough")
+        return ParsedCodexArgv(kind="passthrough", subcommand=subcmd)
 
-    # 2. Top-level `codex resume [opts] [thread_id]`
-    if subcmd == "resume":
-        tid: Optional[str] = None
-        is_last = False
-        while i < len(args):
-            tok = args[i]
-            if tok in ("-h", "--help"):
-                return ParsedCodexArgv(kind="passthrough")
-            if tok == "--last":
-                is_last = True
-                i += 1
-                continue
-            if tok == "--":
-                if i + 1 < len(args) and tid is None:
-                    tid = args[i + 1]
-                break
-            if tok.startswith("-"):
-                opt_name = tok.split("=", 1)[0]
-                has_eq = "=" in tok
-                if opt_name in EXEC_VALUE_OPTS:
-                    val = tok.split("=", 1)[1] if has_eq else (args[i + 1] if i + 1 < len(args) else "")
-                    if opt_name in ("-C", "--cd") and val:
-                        effective_cwd = val
-                    elif opt_name in ("-c", "--config") and val:
-                        eff = _extract_effort_from_config_arg(val)
-                        if eff:
-                            effort = eff
-                    i += 1 if has_eq else 2
-                    continue
-                i += 1
-                continue
-            if tid is None:
-                tid = tok
-            i += 1
-        return ParsedCodexArgv(
-            kind="resume",
-            thread_id=tid,
-            is_last=is_last,
-            effective_cwd=effective_cwd,
-            reasoning_effort=effort,
-            job_size=effort_to_job_size(effort),
+    if subcmd in THREAD_BOUND_SUBCOMMANDS:
+        return _parse_thread_bound_tail(
+            args, i, kind=subcmd, effective_cwd=effective_cwd, effort=effort
         )
 
-    # 3. `codex exec|e [exec_opts] [resume [resume_opts] <tid|--last>]`
-    if subcmd in ("exec", "e"):
-        is_resume = False
-        tid = None
-        is_last = False
+    if subcmd in ("exec", "e", "review"):
+        if subcmd == "review":
+            return ParsedCodexArgv(
+                kind="exec_new",
+                effective_cwd=effective_cwd,
+                reasoning_effort=effort,
+                job_size=effort_to_job_size(effort),
+                subcommand="review",
+            )
         after_ddash = False
         while i < len(args):
             tok = args[i]
             if not after_ddash and tok in ("-h", "--help"):
-                return ParsedCodexArgv(kind="passthrough")
+                return ParsedCodexArgv(kind="passthrough", subcommand="exec_help")
             if not after_ddash and tok == "--":
                 after_ddash = True
-                i += 1
-                continue
-            if not after_ddash and tok == "--last" and is_resume:
-                is_last = True
                 i += 1
                 continue
             if not after_ddash and tok.startswith("-") and tok != "-":
@@ -561,32 +588,52 @@ def parse_codex_argv(argv: Sequence[str]) -> ParsedCodexArgv:
                     continue
                 i += 1
                 continue
-            # Positional inside exec
-            if not is_resume and not after_ddash and tok == "resume":
-                is_resume = True
-                i += 1
-                continue
-            if is_resume and tid is None and tok != "-":
-                tid = tok
-                i += 1
-                continue
-            i += 1
+            # First positional inside `exec`: check exec subcommands (help / resume / fork) (R1-08)
+            if not after_ddash:
+                if tok == "help":
+                    return ParsedCodexArgv(kind="passthrough", subcommand="exec_help")
+                if tok in THREAD_BOUND_SUBCOMMANDS:
+                    return _parse_thread_bound_tail(
+                        args, i + 1, kind=tok, effective_cwd=effective_cwd, effort=effort
+                    )
+            break
+
+        # Scan remaining flags for -C / -c effort without scanning prompt text
+        j = i
+        while j < len(args):
+            tok = args[j]
+            if tok == "--":
+                break
+            if tok.startswith("-") and tok != "-":
+                opt_name = tok.split("=", 1)[0]
+                has_eq = "=" in tok
+                if opt_name in EXEC_VALUE_OPTS:
+                    val = tok.split("=", 1)[1] if has_eq else (args[j + 1] if j + 1 < len(args) else "")
+                    if opt_name in ("-C", "--cd") and val:
+                        effective_cwd = val
+                    elif opt_name in ("-c", "--config") and val:
+                        eff = _extract_effort_from_config_arg(val)
+                        if eff:
+                            effort = eff
+                    j += 1 if has_eq else 2
+                    continue
+            j += 1
 
         return ParsedCodexArgv(
-            kind="resume" if is_resume else "exec_new",
-            thread_id=tid,
-            is_last=is_last,
+            kind="exec_new",
             effective_cwd=effective_cwd,
             reasoning_effort=effort,
             job_size=effort_to_job_size(effort),
+            subcommand="exec",
         )
 
-    # Interactive prompt invocation
+    # Unrecognized top-level token -> fail-closed unknown_subcmd in routed mode (R1-08)
     return ParsedCodexArgv(
-        kind="interactive",
+        kind="unknown_subcmd",
         effective_cwd=effective_cwd,
         reasoning_effort=effort,
         job_size=effort_to_job_size(effort),
+        subcommand=subcmd,
     )
 
 
@@ -594,7 +641,7 @@ def infer_job_size_from_codex_args(argv: Sequence[str]) -> str:
     return parse_codex_argv(argv).job_size
 
 
-# ─── Discovery & Official App-Server Probe ──────────────────────────────────
+# ─── Discovery & Official App-Server Probe (R1-06 consistent handshake) ──────
 
 def _decode_auth_email(auth_path: Path) -> Tuple[Optional[str], Optional[str]]:
     try:
@@ -623,6 +670,15 @@ def discover_accounts(accounts_root: Optional[Path] = None) -> List[Tuple[str, P
         if (entry / "auth.json").is_file():
             found.append((entry.name, entry))
     return found
+
+
+def _is_valid_init_response(init_resp: Any) -> bool:
+    """Single shared definition of initialize success used by BOTH sender and classifier (R1-06)."""
+    return (
+        isinstance(init_resp, dict)
+        and "error" not in init_resp
+        and isinstance(init_resp.get("result"), dict)
+    )
 
 
 def _app_server_rpc(
@@ -693,14 +749,15 @@ def _app_server_rpc(
                 "clientInfo": {
                     "name": "codex-account-router",
                     "title": "Codex Account Router",
-                    "version": "1.1.0",
+                    "version": "1.2.0",
                 },
                 "capabilities": {"experimentalApi": True},
             },
         })
         init_resp = wait_id(1, deadline)
         responses[1] = init_resp or {"error": {"message": "initialize timeout"}}
-        if not init_resp or "error" in init_resp:
+        # Strict shared handshake gate: NEVER send follow-up RPCs unless initialize returned valid result (R1-06)
+        if not _is_valid_init_response(init_resp):
             return responses, stderr_tail
 
         send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
@@ -753,9 +810,8 @@ def probe_account(alias: str, codex_home: Path, timeout: float = 20.0) -> Accoun
         snap.error = f"app-server launch failed: {exc}"
         return snap
 
-    init_err = (resps.get(1) or {}).get("error")
-    if init_err:
-        snap.error = f"initialize error: {init_err}" + (f" | {stderr_tail}" if stderr_tail else "")
+    if not _is_valid_init_response(resps.get(1)):
+        snap.error = f"initialize error: {resps.get(1)}" + (f" | {stderr_tail}" if stderr_tail else "")
         return snap
 
     acct_res = (resps.get(2) or {}).get("result") or {}
@@ -820,7 +876,7 @@ def probe_account(alias: str, codex_home: Path, timeout: float = 20.0) -> Accoun
     return snap
 
 
-# ─── Generation-Tracked Cache & Reservations (R1-11) ────────────────────────
+# ─── Generation-Tracked Cache & Live-PID-Safe Reservations (R1-11) ──────────
 
 def _load_cache_doc_unlocked(accounts_root: Path) -> Dict[str, Any]:
     raw = _read_json(get_state_dir(accounts_root) / "quota_cache.json", {})
@@ -829,7 +885,6 @@ def _load_cache_doc_unlocked(accounts_root: Path) -> Dict[str, Any]:
             "generations": dict(raw.get("generations") or {}),
             "entries": dict(raw.get("entries") or {}),
         }
-    # Migrate legacy flat cache dict
     entries: Dict[str, Any] = {}
     if isinstance(raw, dict):
         for k, v in raw.items():
@@ -852,7 +907,6 @@ def load_cache(accounts_root: Path) -> Dict[str, AccountSnapshot]:
 
 
 def invalidate_cache(accounts_root: Path, alias: Optional[str] = None) -> None:
-    """Bump invalidation generation & drop cached entry under cache.lock (prevents resurrection)."""
     with cache_lock(accounts_root):
         doc = _load_cache_doc_unlocked(accounts_root)
         gens: Dict[str, int] = doc["generations"]
@@ -868,29 +922,34 @@ def invalidate_cache(accounts_root: Path, alias: Optional[str] = None) -> None:
         _atomic_write_json(get_state_dir(accounts_root) / "quota_cache.json", doc)
 
 
-def probe_all_accounts(
-    accounts_root: Optional[Path] = None,
+def _probe_all_with_generations(
+    accounts_root: Path,
     *,
     use_cache: bool = True,
     cache_ttl: Optional[float] = None,
     timeout: float = 20.0,
-) -> List[AccountSnapshot]:
-    root = accounts_root or get_accounts_root()
+) -> Tuple[List[AccountSnapshot], Dict[str, int]]:
+    """Probe pool and return (snapshots, snapshot_generations).
+
+    If any alias was invalidated mid-probe, its generation will differ from current cache gen,
+    allowing callers (such as admission) to detect & reject stale snapshots (R1-11).
+    """
     ttl = (
         cache_ttl
         if cache_ttl is not None
         else float(os.environ.get("CODEX_ROUTER_CACHE_TTL", str(CACHE_TTL_DEFAULT_SEC)))
     )
-    discovered = discover_accounts(root)
+    discovered = discover_accounts(accounts_root)
     if not discovered:
-        return []
+        return [], {}
 
     now = time.time()
     results: Dict[str, AccountSnapshot] = {}
+    snap_gens: Dict[str, int] = {}
     to_probe: List[Tuple[str, Path, int]] = []
 
-    with cache_lock(root):
-        doc = _load_cache_doc_unlocked(root)
+    with cache_lock(accounts_root):
+        doc = _load_cache_doc_unlocked(accounts_root)
         gens: Dict[str, int] = doc["generations"]
         entries: Dict[str, Any] = doc["entries"]
         for alias, path in discovered:
@@ -910,13 +969,17 @@ def probe_all_accounts(
                 and (now - c.fetched_at) <= ttl
             ):
                 results[alias] = c
+                snap_gens[alias] = gen_now
             else:
                 to_probe.append((alias, path, gen_now))
 
     if to_probe:
         probed: Dict[str, Tuple[AccountSnapshot, int]] = {}
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(to_probe))) as ex:
-            futs = {ex.submit(probe_account, alias, path, timeout): (alias, gen_before) for alias, path, gen_before in to_probe}
+            futs = {
+                ex.submit(probe_account, alias, path, timeout): (alias, gen_before)
+                for alias, path, gen_before in to_probe
+            }
             for fut in concurrent.futures.as_completed(futs):
                 alias, gen_before = futs[fut]
                 try:
@@ -924,16 +987,16 @@ def probe_all_accounts(
                 except Exception as exc:
                     snap = AccountSnapshot(
                         alias=alias,
-                        codex_home=str(root / alias),
+                        codex_home=str(accounts_root / alias),
                         fetched_at=time.time(),
                         error=str(exc),
                     )
                 results[alias] = snap
+                snap_gens[alias] = gen_before
                 probed[alias] = (snap, gen_before)
 
-        # Merge ONLY aliases whose invalidation generation did not advance during our probe (R1-11)
-        with cache_lock(root):
-            doc = _load_cache_doc_unlocked(root)
+        with cache_lock(accounts_root):
+            doc = _load_cache_doc_unlocked(accounts_root)
             gens = doc["generations"]
             entries = doc["entries"]
             changed = False
@@ -942,12 +1005,22 @@ def probe_all_accounts(
                     entries[alias] = snap.to_dict()
                     changed = True
             if changed:
-                _atomic_write_json(get_state_dir(root) / "quota_cache.json", doc)
+                _atomic_write_json(get_state_dir(accounts_root) / "quota_cache.json", doc)
 
-    return [results[alias] for alias, _ in discovered]
+    return [results[alias] for alias, _ in discovered], snap_gens
 
 
-# ─── Quota Reservations (under pool.lock, R1-11) ────────────────────────────
+def probe_all_accounts(
+    accounts_root: Optional[Path] = None,
+    *,
+    use_cache: bool = True,
+    cache_ttl: Optional[float] = None,
+    timeout: float = 20.0,
+) -> List[AccountSnapshot]:
+    root = accounts_root or get_accounts_root()
+    snaps, _ = _probe_all_with_generations(root, use_cache=use_cache, cache_ttl=cache_ttl, timeout=timeout)
+    return snaps
+
 
 def _reservations_path(accounts_root: Path) -> Path:
     return get_state_dir(accounts_root) / "reservations.json"
@@ -957,6 +1030,7 @@ def _prune_reservations_unlocked(
     data: Dict[str, Any],
     now: float,
 ) -> Tuple[Dict[str, Any], bool]:
+    """Prune ONLY confirmed-dead PIDs; NEVER drop live or unknown-status PIDs on TTL alone (R1-11)."""
     kept: Dict[str, Any] = {}
     changed = False
     for rid, rec in data.items():
@@ -964,14 +1038,11 @@ def _prune_reservations_unlocked(
             changed = True
             continue
         pid = int(rec.get("pid") or 0)
-        created = float(rec.get("created_at") or 0.0)
-        ttl = float(rec.get("ttl_sec") or RESERVATION_TTL_DEFAULT_SEC)
-        if (now - created) > ttl:
+        status = _pid_status(pid)
+        if status == "dead":
             changed = True
             continue
-        if pid > 0 and not _pid_is_alive(pid):
-            changed = True
-            continue
+        # For live or unknown PIDs, NEVER silently release active reservations!
         kept[rid] = rec
     return kept, changed
 
@@ -1020,6 +1091,18 @@ def _create_reservation_unlocked(
     return rid
 
 
+def reserve_for_alias(
+    accounts_root: Path,
+    *,
+    alias: str,
+    job_size: str = "medium",
+) -> str:
+    """Create a quota reservation for an explicit alias (e.g. pinned resume/fork, R1-11)."""
+    cost = JOB_SIZE_COSTS.get(job_size, JOB_SIZE_COSTS["medium"])
+    with pool_lock(accounts_root):
+        return _create_reservation_unlocked(accounts_root, alias=alias, cost=cost)
+
+
 def release_reservation(accounts_root: Path, reservation_id: Optional[str]) -> bool:
     if not reservation_id:
         return False
@@ -1033,7 +1116,7 @@ def release_reservation(accounts_root: Path, reservation_id: Optional[str]) -> b
     return False
 
 
-# ─── Thread Affinity Store (locked, no silent overwrite, R1-10) ─────────────
+# ─── Thread Affinity Store (locked, unambiguous --last, R1-09/10) ───────────
 
 def remember_thread_account(
     thread_id: str,
@@ -1095,7 +1178,7 @@ def lookup_last_thread_for_workspace(
     cwd: str | Path,
     accounts_root: Optional[Path] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Resolve `resume --last` ONLY if a single unambiguous owning home exists for this workspace."""
+    """Resolve `resume --last` ONLY when ALL workspace threads share ONE unambiguous owning home (R1-09)."""
     root = accounts_root or get_accounts_root()
     canon_cwd = canonical_workspace(cwd)
     with threads_lock(root):
@@ -1113,12 +1196,12 @@ def lookup_last_thread_for_workspace(
             matches.append(rec)
     if not matches:
         return None
-    matches.sort(key=lambda r: float(r.get("updated_at") or 0.0), reverse=True)
-    # Require unambiguous latest owner (no tied timestamps with different aliases)
-    top_ts = float(matches[0].get("updated_at") or 0.0)
-    top_aliases = {m.get("alias") for m in matches if abs(float(m.get("updated_at") or 0.0) - top_ts) < 1e-6}
-    if len(top_aliases) != 1:
+    # Fail closed if multiple distinct homes own threads in this workspace (R1-09)
+    distinct_homes = {canonical_workspace(str(m["codex_home"])) for m in matches}
+    distinct_aliases = {str(m.get("alias") or "") for m in matches}
+    if len(distinct_homes) != 1 or len(distinct_aliases) != 1:
         return None
+    matches.sort(key=lambda r: float(r.get("updated_at") or 0.0), reverse=True)
     return matches[0]
 
 
@@ -1138,8 +1221,13 @@ def _load_loop_contexts_unlocked(accounts_root: Path) -> Dict[str, Any]:
 def write_active_loop_context(
     context: Dict[str, Any],
     accounts_root: Optional[Path] = None,
-) -> Path:
-    """Persist workspace-scoped loop context with monotonic auth_epoch under pool.lock."""
+) -> Tuple[Path, bool, int]:
+    """Persist workspace-scoped loop context under contexts.lock with monotonic version guard (R1-03).
+
+    Returns (path, applied, current_auth_epoch).
+    Refuses delayed stale 'running' publications whose (loop_id, state_version) is older than
+    an already-recorded newer or revoked entry!
+    """
     root = accounts_root or get_accounts_root()
     raw_ws = context.get("wsl_project_root") or context.get("project_root")
     if not raw_ws:
@@ -1148,9 +1236,20 @@ def write_active_loop_context(
     status = str(context.get("status") or "")
     routing_mode = str(context.get("routing_mode") or "auto")
     authorized = (status in ("active", "running")) and (routing_mode != "off")
+    inc_loop_id = str(context.get("loop_id") or "")
+    inc_ver = int(context.get("state_version") or 0)
 
-    with pool_lock(root):
+    with contexts_lock(root):
         doc = _load_loop_contexts_unlocked(root)
+        existing = doc["workspaces"].get(canon_ws)
+        if isinstance(existing, dict):
+            ex_loop_id = str(existing.get("loop_id") or "")
+            ex_ver = int(existing.get("state_version") or 0)
+            # If same loop_id and incoming snapshot is older (or equal to a revoked version), ignore stale publish!
+            if inc_loop_id and ex_loop_id == inc_loop_id and inc_ver > 0 and ex_ver > 0:
+                if inc_ver < ex_ver or (inc_ver == ex_ver and not existing.get("authorized") and authorized):
+                    return _loop_contexts_path(root), False, int(existing.get("auth_epoch") or doc["epoch"])
+
         new_epoch = int(doc.get("epoch") or 0) + 1
         doc["epoch"] = new_epoch
         entry = dict(context)
@@ -1158,23 +1257,19 @@ def write_active_loop_context(
         entry["wsl_project_root"] = canon_ws
         entry["auth_epoch"] = new_epoch
         entry["authorized"] = authorized
+        entry["state_version"] = inc_ver
         entry["updated_at"] = time.time()
         doc["workspaces"][canon_ws] = entry
         p = _loop_contexts_path(root)
         _atomic_write_json(p, doc)
-        # Keep legacy single-file pointer synced ONLY as read-only status summary (never used for auth!)
-        _atomic_write_json(
-            get_state_dir(root) / "active_loop_context.json",
-            {
-                "schema_note": "Informational mirror only; authorization is workspace-scoped in loop_contexts.json",
-                "latest_workspace": canon_ws,
-                "status": status,
-                "authorized": authorized,
-                "auth_epoch": new_epoch,
-                "updated_at": entry["updated_at"],
-            },
-        )
-    return p
+        # Remove obsolete legacy mirror if present so it can never be stale (R1-03)
+        legacy = get_state_dir(root) / "active_loop_context.json"
+        if legacy.exists():
+            try:
+                legacy.unlink()
+            except OSError:
+                pass
+        return p, True, new_epoch
 
 
 def revoke_loop_context(
@@ -1182,30 +1277,42 @@ def revoke_loop_context(
     accounts_root: Optional[Path] = None,
     *,
     reason: str = "revoked",
+    loop_id: Optional[str] = None,
+    state_version: Optional[int] = None,
 ) -> int:
-    """Revoke workspace authorization atomically under pool.lock and return new epoch."""
+    """Revoke workspace authorization atomically under contexts.lock and record monotonic version floor."""
     root = accounts_root or get_accounts_root()
     canon_ws = canonical_workspace(project_root)
-    with pool_lock(root):
+    with contexts_lock(root):
         doc = _load_loop_contexts_unlocked(root)
         new_epoch = int(doc.get("epoch") or 0) + 1
         doc["epoch"] = new_epoch
-        existing = doc["workspaces"].get(canon_ws) or {}
-        existing = dict(existing)
+        existing = dict(doc["workspaces"].get(canon_ws) or {})
+        ex_ver = int(existing.get("state_version") or 0)
+        eff_ver = max(ex_ver, int(state_version or 0))
         existing["project_root"] = canon_ws
         existing["wsl_project_root"] = canon_ws
+        if loop_id:
+            existing["loop_id"] = loop_id
+        existing["state_version"] = eff_ver
         existing["authorized"] = False
         existing["status"] = reason
         existing["routing_mode"] = "off"
+        existing["backup_auto_redeem"] = {"enabled": False}
         existing["auth_epoch"] = new_epoch
         existing["updated_at"] = time.time()
         doc["workspaces"][canon_ws] = existing
         _atomic_write_json(_loop_contexts_path(root), doc)
+        legacy = get_state_dir(root) / "active_loop_context.json"
+        if legacy.exists():
+            try:
+                legacy.unlink()
+            except OSError:
+                pass
         return new_epoch
 
 
 def _has_closer_project_boundary(ancestor: Path, child: Path) -> bool:
-    """Return True if an intermediate directory between child and ancestor has its own .git or workflow/."""
     cur = child
     while cur != ancestor and cur != cur.parent:
         if (cur / ".git").exists() or (cur / "workflow").is_dir():
@@ -1226,7 +1333,6 @@ def _match_workspace_context_unlocked(
     cwd_path = Path(canon_cwd)
     workspaces: Dict[str, Any] = doc.get("workspaces") or {}
 
-    # Find longest matching canonical workspace root (exact match wins over parent!)
     matched_key: Optional[str] = None
     matched_entry: Optional[Dict[str, Any]] = None
     for ws_key, entry in workspaces.items():
@@ -1245,7 +1351,6 @@ def _match_workspace_context_unlocked(
 
     if matched_key is None or matched_entry is None:
         return None
-    # Prevent unrelated nested subproject from inheriting parent workspace's authorization (R1-03)
     if matched_key != canon_cwd and _has_closer_project_boundary(Path(matched_key), cwd_path):
         return None
     if not matched_entry.get("authorized"):
@@ -1265,10 +1370,9 @@ def read_active_loop_context(
     max_age_hours: float = 12.0,
     now: Optional[float] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Read workspace-matched loop context strictly scoped to `cwd` (never leaks across projects)."""
     root = accounts_root or get_accounts_root()
     target_cwd = cwd if cwd is not None else os.getcwd()
-    with pool_lock(root):
+    with contexts_lock(root):
         doc = _load_loop_contexts_unlocked(root)
         return _match_workspace_context_unlocked(doc, target_cwd, max_age_hours=max_age_hours, now=now)
 
@@ -1280,15 +1384,15 @@ def _verify_auth_epoch_unlocked(
     expected_auth_epoch: Optional[int],
     now: float,
 ) -> Tuple[bool, str]:
-    if workspace_cwd is None and expected_auth_epoch is None:
-        return True, "no_workspace_epoch_bound"
-    if workspace_cwd is None:
-        return False, "missing workspace_cwd for bound auth_epoch"
-    doc = _load_loop_contexts_unlocked(accounts_root)
-    entry = _match_workspace_context_unlocked(doc, workspace_cwd, now=now)
+    """Strict bound authorization verification for automatic consume (NO unbound bypass, R1-17)."""
+    if workspace_cwd is None or expected_auth_epoch is None:
+        return False, "automatic consume requires bound workspace_cwd and auth_epoch"
+    with contexts_lock(accounts_root):
+        doc = _load_loop_contexts_unlocked(accounts_root)
+        entry = _match_workspace_context_unlocked(doc, workspace_cwd, now=now)
     if entry is None:
         return False, f"workspace authorization missing or revoked for {workspace_cwd}"
-    if expected_auth_epoch is not None and int(entry.get("auth_epoch") or -1) != int(expected_auth_epoch):
+    if int(entry.get("auth_epoch") or -1) != int(expected_auth_epoch):
         return (
             False,
             f"auth_epoch mismatch (expected={expected_auth_epoch}, current={entry.get('auth_epoch')})",
@@ -1299,7 +1403,7 @@ def _verify_auth_epoch_unlocked(
     return True, "authorized"
 
 
-# ─── Crash-Safe Consume Transaction State Machine & Audit (R1-01/06/16/17) ──
+# ─── Durable Consume Transaction Journal (Single Source of Truth, R1-16) ────
 
 def _audit_log_path(accounts_root: Path) -> Path:
     return get_state_dir(accounts_root) / "auto_redeem_audit.jsonl"
@@ -1309,13 +1413,36 @@ def _consume_tx_path(accounts_root: Path) -> Path:
     return get_state_dir(accounts_root) / "consume_tx.json"
 
 
-def _load_consume_tx_unlocked(accounts_root: Path) -> List[Dict[str, Any]]:
-    raw = _read_json(_consume_tx_path(accounts_root), [])
-    return list(raw) if isinstance(raw, list) else []
+def _load_consume_tx_strict_unlocked(accounts_root: Path) -> List[Dict[str, Any]]:
+    """Load durable consume_tx.json; FAIL CLOSED (raise JournalCorruptionError) if corrupt (R1-16)."""
+    p = _consume_tx_path(accounts_root)
+    if not p.exists():
+        return []
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise JournalCorruptionError(f"consume_tx.json is corrupt or unreadable: {exc}") from exc
+    if not isinstance(raw, list) or not all(isinstance(x, dict) for x in raw):
+        raise JournalCorruptionError("consume_tx.json has invalid schema (expected list of tx dicts)")
+    return list(raw)
 
 
-def _save_consume_tx_unlocked(accounts_root: Path, txs: List[Dict[str, Any]]) -> None:
-    _atomic_write_json(_consume_tx_path(accounts_root), txs[-200:])
+def _save_consume_tx_unlocked(accounts_root: Path, txs: List[Dict[str, Any]], now: Optional[float] = None) -> None:
+    """Save durable consume_tx.json; NEVER prune SENT/UNKNOWN or recent CONFIRMED records (R1-16)."""
+    t_now = time.time() if now is None else float(now)
+    keep_recent_cut = t_now - 7 * 86400.0
+    protected: List[Dict[str, Any]] = []
+    prunable: List[Dict[str, Any]] = []
+    for tx in txs:
+        state = tx.get("state")
+        ts = float(tx.get("updated_at") or tx.get("created_at") or 0.0)
+        if state in ("PREPARED", "SENT", "UNKNOWN") or (state == "CONFIRMED" and ts >= keep_recent_cut):
+            protected.append(tx)
+        else:
+            prunable.append(tx)
+    merged = prunable[-200:] + protected
+    merged.sort(key=lambda r: float(r.get("created_at") or 0.0))
+    _atomic_write_json(_consume_tx_path(accounts_root), merged)
 
 
 def record_auto_redeem_audit(
@@ -1335,49 +1462,20 @@ def record_auto_redeem_audit(
     return p
 
 
-def load_recent_auto_redeems(
-    accounts_root: Optional[Path] = None,
-    *,
-    now: Optional[float] = None,
-    within_hours: float = 24.0,
-) -> List[Dict[str, Any]]:
-    root = accounts_root or get_accounts_root()
-    p = _audit_log_path(root)
-    if not p.is_file():
-        return []
-    t_now = time.time() if now is None else float(now)
-    cutoff = t_now - within_hours * 3600.0
-    out: List[Dict[str, Any]] = []
-    try:
-        for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(rec, dict) and float(rec.get("timestamp") or 0.0) >= cutoff:
-                out.append(rec)
-    except OSError:
-        return []
-    return out
-
-
 def list_pending_unknown_transactions(accounts_root: Optional[Path] = None) -> List[Dict[str, Any]]:
     root = accounts_root or get_accounts_root()
     with pool_lock(root):
-        txs = _load_consume_tx_unlocked(root)
+        txs = _load_consume_tx_strict_unlocked(root)
     return [tx for tx in txs if tx.get("state") in ("SENT", "UNKNOWN")]
 
 
-def _reconcile_prepared_txs_unlocked(accounts_root: Path, txs: List[Dict[str, Any]]) -> bool:
-    """Any PREPARED tx from a dead PID never reached RPC send -> mark ABORTED_BEFORE_SEND."""
+def _reconcile_prepared_txs_unlocked(txs: List[Dict[str, Any]]) -> bool:
+    """Only dead-PID PREPARED rows (never sent RPC) are marked aborted_before_send."""
     changed = False
     for tx in txs:
         if tx.get("state") == "PREPARED":
             pid = int(tx.get("pid") or 0)
-            if pid != os.getpid() and not _pid_is_alive(pid):
+            if pid != os.getpid() and _pid_status(pid) == "dead":
                 tx["state"] = "FAILED"
                 tx["stage"] = "aborted_before_send"
                 tx["updated_at"] = time.time()
@@ -1385,17 +1483,27 @@ def _reconcile_prepared_txs_unlocked(accounts_root: Path, txs: List[Dict[str, An
     return changed
 
 
-def _classify_consume_rpc_outcome(
-    resps: Dict[int, Dict[str, Any]],
-) -> Tuple[str, bool, str]:
-    """Classify app-server consume RPC into (tx_state, ok, detail).
+def _cooled_aliases_from_txs(
+    txs: Sequence[Dict[str, Any]],
+    *,
+    now: float,
+    cooldown_hours: float,
+) -> set[str]:
+    """Derive cooldown directly from durable CONFIRMED rows in consume_tx.json (R1-16)."""
+    cutoff = now - cooldown_hours * 3600.0
+    cooled: set[str] = set()
+    for tx in txs:
+        if tx.get("state") == "CONFIRMED":
+            ts = float(tx.get("confirmed_at") or tx.get("updated_at") or tx.get("created_at") or 0.0)
+            if ts >= cutoff and tx.get("alias"):
+                cooled.add(str(tx["alias"]))
+    return cooled
 
-    tx_state in {'CONFIRMED', 'FAILED', 'UNKNOWN'}.
-    NEVER treats empty `{}` or init failure as success (R1-06).
-    """
-    init_resp = resps.get(1)
-    if not isinstance(init_resp, dict) or "error" in init_resp or "result" not in init_resp:
-        return "FAILED", False, f"initialize failed before consume send: {init_resp}"
+
+def _classify_consume_rpc_outcome(resps: Dict[int, Dict[str, Any]]) -> Tuple[str, bool, str]:
+    """Classify consume RPC strictly using the same init-success check as sender (R1-06)."""
+    if not _is_valid_init_response(resps.get(1)):
+        return "FAILED", False, f"initialize failed before consume send: {resps.get(1)}"
 
     consume_resp = resps.get(2)
     if not isinstance(consume_resp, dict) or not consume_resp:
@@ -1406,7 +1514,6 @@ def _classify_consume_rpc_outcome(
         err_str = str(err).lower()
         if (isinstance(err, dict) and err.get("timeout")) or "timeout" in err_str:
             return "UNKNOWN", False, f"consume RPC timeout (outcome unknown): {err}"
-        # Explicit non-timeout JSON-RPC error
         code = err.get("code") if isinstance(err, dict) else None
         if isinstance(code, int) and code in (-32600, -32601, -32602):
             return "FAILED", False, f"consume RPC rejected client error: {err}"
@@ -1424,16 +1531,62 @@ def _classify_consume_rpc_outcome(
     return "UNKNOWN", False, f"unrecognized consume outcome={outcome!r}"
 
 
-# ─── Guarded Backup Auto-Redeem Evaluator (R1-02, R1-07) ────────────────────
+# ─── Guarded Backup Auto-Redeem Evaluator (R1-02, R1-07, R1-16) ─────────────
 
 def _available_vouchers(snap: AccountSnapshot, now: float) -> List[ResetCredit]:
     avail = [
         c
         for c in snap.reset_credits
-        if c.status == "available" and (c.expires_at is None or c.expires_at > now)
+        if c.status == "available" and (c.expires_at is None or (_is_finite_number(c.expires_at) and c.expires_at > now))
     ]
     avail.sort(key=lambda c: (c.expires_at is None, c.expires_at or 0))
     return avail
+
+
+def _auto_eligible_vouchers(snap: AccountSnapshot, now: float) -> List[ResetCredit]:
+    """Automatic redemption requires vouchers with explicit finite future expires_at (R1-02)."""
+    avail = [
+        c
+        for c in snap.reset_credits
+        if c.status == "available"
+        and c.expires_at is not None
+        and _is_finite_number(c.expires_at)
+        and float(c.expires_at) > now
+    ]
+    avail.sort(key=lambda c: float(c.expires_at or 0))
+    return avail
+
+
+def _effective_recovery_hours(
+    snap: AccountSnapshot,
+    t_now: float,
+    credits_guard_pct: float = CREDITS_GUARD_USED_PCT,
+) -> Optional[float]:
+    """Compute true dual-window recovery hours until an exhausted peer regains free quota (R1-02)."""
+    def _future_hrs(ts: Optional[int]) -> Optional[float]:
+        if ts is None or not _is_finite_number(ts):
+            return None
+        diff = (float(ts) - t_now) / 3600.0
+        return diff if diff > 0.0 else None
+
+    p_hrs = _future_hrs(snap.primary_resets_at)
+    if p_hrs is None:
+        return None
+    if snap.primary_used_pct is None or not _is_finite_number(snap.primary_used_pct):
+        return None
+    p_exhausted = float(snap.primary_used_pct) >= credits_guard_pct
+
+    if snap.secondary_used_pct is not None and _is_finite_number(snap.secondary_used_pct):
+        s_exhausted = float(snap.secondary_used_pct) >= credits_guard_pct
+        s_hrs = _future_hrs(snap.secondary_resets_at)
+        if s_exhausted and not p_exhausted:
+            # Peer is ONLY blocked by secondary window -> recovers when secondary resets (e.g. 1h, R1-02)!
+            return s_hrs
+        if s_exhausted and p_exhausted:
+            if s_hrs is None:
+                return None
+            return max(p_hrs, s_hrs)
+    return p_hrs
 
 
 def evaluate_backup_auto_redeem(
@@ -1443,35 +1596,15 @@ def evaluate_backup_auto_redeem(
     expected_demand_windows: float,
     now: Optional[float] = None,
     recent_audits: Optional[Sequence[Dict[str, Any]]] = None,
-    pending_txs: Optional[Sequence[Dict[str, Any]]] = None,
+    tx_journal: Optional[Sequence[Dict[str, Any]]] = None,
     accounts_root: Optional[Path] = None,
     credits_guard_pct: float = CREDITS_GUARD_USED_PCT,
 ) -> Tuple[Optional[AutoRedeemDecision], str]:
-    """Evaluate strictly guarded unattended backup auto-redeem (Trigger A & Trigger B independent).
-
-    Shared safety gate (MUST hold for both Trigger A and Trigger B):
-      - policy.enabled is True
-      - All numeric guard inputs & expected_demand_windows are finite (rejects NaN/Inf)
-      - No SENT/UNKNOWN consume transaction is pending
-      - expected_demand_windows >= policy.min_expected_demand_windows
-      - Candidate snapshot has error=None, finite primary_used_pct >= policy.min_used_pct_for_redeem,
-        explicit known future primary_resets_at >= policy.min_candidate_natural_reset_hours away,
-        an available unexpired voucher, and is outside cooldown_hours.
-
-    Trigger A (ALL_ACCOUNTS_EXHAUSTED_BACKUP):
-      - Requires COMPLETE pool evidence (every discovered snapshot succeeded with valid future reset)
-      - ALL accounts exhausted free included quota (used >= 97% or ordinary_usage_allowed=False)
-      - Earliest natural reset across ALL accounts >= policy.min_all_natural_reset_hours
-
-    Trigger B (IMMINENT_VOUCHER_DEATH_RESCUE):
-      - Evaluated independently if Trigger A did not qualify (A's failure never suppresses B)
-      - Candidate passes Shared Safety Gate and earliest voucher expires in (0, rescue_imminent_voucher_hours].
-    """
+    """Evaluate strictly guarded Trigger A & Trigger B independently (R1-02, R1-07, R1-16)."""
     t_now = time.time() if now is None else float(now)
     if not policy.enabled:
         return None, "backup_auto_redeem disabled"
 
-    # Reject NaN / Inf in demand or policy thresholds (R1-02)
     guard_vals = [
         expected_demand_windows,
         policy.min_all_natural_reset_hours,
@@ -1494,34 +1627,32 @@ def evaluate_backup_auto_redeem(
     if not snapshots:
         return None, "no account snapshots"
 
-    # Freeze automatic redemption if ANY SENT/UNKNOWN consume tx exists (R1-16)
-    tx_list = list(pending_txs) if pending_txs is not None else (
-        list_pending_unknown_transactions(accounts_root) if accounts_root else []
-    )
-    if any(tx.get("state") in ("SENT", "UNKNOWN") for tx in tx_list):
+    # Load durable tx journal strictly (fail-closed if corrupt, R1-16)
+    try:
+        if tx_journal is not None:
+            txs = list(tx_journal)
+        elif accounts_root is not None:
+            txs = _load_consume_tx_strict_unlocked(accounts_root)
+        else:
+            txs = []
+    except JournalCorruptionError as exc:
+        return None, f"frozen_corrupt_journal: {exc}"
+
+    if any(tx.get("state") in ("SENT", "UNKNOWN") for tx in txs):
         return None, "frozen_pending_unknown_tx: unresolved consume transaction requires reconciliation"
 
-    audits = (
-        list(recent_audits)
-        if recent_audits is not None
-        else (
-            load_recent_auto_redeems(accounts_root, now=t_now, within_hours=max(policy.cooldown_hours, 1.0))
-            if accounts_root
-            else []
-        )
-    )
-    cooldown_cut = t_now - policy.cooldown_hours * 3600.0
-    cooled_aliases = {
-        str(a.get("alias"))
-        for a in audits
-        if (
-            a.get("tx_state") == "CONFIRMED"
-            or (a.get("ok") and not a.get("dry_run") and a.get("tx_state") != "FAILED")
-        )
-        and float(a.get("timestamp") or 0.0) >= cooldown_cut
-    }
+    # Cooldown derived directly from durable CONFIRMED rows in consume_tx.json (+ optional test recent_audits)
+    cooled_aliases = _cooled_aliases_from_txs(txs, now=t_now, cooldown_hours=policy.cooldown_hours)
+    if recent_audits:
+        cooldown_cut = t_now - policy.cooldown_hours * 3600.0
+        for a in recent_audits:
+            if (
+                a.get("tx_state") == "CONFIRMED"
+                or (a.get("ok") and not a.get("dry_run") and a.get("tx_state") != "FAILED")
+            ) and float(a.get("timestamp") or 0.0) >= cooldown_cut:
+                cooled_aliases.add(str(a.get("alias")))
 
-    def _valid_future_reset_hours(snap: AccountSnapshot) -> Optional[float]:
+    def _valid_primary_reset_hours(snap: AccountSnapshot) -> Optional[float]:
         if snap.primary_resets_at is None or not _is_finite_number(snap.primary_resets_at):
             return None
         diff_hrs = (float(snap.primary_resets_at) - t_now) / 3600.0
@@ -1539,7 +1670,6 @@ def evaluate_backup_auto_redeem(
                 return False
         return True
 
-    # Shared candidate eligibility check
     def _eligible_candidate_info(snap: AccountSnapshot) -> Optional[Tuple[float, float, ResetCredit]]:
         if snap.error is not None:
             return None
@@ -1550,34 +1680,37 @@ def evaluate_backup_auto_redeem(
         used = float(snap.primary_used_pct)
         if used < policy.min_used_pct_for_redeem:
             return None
-        cand_reset_hrs = _valid_future_reset_hours(snap)
+        cand_reset_hrs = _valid_primary_reset_hours(snap)
         if cand_reset_hrs is None or cand_reset_hrs < policy.min_candidate_natural_reset_hours:
             return None
-        avail = _available_vouchers(snap, t_now)
+        # Strict explicit future voucher expiry required for automatic redemption (R1-02)
+        avail = _auto_eligible_vouchers(snap, t_now)
         if not avail:
             return None
         return used, cand_reset_hrs, avail[0]
 
-    # ── Trigger A: ALL_ACCOUNTS_EXHAUSTED_BACKUP (requires COMPLETE pool evidence, R1-02)
+    # ── Trigger A: ALL_ACCOUNTS_EXHAUSTED_BACKUP (complete pool + true dual-window recovery, R1-02)
+    recovery_map: Dict[str, Optional[float]] = {
+        s.alias: (_effective_recovery_hours(s, t_now, credits_guard_pct) if s.error is None else None)
+        for s in snapshots
+    }
     pool_complete = all(
         s.error is None
         and s.primary_used_pct is not None
         and _is_finite_number(s.primary_used_pct)
-        and _valid_future_reset_hours(s) is not None
+        and recovery_map.get(s.alias) is not None
         for s in snapshots
     )
     a_note = "pool evidence incomplete for Trigger A"
-    min_all_reset_hrs = float("inf")
     if pool_complete:
-        reset_hours_all = [_valid_future_reset_hours(s) for s in snapshots]
-        min_all_reset_hrs = min(h for h in reset_hours_all if h is not None)
+        min_all_recovery_hrs = min(float(v) for v in recovery_map.values() if v is not None)
         all_exhausted = not any(_has_free_quota(s) for s in snapshots)
         if not all_exhausted:
             a_note = "free quota still available on at least one account"
-        elif min_all_reset_hrs < policy.min_all_natural_reset_hours:
+        elif min_all_recovery_hrs < policy.min_all_natural_reset_hours:
             a_note = (
-                f"all accounts exhausted, but earliest natural reset is only "
-                f"{min_all_reset_hrs:.1f}h away (< {policy.min_all_natural_reset_hours:.1f}h)"
+                f"all accounts exhausted, but earliest window recovery is only "
+                f"{min_all_recovery_hrs:.1f}h away (< {policy.min_all_natural_reset_hours:.1f}h)"
             )
         else:
             candidates_a: List[Tuple[Tuple[Any, ...], AutoRedeemDecision]] = []
@@ -1586,7 +1719,7 @@ def evaluate_backup_auto_redeem(
                 if info is None:
                     continue
                 used, cand_reset_hrs, v0 = info
-                exp_key = float(v0.expires_at) if v0.expires_at is not None else 1e18
+                exp_key = float(v0.expires_at or 0.0)
                 dec = AutoRedeemDecision(
                     trigger="ALL_ACCOUNTS_EXHAUSTED_BACKUP",
                     alias=s.alias,
@@ -1594,13 +1727,13 @@ def evaluate_backup_auto_redeem(
                     voucher=v0,
                     used_pct=used,
                     candidate_reset_hours=cand_reset_hrs,
-                    min_all_reset_hours=min_all_reset_hrs,
+                    min_all_reset_hours=min_all_recovery_hrs,
                     expected_demand_windows=float(expected_demand_windows),
                     reason=(
-                        f"all {len(snapshots)} accounts exhausted free quota; earliest natural reset in "
-                        f"{min_all_reset_hrs:.1f}h ({cand_reset_hrs:.1f}h for {s.alias}); "
+                        f"all {len(snapshots)} accounts exhausted free quota; earliest recovery in "
+                        f"{min_all_recovery_hrs:.1f}h ({cand_reset_hrs:.1f}h for {s.alias}); "
                         f"expected demand={expected_demand_windows:.2f}w; "
-                        f"auto-redeeming {s.alias} ({used:.0f}% used) voucher expiring {fmt_ts(v0.expires_at)}"
+                        f"auto-redeeming {s.alias} ({used:.0f}% used) voucher {v0.id} expiring {fmt_ts(v0.expires_at)}"
                     ),
                 )
                 candidates_a.append(((exp_key, -cand_reset_hrs, -used, s.alias), dec))
@@ -1609,9 +1742,9 @@ def evaluate_backup_auto_redeem(
                 return candidates_a[0][1], "triggered_all_exhausted_backup"
             a_note = "all accounts exhausted, but no candidate passed reset/cooldown/voucher guards"
 
-    # ── Trigger B: IMMINENT_VOUCHER_DEATH_RESCUE (evaluated independently of A, R1-07)
+    # ── Trigger B: IMMINENT_VOUCHER_DEATH_RESCUE (independent of A, R1-07)
     if policy.rescue_imminent_voucher_hours > 0.0:
-        valid_resets = [h for h in (_valid_future_reset_hours(s) for s in snapshots) if h is not None]
+        valid_resets = [float(v) for v in recovery_map.values() if v is not None]
         min_known_reset = min(valid_resets) if valid_resets else 0.0
         candidates_b: List[Tuple[Tuple[Any, ...], AutoRedeemDecision]] = []
         for s in snapshots:
@@ -1619,9 +1752,7 @@ def evaluate_backup_auto_redeem(
             if info is None:
                 continue
             used, cand_reset_hrs, v0 = info
-            if v0.expires_at is None:
-                continue
-            hrs_to_exp = (float(v0.expires_at) - t_now) / 3600.0
+            hrs_to_exp = (float(v0.expires_at or 0.0) - t_now) / 3600.0
             if not (0.0 < hrs_to_exp <= policy.rescue_imminent_voucher_hours):
                 continue
             dec = AutoRedeemDecision(
@@ -1634,7 +1765,7 @@ def evaluate_backup_auto_redeem(
                 min_all_reset_hours=min_known_reset,
                 expected_demand_windows=float(expected_demand_windows),
                 reason=(
-                    f"{s.alias} is {used:.0f}% used with voucher expiring in {hrs_to_exp:.2f}h "
+                    f"{s.alias} is {used:.0f}% used with voucher {v0.id} expiring in {hrs_to_exp:.2f}h "
                     f"(natural reset {cand_reset_hrs:.1f}h away, upcoming demand={expected_demand_windows:.2f}w)"
                 ),
             )
@@ -1658,7 +1789,6 @@ def score_accounts(
     voucher_horizon_days: float = VOUCHER_HORIZON_DAYS,
     reserved_by_alias: Optional[Dict[str, float]] = None,
 ) -> List[ScoredAccount]:
-    """Score and rank accounts using Bucket-EDF + Strict Lexicographic Wave-SRPT + Voucher Chain."""
     t_now = time.time() if now is None else float(now)
     job_cost = JOB_SIZE_COSTS.get(job_size, JOB_SIZE_COSTS["medium"])
     tau_floor_days = TAU_FLOOR_HOURS / 24.0
@@ -1790,7 +1920,6 @@ def score_accounts(
             "tier_label": tier_label,
             "r_eff": r_eff,
             "used_pct": raw_used_p,
-            "eff_used_pct": eff_used_p,
             "reserved_pct": res_pct,
             "is_cold": is_cold,
             "bucket_type": bucket_type,
@@ -1823,11 +1952,6 @@ def score_accounts(
             base_urgency = max(p["rho_nat"], VOUCHER_URGENCY_WEIGHT * p["rho_voucher"])
 
             if bucket_type == "VOUCHER_UNLOCK":
-                # Strict lexicographic SRPT tuple (R1-13):
-                # 1. Smallest remaining gap to full usage (highest effective used%)
-                # 2. Highest post-voucher reset compression
-                # 3. Highest chained voucher urgency
-                # 4. Earlier effective deadline, earlier natural reset, alias
                 gap_key = round(p["r_eff"], 6)
                 display_score = (
                     (100.0 if tier == 1 else 50.0)
@@ -1935,6 +2059,7 @@ def pick_best_account(
     job_size: str = "medium",
     force_alias: Optional[str] = None,
     reserved_by_alias: Optional[Dict[str, float]] = None,
+    strict_headroom: bool = False,
 ) -> Tuple[Optional[ScoredAccount], List[ScoredAccount]]:
     ranked = score_accounts(
         snapshots,
@@ -1949,6 +2074,10 @@ def pick_best_account(
             if s.snapshot.alias == force_alias or s.snapshot.email == force_alias:
                 return s, ranked
         raise ValueError(f"Unknown account alias/email: {force_alias}")
+    if strict_headroom:
+        # Strict admission for live reservations: refuse oversubscribing Tier-2 tight headroom (R1-11)
+        best = ranked[0] if ranked[0].tier == 1 else None
+        return best, ranked
     best = ranked[0] if ranked[0].tier < 4 else None
     return best, ranked
 
@@ -1972,19 +2101,24 @@ def _execute_redeem_tx_unlocked(
     policy_check_fn: Optional[Callable[[AccountSnapshot], Tuple[bool, str]]] = None,
 ) -> Dict[str, Any]:
     """Execute consume transaction while caller holds pool_lock(root)."""
-    txs = _load_consume_tx_unlocked(root)
-    if _reconcile_prepared_txs_unlocked(root, txs):
+    try:
+        txs = _load_consume_tx_strict_unlocked(root)
+    except JournalCorruptionError as exc:
+        return {"ok": False, "tx_state": "FROZEN_CORRUPT_JOURNAL", "error": str(exc)}
+
+    if _reconcile_prepared_txs_unlocked(txs):
         _save_consume_tx_unlocked(root, txs)
 
-    # Automatic consume refuses if ANY SENT/UNKNOWN tx is pending (R1-16)
-    if source == "auto" and any(tx.get("state") in ("SENT", "UNKNOWN") for tx in txs):
+    # Pending SENT/UNKNOWN blocks auto ALWAYS, and blocks manual unless --force (R1-16)
+    has_pending = any(tx.get("state") in ("SENT", "UNKNOWN") for tx in txs)
+    if has_pending and (source == "auto" or not force):
         return {
             "ok": False,
             "tx_state": "FROZEN",
-            "error": "frozen_pending_unknown_tx: unresolved consume tx blocks automatic redemption",
+            "error": "frozen_pending_unknown_tx: unresolved consume tx blocks redemption until reconciled",
         }
 
-    # Re-verify workspace authorization epoch under pool_lock BEFORE probing/sending (R1-17)
+    # Strict workspace authorization & epoch check for automatic consume (R1-17)
     if source == "auto":
         ok_auth, auth_msg = _verify_auth_epoch_unlocked(
             root,
@@ -1993,20 +2127,16 @@ def _execute_redeem_tx_unlocked(
             now=time.time(),
         )
         if not ok_auth:
-            return {
-                "ok": False,
-                "tx_state": "ABORTED_AUTH_REVOKED",
-                "error": auth_msg,
-            }
+            return {"ok": False, "tx_state": "ABORTED_AUTH_REVOKED", "error": auth_msg}
 
     before = probe_account(alias, home)
     if before.error or before.primary_used_pct is None:
         return {"ok": False, "tx_state": "FAILED", "error": before.error or "missing rate limits"}
 
     now = time.time()
-    avail = _available_vouchers(before, now)
+    avail = _auto_eligible_vouchers(before, now) if source == "auto" else _available_vouchers(before, now)
     if not avail:
-        return {"ok": False, "tx_state": "FAILED", "error": f"{alias} has no available reset credits"}
+        return {"ok": False, "tx_state": "FAILED", "error": f"{alias} has no eligible reset credits"}
 
     target = avail[0]
     if credit_id:
@@ -2015,7 +2145,7 @@ def _execute_redeem_tx_unlocked(
             return {
                 "ok": False,
                 "tx_state": "FAILED",
-                "error": f"credit_id '{credit_id}' not found among available credits",
+                "error": f"credit_id '{credit_id}' not found among eligible credits",
             }
         target = matches[0]
 
@@ -2050,7 +2180,6 @@ def _execute_redeem_tx_unlocked(
             "target_expires_str": fmt_ts(target.expires_at),
         }
 
-    # Test hook (for deterministic barrier injection between decision and send, R1-17)
     if before_hook is not None:
         before_hook()
 
@@ -2063,14 +2192,11 @@ def _execute_redeem_tx_unlocked(
             now=time.time(),
         )
         if not ok_auth:
-            return {
-                "ok": False,
-                "tx_state": "ABORTED_AUTH_REVOKED",
-                "error": auth_msg,
-            }
+            return {"ok": False, "tx_state": "ABORTED_AUTH_REVOKED", "error": auth_msg}
 
     idem = str(uuid.uuid4())
     tx_id = f"tx_{uuid.uuid4().hex[:12]}"
+    t_prep = time.time()
     tx_rec: Dict[str, Any] = {
         "tx_id": tx_id,
         "idempotency_key": idem,
@@ -2085,17 +2211,18 @@ def _execute_redeem_tx_unlocked(
         "before_resets_at": before.primary_resets_at,
         "auth_epoch": expected_auth_epoch,
         "pid": os.getpid(),
-        "created_at": time.time(),
-        "updated_at": time.time(),
+        "created_at": t_prep,
+        "updated_at": t_prep,
     }
     txs.append(tx_rec)
-    _save_consume_tx_unlocked(root, txs)
+    _save_consume_tx_unlocked(root, txs, now=t_prep)
 
     # Persist SENT with fsync BEFORE calling consume RPC (R1-16)
+    t_sent = time.time()
     tx_rec["state"] = "SENT"
-    tx_rec["sent_at"] = time.time()
-    tx_rec["updated_at"] = time.time()
-    _save_consume_tx_unlocked(root, txs)
+    tx_rec["sent_at"] = t_sent
+    tx_rec["updated_at"] = t_sent
+    _save_consume_tx_unlocked(root, txs, now=t_sent)
 
     stderr_tail = ""
     try:
@@ -2114,10 +2241,14 @@ def _execute_redeem_tx_unlocked(
         resps = {}
         tx_state, ok, detail = "UNKNOWN", False, f"exception during consume RPC: {exc}"
 
+    t_done = time.time()
     tx_rec["state"] = tx_state
     tx_rec["detail"] = detail
-    tx_rec["updated_at"] = time.time()
-    _save_consume_tx_unlocked(root, txs)
+    tx_rec["updated_at"] = t_done
+    if tx_state == "CONFIRMED":
+        tx_rec["confirmed_at"] = t_done
+    # Durable fsync BEFORE audit append: cooldown is derived from consume_tx.json itself (R1-16)!
+    _save_consume_tx_unlocked(root, txs, now=t_done)
 
     if tx_state == "CONFIRMED":
         invalidate_cache(root, alias)
@@ -2141,7 +2272,10 @@ def _execute_redeem_tx_unlocked(
         "after_resets_at": fmt_ts(after.primary_resets_at) if after else None,
         "stderr_tail": stderr_tail,
     }
-    record_auto_redeem_audit(result, accounts_root=root)
+    try:
+        record_auto_redeem_audit(result, accounts_root=root)
+    except OSError:
+        pass
     return result
 
 
@@ -2153,7 +2287,6 @@ def redeem_voucher(
     dry_run: bool = False,
     force: bool = False,
 ) -> Dict[str, Any]:
-    """Manually redeem a reset voucher (serialized under pool.lock with auto-redeem, R1-01)."""
     root = accounts_root or get_accounts_root()
     discovered = dict(discover_accounts(root))
     if alias not in discovered:
@@ -2165,7 +2298,7 @@ def redeem_voucher(
             alias=alias,
             home=home,
             credit_id=credit_id,
-            min_used_pct=50.0,
+            min_used_pct=MANUAL_REDEEM_MIN_USED_PCT,
             dry_run=dry_run,
             force=force,
             source="manual",
@@ -2186,98 +2319,137 @@ def pick_with_backup_auto_redeem(
     expected_auth_epoch: Optional[int] = None,
     before_consume_hook: Optional[Callable[[], None]] = None,
 ) -> Tuple[Optional[ScoredAccount], List[ScoredAccount], Optional[Dict[str, Any]], Optional[str]]:
-    """Pick optimal account with serialized backup auto-redeem & optional quota reservation.
-
-    Returns (best, ranked, auto_redeem_event, reservation_id).
-    """
+    """Pick optimal account with serialized full-pool re-probe, bound auth, and strict reservations."""
     root = accounts_root or get_accounts_root()
-    snaps = probe_all_accounts(root, use_cache=use_cache)
+    snaps, snap_gens = _probe_all_with_generations(root, use_cache=use_cache)
     if not snaps:
         return None, [], None, None
 
     auto_redeem_event: Optional[Dict[str, Any]] = None
 
-    # Serialize backup auto-redeem evaluation + commit AND quota reservation under pool.lock!
-    # Lock order: pool.lock -> cache.lock (inside probe_all_accounts / invalidate_cache)
     with pool_lock(root):
+        # Reject stale generation snapshots before admission (R1-11): re-probe invalidated aliases!
+        with cache_lock(root):
+            cur_gens = dict(_load_cache_doc_unlocked(root).get("generations") or {})
+        stale_aliases = [
+            s.alias for s in snaps if int(cur_gens.get(s.alias, 0)) != int(snap_gens.get(s.alias, 0))
+        ]
+        if stale_aliases:
+            snaps, snap_gens = _probe_all_with_generations(root, use_cache=False)
+
         if backup_policy and backup_policy.enabled and not force_alias:
-            txs = _load_consume_tx_unlocked(root)
-            if _reconcile_prepared_txs_unlocked(root, txs):
-                _save_consume_tx_unlocked(root, txs)
-            pending = [tx for tx in txs if tx.get("state") in ("SENT", "UNKNOWN")]
-            now = time.time()
-            decision, _ = evaluate_backup_auto_redeem(
-                snaps,
-                policy=backup_policy,
-                expected_demand_windows=expected_demand_windows,
-                now=now,
-                pending_txs=pending,
-                accounts_root=root,
-            )
-            if decision is not None:
-                # Re-probe fresh under pool_lock before spending any voucher (R1-01)
-                if use_cache and not dry_run_backup:
-                    snaps = probe_all_accounts(root, use_cache=False)
-                    now = time.time()
-                    decision, _ = evaluate_backup_auto_redeem(
-                        snaps,
-                        policy=backup_policy,
-                        expected_demand_windows=expected_demand_windows,
-                        now=now,
-                        pending_txs=pending,
-                        accounts_root=root,
+            # Always re-probe ENTIRE pool inside pool_lock before deciding automatic consume (R1-01)!
+            try:
+                txs = _load_consume_tx_strict_unlocked(root)
+            except JournalCorruptionError as exc:
+                txs = []
+                auto_redeem_event = {
+                    "ok": False,
+                    "dry_run": dry_run_backup,
+                    "tx_state": "FROZEN_CORRUPT_JOURNAL",
+                    "error": str(exc),
+                }
+            else:
+                if _reconcile_prepared_txs_unlocked(txs):
+                    _save_consume_tx_unlocked(root, txs)
+
+                # Quick pre-check before forcing full-pool live re-probe under lock
+                pre_dec, _ = evaluate_backup_auto_redeem(
+                    snaps,
+                    policy=backup_policy,
+                    expected_demand_windows=expected_demand_windows,
+                    now=time.time(),
+                    tx_journal=txs,
+                )
+                if pre_dec is not None:
+                    ok_auth_pre, auth_msg_pre = _verify_auth_epoch_unlocked(
+                        root,
+                        workspace_cwd=workspace_cwd,
+                        expected_auth_epoch=expected_auth_epoch,
+                        now=time.time(),
                     )
-            if decision is not None:
-                discovered = dict(discover_accounts(root))
-                home = discovered.get(decision.alias)
-                if home is not None:
-                    if dry_run_backup:
+                    if not ok_auth_pre:
                         auto_redeem_event = {
-                            "ok": True,
-                            "dry_run": True,
-                            "tx_state": "DRY_RUN",
-                            "decision": decision.to_dict(),
+                            "ok": False,
+                            "dry_run": dry_run_backup,
+                            "tx_state": "ABORTED_AUTH_REVOKED",
+                            "error": auth_msg_pre,
                         }
                     else:
-                        def _auto_candidate_recheck(fresh_snap: AccountSnapshot) -> Tuple[bool, str]:
-                            # Re-verify ALL candidate auto-redeem guards on fresh_snap (R1-01)
-                            dec2, note2 = evaluate_backup_auto_redeem(
-                                [fresh_snap if s.alias == fresh_snap.alias else s for s in snaps],
-                                policy=backup_policy,
-                                expected_demand_windows=expected_demand_windows,
-                                now=time.time(),
-                                pending_txs=pending,
-                                accounts_root=root,
-                            )
-                            if dec2 is None or dec2.alias != decision.alias:
-                                return False, f"fresh recheck invalidated auto-redeem: {note2}"
-                            return True, "ok"
-
-                        res = _execute_redeem_tx_unlocked(
-                            root,
-                            alias=decision.alias,
-                            home=home,
-                            credit_id=decision.voucher.id,
-                            min_used_pct=backup_policy.min_used_pct_for_redeem,
-                            dry_run=False,
-                            force=False,
-                            source="auto",
-                            trigger=decision.trigger,
-                            workspace_cwd=workspace_cwd,
-                            expected_auth_epoch=expected_auth_epoch,
-                            before_hook=before_consume_hook,
-                            policy_check_fn=_auto_candidate_recheck,
+                        if not dry_run_backup:
+                            # Fresh full-pool probe strictly INSIDE pool.lock (R1-01)
+                            snaps, snap_gens = _probe_all_with_generations(root, use_cache=False)
+                        txs = _load_consume_tx_strict_unlocked(root)
+                        decision, _ = evaluate_backup_auto_redeem(
+                            snaps,
+                            policy=backup_policy,
+                            expected_demand_windows=expected_demand_windows,
+                            now=time.time(),
+                            tx_journal=txs,
                         )
-                        auto_redeem_event = {
-                            "ok": bool(res.get("ok")),
-                            "dry_run": False,
-                            "tx_state": res.get("tx_state"),
-                            "alias": decision.alias,
-                            "decision": decision.to_dict(),
-                            "redeem_result": res,
-                        }
-                        if res.get("ok"):
-                            snaps = probe_all_accounts(root, use_cache=False)
+                        if decision is not None:
+                            discovered = dict(discover_accounts(root))
+                            home = discovered.get(decision.alias)
+                            if home is not None:
+                                if dry_run_backup:
+                                    auto_redeem_event = {
+                                        "ok": True,
+                                        "dry_run": True,
+                                        "tx_state": "DRY_RUN",
+                                        "decision": decision.to_dict(),
+                                    }
+                                else:
+                                    def _exact_binding_recheck(fresh_snap: AccountSnapshot) -> Tuple[bool, str]:
+                                        # Bind exact (alias, trigger, voucher.id) on fresh candidate + in-lock peers (R1-01)
+                                        merged_snaps = [
+                                            fresh_snap if s.alias == fresh_snap.alias else s for s in snaps
+                                        ]
+                                        dec2, note2 = evaluate_backup_auto_redeem(
+                                            merged_snaps,
+                                            policy=backup_policy,
+                                            expected_demand_windows=expected_demand_windows,
+                                            now=time.time(),
+                                            tx_journal=_load_consume_tx_strict_unlocked(root),
+                                        )
+                                        if dec2 is None:
+                                            return False, f"fresh recheck invalidated auto-redeem: {note2}"
+                                        if (
+                                            dec2.alias != decision.alias
+                                            or dec2.trigger != decision.trigger
+                                            or dec2.voucher.id != decision.voucher.id
+                                        ):
+                                            return (
+                                                False,
+                                                f"decision changed under lock: expected=({decision.alias},{decision.trigger},{decision.voucher.id}) "
+                                                f"vs actual=({dec2.alias},{dec2.trigger},{dec2.voucher.id})",
+                                            )
+                                        return True, "ok"
+
+                                    res = _execute_redeem_tx_unlocked(
+                                        root,
+                                        alias=decision.alias,
+                                        home=home,
+                                        credit_id=decision.voucher.id,
+                                        min_used_pct=backup_policy.min_used_pct_for_redeem,
+                                        dry_run=False,
+                                        force=False,
+                                        source="auto",
+                                        trigger=decision.trigger,
+                                        workspace_cwd=workspace_cwd,
+                                        expected_auth_epoch=expected_auth_epoch,
+                                        before_hook=before_consume_hook,
+                                        policy_check_fn=_exact_binding_recheck,
+                                    )
+                                    auto_redeem_event = {
+                                        "ok": bool(res.get("ok")),
+                                        "dry_run": False,
+                                        "tx_state": res.get("tx_state"),
+                                        "alias": decision.alias,
+                                        "decision": decision.to_dict(),
+                                        "redeem_result": res,
+                                    }
+                                    if res.get("ok"):
+                                        snaps, snap_gens = _probe_all_with_generations(root, use_cache=False)
 
         now = time.time()
         reserved_map = _active_reserved_by_alias_unlocked(root, now)
@@ -2287,9 +2459,10 @@ def pick_with_backup_auto_redeem(
             job_size=job_size,
             force_alias=force_alias,
             reserved_by_alias=reserved_map,
+            strict_headroom=reserve,  # Enforce Tier-1 headroom strictly when admitting live reservations (R1-11)
         )
         reservation_id: Optional[str] = None
-        if reserve and best is not None and best.tier in (1, 2):
+        if reserve and best is not None and best.tier == 1:
             job_cost = JOB_SIZE_COSTS.get(job_size, JOB_SIZE_COSTS["medium"])
             reservation_id = _create_reservation_unlocked(
                 root,
@@ -2301,7 +2474,7 @@ def pick_with_backup_auto_redeem(
     return best, ranked, auto_redeem_event, reservation_id
 
 
-# ─── Multi-Day Global MILP Planner (Dual-Window + Ordinary Eligibility, R1-14)
+# ─── Multi-Day Global MILP Planner (R1-14: Dual-Window + 50% Redeem Floor) ──
 
 def plan_schedule(
     snapshots: Sequence[AccountSnapshot],
@@ -2311,7 +2484,7 @@ def plan_schedule(
     horizon_days: int = 7,
     slot_hours: int = 6,
 ) -> Dict[str, Any]:
-    """Solve exact discrete-time MILP with ordinary eligibility and dual-window constraints."""
+    """Solve exact discrete-time MILP enforcing ordinary eligibility, dual windows, & 50% redeem floor."""
     t_now = time.time() if now is None else float(now)
     valid = [
         s
@@ -2332,8 +2505,13 @@ def plan_schedule(
     n_slots = int(math.ceil((horizon_days * 24.0) / slot_hours))
     t_end = t_now + n_slots * slot_sec
     demand_per_slot = daily_load * (slot_hours / 24.0)
+    min_redeem_used = MANUAL_REDEEM_MIN_USED_PCT / 100.0  # 0.50 executable manual floor (R1-14)
 
-    acc_vouchers: List[List[ResetCredit]] = [_available_vouchers(s, t_now) for s in valid]
+    # Blocked accounts (`ordinary_usage_allowed is False`) have 0 free capacity across horizon (conservative, R1-14)
+    acc_vouchers: List[List[ResetCredit]] = [
+        ([] if s.ordinary_usage_allowed is False else _available_vouchers(s, t_now))
+        for s in valid
+    ]
     has_secondary: List[bool] = [
         s.secondary_used_pct is not None and _is_finite_number(s.secondary_used_pct)
         for s in valid
@@ -2366,6 +2544,8 @@ def plan_schedule(
     nat_reset_slots: List[set[int]] = [set() for _ in range(n_acc)]
     sec_reset_slots: List[set[int]] = [set() for _ in range(n_acc)]
     for i, snap in enumerate(valid):
+        if snap.ordinary_usage_allowed is False:
+            continue  # Do not assume resets clear unknown ordinary_usage_allowed=False blocks (R1-14)
         win_sec = float((snap.primary_window_mins or 10080) * 60)
         if snap.primary_resets_at and snap.primary_resets_at > t_now:
             t_r = float(snap.primary_resets_at)
@@ -2400,11 +2580,14 @@ def plan_schedule(
         base_cost = 0.02 if expires_in_horizon else 0.85
         c[var_i] = base_cost + 1e-4 * (n_slots - s) / max(1, n_slots)
 
-    for i in range(n_acc):
+    for i, snap in enumerate(valid):
         c[idx_u[(i, n_slots - 1)]] = 0.25
         for s in range(n_slots):
             c[idx_x_pre[(i, s)]] = 1e-4 * i
             c[idx_x_post[(i, s)]] = 1e-4 * i + 1e-5
+            if snap.ordinary_usage_allowed is False:
+                ub[idx_x_pre[(i, s)]] = 0.0
+                ub[idx_x_post[(i, s)]] = 0.0
 
     rows_A: List[Dict[int, float]] = []
     rows_lb: List[float] = []
@@ -2429,8 +2612,6 @@ def plan_schedule(
                 add_row({v_i: 1.0 for v_i in v_vars}, 0.0, 1.0)
 
     for i, snap in enumerate(valid):
-        # Conservative ordinary_usage_allowed=False handling (R1-14):
-        # No pre-reset free allocation allowed while ordinary usage is blocked!
         ordinary_blocked = snap.ordinary_usage_allowed is False
         u0 = 1.0 if ordinary_blocked else max(0.0, min(1.0, float(snap.primary_used_pct or 0.0) / 100.0))
         u2_0 = (
@@ -2445,30 +2626,38 @@ def plan_schedule(
             y_in_slot = [idx_y[(i, m, s)] for m in range(len(acc_vouchers[i])) if (i, m, s) in idx_y]
             if y_in_slot:
                 add_row({yv: 1.0 for yv in y_in_slot}, 0.0, 1.0)
+                # Executable manual voucher floor: u_prev + x_pre >= 0.50 * sum(y) (R1-14)
+                floor_terms: Dict[int, float] = {idx_x_pre[(i, s)]: 1.0}
+                for yv in y_in_slot:
+                    floor_terms[yv] = -min_redeem_used
+                if s == 0:
+                    add_row(floor_terms, -u0, np.inf)
+                else:
+                    floor_terms[idx_u[(i, s - 1)]] = 1.0
+                    add_row(floor_terms, 0.0, np.inf)
 
-            # Primary window pre-reset capacity
             if s == 0:
                 add_row({idx_x_pre[(i, s)]: 1.0}, 0.0, max(0.0, 1.0 - u0))
             else:
                 add_row({idx_u[(i, s - 1)]: 1.0, idx_x_pre[(i, s)]: 1.0}, -np.inf, 1.0)
 
-            # Secondary window pre-reset capacity (R1-14)
             if has_secondary[i]:
                 if s == 0:
                     add_row({idx_x_pre[(i, s)]: 1.0}, 0.0, max(0.0, 1.0 - u2_0))
                 else:
                     add_row({idx_u2[(i, s - 1)]: 1.0, idx_x_pre[(i, s)]: 1.0}, -np.inf, 1.0)
 
-            # Post-reset usage allowed only when primary or secondary reset or voucher occurs
             if not (is_nat or is_sec_nat):
                 post_terms: Dict[int, float] = {idx_x_post[(i, s)]: 1.0}
                 for yv in y_in_slot:
                     post_terms[yv] = -1.0
                 add_row(post_terms, -np.inf, 0.0)
 
-            # Primary state transition
             add_row({idx_u[(i, s)]: 1.0, idx_x_post[(i, s)]: -1.0}, 0.0, np.inf)
-            if not is_nat:
+            if is_nat:
+                # Exact reset equality: u[i, s] == x_post[i, s] (no phantom usage inflation, R1-14)
+                add_row({idx_u[(i, s)]: 1.0, idx_x_post[(i, s)]: -1.0}, -np.inf, 0.0)
+            else:
                 trans: Dict[int, float] = {
                     idx_u[(i, s)]: 1.0,
                     idx_x_pre[(i, s)]: -1.0,
@@ -2482,10 +2671,32 @@ def plan_schedule(
                     trans[idx_u[(i, s - 1)]] = -1.0
                     add_row(trans, 0.0, np.inf)
 
-            # Secondary state transition (R1-14)
+                # Tight upper bounds preventing solver from inflating phantom u to bypass 50% redeem floor (R1-14)
+                ub_no_redeem: Dict[int, float] = {
+                    idx_u[(i, s)]: 1.0,
+                    idx_x_pre[(i, s)]: -1.0,
+                    idx_x_post[(i, s)]: -1.0,
+                }
+                if s == 0:
+                    add_row(ub_no_redeem, -np.inf, u0)
+                else:
+                    ub_no_redeem[idx_u[(i, s - 1)]] = -1.0
+                    add_row(ub_no_redeem, -np.inf, 0.0)
+
+                if y_in_slot:
+                    ub_on_redeem: Dict[int, float] = {
+                        idx_u[(i, s)]: 1.0,
+                        idx_x_post[(i, s)]: -1.0,
+                    }
+                    for yv in y_in_slot:
+                        ub_on_redeem[yv] = 1.0
+                    add_row(ub_on_redeem, -np.inf, 1.0)
+
             if has_secondary[i]:
                 add_row({idx_u2[(i, s)]: 1.0, idx_x_post[(i, s)]: -1.0}, 0.0, np.inf)
-                if not is_sec_nat:
+                if is_sec_nat:
+                    add_row({idx_u2[(i, s)]: 1.0, idx_x_post[(i, s)]: -1.0}, -np.inf, 0.0)
+                else:
                     trans2: Dict[int, float] = {
                         idx_u2[(i, s)]: 1.0,
                         idx_x_pre[(i, s)]: -1.0,
@@ -2498,6 +2709,26 @@ def plan_schedule(
                     else:
                         trans2[idx_u2[(i, s - 1)]] = -1.0
                         add_row(trans2, 0.0, np.inf)
+
+                    ub2_no_redeem: Dict[int, float] = {
+                        idx_u2[(i, s)]: 1.0,
+                        idx_x_pre[(i, s)]: -1.0,
+                        idx_x_post[(i, s)]: -1.0,
+                    }
+                    if s == 0:
+                        add_row(ub2_no_redeem, -np.inf, u2_0)
+                    else:
+                        ub2_no_redeem[idx_u2[(i, s - 1)]] = -1.0
+                        add_row(ub2_no_redeem, -np.inf, 0.0)
+
+                    if y_in_slot:
+                        ub2_on_redeem: Dict[int, float] = {
+                            idx_u2[(i, s)]: 1.0,
+                            idx_x_post[(i, s)]: -1.0,
+                        }
+                        for yv in y_in_slot:
+                            ub2_on_redeem[yv] = 1.0
+                        add_row(ub2_on_redeem, -np.inf, 1.0)
 
     A = np.zeros((len(rows_A), n_vars), dtype=float)
     for r_idx, terms in enumerate(rows_A):
@@ -2666,13 +2897,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     p_status = sub.add_parser("status", help="Show live quota, reset times, vouchers, and ranked recommendation")
     p_status.add_argument("--size", choices=list(JOB_SIZE_COSTS), default="medium")
-    p_status.add_argument("--fresh", action="store_true", help="Bypass 60s local cache")
+    p_status.add_argument("--fresh", action="store_true")
     p_status.add_argument("--json", action="store_true", dest="as_json")
 
     p_pick = sub.add_parser("pick", help="Pick the single best account for the next job")
     p_pick.add_argument("--size", choices=list(JOB_SIZE_COSTS), default="medium")
-    p_pick.add_argument("--account", default=None, help="Optional explicit alias/email override")
+    p_pick.add_argument("--account", default=None)
     p_pick.add_argument("--fresh", action="store_true")
+    p_pick.add_argument("--workspace", default=None, help="Authorized workspace directory for --backup-auto-redeem")
     p_pick.add_argument("--backup-auto-redeem", action="store_true")
     p_pick.add_argument("--dry-run-backup", action="store_true")
     p_pick.add_argument("--expected-demand", type=float, default=0.5)
@@ -2681,7 +2913,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_pick.add_argument("--rescue-imminent-hours", type=float, default=2.0)
     p_pick.add_argument("--json", action="store_true", dest="as_json")
 
-    p_run = sub.add_parser("run", help="Run codex with optimal CODEX_HOME injected")
+    p_run = sub.add_parser("run", help="Run codex via unified fail-closed routed wrapper")
     p_run.add_argument("--size", choices=list(JOB_SIZE_COSTS), default=None)
     p_run.add_argument("--account", default=None)
     p_run.add_argument("--fresh", action="store_true")
@@ -2753,6 +2985,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             min_candidate_natural_reset_hours=float(args.min_candidate_reset_hours),
             rescue_imminent_voucher_hours=float(args.rescue_imminent_hours),
         )
+        ws_cwd = args.workspace or os.getcwd()
+        live_ctx = read_active_loop_context(accounts_root=root, cwd=ws_cwd) if args.backup_auto_redeem else None
+        auth_epoch = int(live_ctx["auth_epoch"]) if (live_ctx and live_ctx.get("auth_epoch") is not None) else None
         best, ranked, auto_ev, _ = pick_with_backup_auto_redeem(
             root,
             job_size=args.size,
@@ -2762,6 +2997,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             expected_demand_windows=float(args.expected_demand),
             dry_run_backup=bool(args.dry_run_backup),
             reserve=False,
+            workspace_cwd=ws_cwd if live_ctx else None,
+            expected_auth_epoch=auth_epoch,
         )
         if best is None:
             print("No available account", file=sys.stderr)
@@ -2819,43 +3056,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if args.cmd == "run":
+        # Delegate to unified fail-closed routed wrapper so resume/fork/reservations/signals are identical (R1-09)!
+        import codex_routed_bin  # local import to avoid circularity at module load
+
         codex_args = list(args.codex_args)
         if codex_args and codex_args[0] == "--":
             codex_args = codex_args[1:]
-        parsed = parse_codex_argv(codex_args)
-        if parsed.kind == "passthrough":
-            return subprocess.call([resolve_real_codex_bin(), *codex_args])
-        job_size = args.size or parsed.job_size
-        policy = BackupAutoRedeemPolicy(enabled=bool(args.backup_auto_redeem))
-        best, _, auto_ev, res_id = pick_with_backup_auto_redeem(
-            root,
-            job_size=job_size,
-            force_alias=args.account,
-            use_cache=not getattr(args, "fresh", False),
-            backup_policy=policy if args.backup_auto_redeem else None,
-            expected_demand_windows=float(args.expected_demand),
-            reserve=True,
-        )
-        if best is None or not Path(best.snapshot.codex_home).is_dir():
-            if res_id:
-                release_reservation(root, res_id)
-            print("No available Codex account (fail-closed)", file=sys.stderr)
-            return 1
+        prev_env = {
+            k: os.environ.get(k)
+            for k in ("CODEX_ACCOUNTS_ROOT", "CODEX_ROUTER_ACCOUNT", "CODEX_ROUTER_JOB_SIZE", "CODEX_ROUTER_BACKUP_AUTO_REDEEM", "CODEX_ROUTER_EXPECTED_DEMAND")
+        }
         try:
-            if auto_ev:
-                print(f"[codex-router][BACKUP_AUTO_REDEEM] {json.dumps(auto_ev, ensure_ascii=False)}", file=sys.stderr)
-            print(
-                f"[codex-router] selected={best.snapshot.alias} ({best.snapshot.email}) | {best.reason}",
-                file=sys.stderr,
-            )
-            for alert in best.alerts:
-                print(f"[codex-router][ALERT] {best.snapshot.alias}: {alert}", file=sys.stderr)
-            env = os.environ.copy()
-            env["CODEX_HOME"] = best.snapshot.codex_home
-            return subprocess.call([resolve_real_codex_bin(), *codex_args], env=env)
+            os.environ["CODEX_ACCOUNTS_ROOT"] = str(root)
+            if args.account:
+                os.environ["CODEX_ROUTER_ACCOUNT"] = args.account
+            if args.size:
+                os.environ["CODEX_ROUTER_JOB_SIZE"] = args.size
+            if args.backup_auto_redeem:
+                os.environ["CODEX_ROUTER_BACKUP_AUTO_REDEEM"] = "1"
+                os.environ["CODEX_ROUTER_EXPECTED_DEMAND"] = str(args.expected_demand)
+            return codex_routed_bin.main(codex_args)
         finally:
-            release_reservation(root, res_id)
-            invalidate_cache(root, best.snapshot.alias)
+            for k, v in prev_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
     return 1
 

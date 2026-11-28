@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
-"""Drop-in CODEX_BIN wrapper for transparent, fail-closed multi-account routing.
+"""Drop-in CODEX_BIN wrapper for transparent, strictly fail-closed multi-account routing.
 
 Hardened invariants (R1-03, R1-04, R1-08, R1-09, R1-11, R1-12, R1-17):
-  - Parses Codex CLI argv properly (global flags, all resume forms, --version/--help
-    passthrough, -C/--cd effective cwd, exact model_reasoning_effort job sizing).
-  - Fail-closed when routing is enabled and isolated accounts exist: empty/failed
-    selection, missing home, or unknown/ambiguous resume exits non-zero instead of
-    silently running in the default ~/.codex home.
-  - Workspace-scoped authorization: matches effective_cwd against loop_contexts.json
-    and propagates auth_epoch into pick_with_backup_auto_redeem.
-  - Atomic quota reservation on admission, always released on exit/SIGTERM/SIGINT.
-  - Unified child supervision (process-group signal forwarding, clean reaping, pipe EOF)
-    for BOTH new executions and resumes.
+  - Strictly fail-closed when routing is enabled (even if discovered pool is empty or
+    final isolated auth.json disappears — NEVER falls back to default ~/.codex unless
+    CODEX_ROUTER_DISABLED=1 explicitly!).
+  - Handles all Codex CLI forms: passthrough (--version/--help/exec help/login),
+    thread-bound (resume/fork/exec resume/exec fork), fresh exec, and rejects unknown subcommands.
+  - Creates quota reservations for BOTH fresh executions AND resumes, releasing on exit/cancel.
+  - Installs SIGTERM/SIGINT handlers BEFORE Popen and uses bounded SIGTERM -> SIGKILL
+    escalation on the child process group so non-cooperative children can never hang pipes.
+  - Always converts negative signal return codes to POSIX `128 + signum`.
 """
 
 from __future__ import annotations
@@ -21,6 +20,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -33,7 +33,7 @@ import codex_account_router as router  # noqa: E402
 
 def extract_resume_thread_id(argv: Sequence[str]) -> Optional[str]:
     parsed = router.parse_codex_argv(argv)
-    return parsed.thread_id if parsed.kind == "resume" else None
+    return parsed.thread_id if parsed.kind in ("resume", "fork") else None
 
 
 def resolve_routing_target(
@@ -43,13 +43,7 @@ def resolve_routing_target(
     cwd: Optional[str] = None,
     reserve: bool = True,
 ) -> Tuple[str, Optional[str], Optional[str], Optional[str], Optional[str], router.ParsedCodexArgv]:
-    """Resolve target account cleanly.
-
-    Returns (action, alias, codex_home, email, reservation_id, parsed):
-      action == "passthrough": run real codex directly without routing (e.g. --version, or router disabled / no pool)
-      action == "routed": run real codex with env["CODEX_HOME"] = codex_home
-    Raises router.RoutingError on fail-closed errors in routed mode.
-    """
+    """Resolve target account strictly fail-closed in routed mode."""
     parsed = router.parse_codex_argv(argv)
     if parsed.kind == "passthrough":
         return "passthrough", None, None, None, None, parsed
@@ -57,21 +51,30 @@ def resolve_routing_target(
     if os.environ.get("CODEX_ROUTER_DISABLED", "").strip().lower() in ("1", "true", "yes"):
         return "passthrough", None, None, None, None, parsed
 
+    if parsed.kind == "unknown_subcmd":
+        raise router.RoutingError(
+            f"Unrecognized Codex subcommand '{parsed.subcommand}' in routed mode (fail-closed)"
+        )
+
     root = accounts_root or router.get_accounts_root()
     discovered = router.discover_accounts(root)
     if not discovered:
-        return "passthrough", None, None, None, None, parsed
+        # Strict fail-closed (R1-04): NEVER fall back to default ~/.codex when routing is enabled!
+        raise router.RoutingError(
+            f"No usable isolated Codex accounts found under '{root}' (fail-closed; set CODEX_ROUTER_DISABLED=1 for explicit default-home execution)"
+        )
 
     effective_cwd = parsed.effective_cwd or cwd or os.getcwd()
+    job_size = os.environ.get("CODEX_ROUTER_JOB_SIZE", "").strip() or parsed.job_size
 
-    # 1. Resume path: resolve & validate owning home BEFORE any selection or backup redeem (R1-09)
-    if parsed.kind == "resume":
+    # 1. Thread-bound path (resume / fork): validate owning home BEFORE any selection or consume (R1-09)
+    if parsed.kind in ("resume", "fork"):
         pinned: Optional[Dict[str, object]] = None
         if parsed.thread_id:
             pinned = router.lookup_thread_account(parsed.thread_id, accounts_root=root)
             if not pinned:
                 raise router.RoutingError(
-                    f"Unknown thread_id '{parsed.thread_id}' in routed mode (refusing fresh selection or default home fallback)"
+                    f"Unknown thread_id '{parsed.thread_id}' for '{parsed.kind}' in routed mode (fail-closed)"
                 )
         elif parsed.is_last:
             pinned = router.lookup_last_thread_for_workspace(effective_cwd, accounts_root=root)
@@ -80,38 +83,41 @@ def resolve_routing_target(
                     f"Ambiguous or unknown '--last' thread for workspace '{effective_cwd}' in routed mode"
                 )
         else:
-            raise router.RoutingError("Resume command missing thread_id or --last in routed mode")
+            raise router.RoutingError(f"'{parsed.kind}' command missing thread_id or --last in routed mode")
 
         home_str = str(pinned.get("codex_home") or "")
         home_path = Path(home_str)
+        alias = str(pinned.get("alias") or "")
         if not home_str or not home_path.is_dir() or not (home_path / "auth.json").is_file():
             raise router.RoutingError(
-                f"Pinned codex_home '{home_str}' for resume is missing or lacks auth.json (fail-closed)"
+                f"Pinned codex_home '{home_str}' for {parsed.kind} is missing or lacks auth.json (fail-closed)"
             )
+        # Reserve headroom for resumes/forks too (R1-11)
+        res_id = router.reserve_for_alias(root, alias=alias, job_size=job_size) if (reserve and alias) else None
         return (
             "routed",
-            str(pinned.get("alias") or ""),
+            alias,
             home_str,
             str(pinned.get("email") or "") or None,
-            None,
+            res_id,
             parsed,
         )
 
-    # 2. Fresh exec / interactive job: workspace-scoped authorization + atomic admission + reservation
+    # 2. Fresh exec / interactive job: workspace-scoped authorization + strict Tier-1 admission + reservation
     loop_ctx = router.read_active_loop_context(accounts_root=root, cwd=effective_cwd) or {}
     force_alias = (
         os.environ.get("CODEX_ROUTER_ACCOUNT", "").strip()
         or str(loop_ctx.get("pinned_alias") or "").strip()
         or None
     )
-    job_size = os.environ.get("CODEX_ROUTER_JOB_SIZE", "").strip() or parsed.job_size
 
     backup_policy = router.BackupAutoRedeemPolicy.from_dict(loop_ctx.get("backup_auto_redeem"))
     env_backup = os.environ.get("CODEX_ROUTER_BACKUP_AUTO_REDEEM", "").strip().lower()
-    if env_backup in ("1", "true", "yes"):
-        backup_policy.enabled = True
-    elif env_backup in ("0", "false", "no"):
+    if env_backup in ("0", "false", "no"):
         backup_policy.enabled = False
+    elif env_backup in ("1", "true", "yes"):
+        # Only enable if workspace has bound authorization (R1-17: no unbound auto-consume!)
+        backup_policy.enabled = bool(loop_ctx and loop_ctx.get("authorized"))
 
     env_demand = os.environ.get("CODEX_ROUTER_EXPECTED_DEMAND", "").strip()
     if env_demand:
@@ -149,7 +155,7 @@ def resolve_routing_target(
     if best is None:
         if res_id:
             router.release_reservation(root, res_id)
-        raise router.RoutingError("No available isolated Codex account (fail-closed; refusing default ~/.codex)")
+        raise router.RoutingError("No available isolated Codex account with sufficient free headroom (fail-closed)")
 
     home_path = Path(best.snapshot.codex_home)
     if not home_path.is_dir() or not (home_path / "auth.json").is_file():
@@ -175,33 +181,54 @@ def run_supervised_codex(
     capture_thread_for: Optional[Tuple[str, str, Optional[str], Optional[str], Path]] = None,
     cwd: Optional[str] = None,
     input_bytes: Optional[bytes] = None,
+    term_grace_sec: Optional[float] = None,
 ) -> Tuple[int, Optional[str]]:
-    """Run real Codex in its own process group with unified SIGTERM/SIGINT forwarding & reaping (R1-12)."""
-    capture = capture_thread_for is not None
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.PIPE if input_bytes is not None else sys.stdin,
-        stdout=subprocess.PIPE if capture else sys.stdout,
-        stderr=sys.stderr,
-        env=env,
-        cwd=cwd,
-        start_new_session=True,
+    """Run real Codex in its own process group with pre-spawn handlers & bounded SIGKILL escalation (R1-12)."""
+    grace = (
+        term_grace_sec
+        if term_grace_sec is not None
+        else float(os.environ.get("CODEX_ROUTER_TERM_GRACE_SEC", "1.5"))
     )
-
+    capture = capture_thread_for is not None
+    proc_ref: List[Optional[subprocess.Popen[bytes]]] = [None]
     received_signal: List[int] = []
+    kill_timer_ref: List[Optional[threading.Timer]] = [None]
+
+    def _escalate_kill(pid: int) -> None:
+        p = proc_ref[0]
+        if p is not None and p.poll() is None:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    p.kill()
+                except OSError:
+                    pass
+
+    def _terminate_tree(p: subprocess.Popen[bytes], signum: int) -> None:
+        try:
+            os.killpg(p.pid, signum)
+        except ProcessLookupError:
+            return
+        except OSError:
+            try:
+                p.send_signal(signum)
+            except OSError:
+                return
+        # Bounded escalation to SIGKILL for non-cooperative children that trap SIGTERM (R1-12)
+        if kill_timer_ref[0] is None:
+            t = threading.Timer(max(0.05, grace), _escalate_kill, args=(p.pid,))
+            t.daemon = True
+            t.start()
+            kill_timer_ref[0] = t
 
     def _forward_signal(signum: int, _frame: object) -> None:
         received_signal.append(signum)
-        try:
-            os.killpg(proc.pid, signum)
-        except ProcessLookupError:
-            pass
-        except OSError:
-            try:
-                proc.send_signal(signum)
-            except OSError:
-                pass
+        p = proc_ref[0]
+        if p is not None:
+            _terminate_tree(p, signum)
 
+    # Install signal handlers BEFORE spawn to close the spawn-boundary race window (R1-12)
     prev_handlers: Dict[int, object] = {}
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
@@ -211,7 +238,25 @@ def run_supervised_codex(
             pass
 
     captured_tid: Optional[str] = None
+    proc: Optional[subprocess.Popen[bytes]] = None
     try:
+        if received_signal:
+            return 128 + received_signal[-1], None
+
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE if input_bytes is not None else sys.stdin,
+            stdout=subprocess.PIPE if capture else sys.stdout,
+            stderr=sys.stderr,
+            env=env,
+            cwd=cwd,
+            start_new_session=True,
+        )
+        proc_ref[0] = proc
+
+        if received_signal:
+            _terminate_tree(proc, received_signal[-1])
+
         if input_bytes is not None and proc.stdin is not None:
             try:
                 proc.stdin.write(input_bytes)
@@ -250,18 +295,21 @@ def run_supervised_codex(
                 pass
 
         rc = proc.wait()
-        if received_signal and rc == 0:
+        if rc < 0:
+            rc = 128 + abs(rc)
+        elif received_signal and rc == 0:
             rc = 128 + received_signal[-1]
         return rc, captured_tid
     finally:
-        # Ensure child process group is fully terminated & reaped on abnormal exit
-        if proc.poll() is None:
+        if kill_timer_ref[0] is not None:
+            kill_timer_ref[0].cancel()
+        if proc is not None and proc.poll() is None:
             try:
                 os.killpg(proc.pid, signal.SIGTERM)
             except OSError:
                 pass
             try:
-                proc.wait(timeout=3.0)
+                proc.wait(timeout=max(0.2, grace))
             except subprocess.TimeoutExpired:
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
@@ -296,7 +344,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         env["CODEX_HOME"] = codex_home
 
     capture_spec = None
-    if action == "routed" and parsed.kind == "exec_new" and alias and codex_home:
+    if action == "routed" and parsed.kind in ("exec_new", "fork") and alias and codex_home:
         eff_ws = parsed.effective_cwd or os.getcwd()
         capture_spec = (alias, codex_home, email, eff_ws, root)
 

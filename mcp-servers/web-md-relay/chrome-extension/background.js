@@ -1226,8 +1226,14 @@ async function handleDaemonMessage(msg) {
         const selectModel = p.select_model || null;
         const selectEffort = p.select_effort || null;
 
-        // Open silently in background tab (NEVER steals active window/tab focus!)
-        const created = await chrome.tabs.create({ url: targetUrl, active: false });
+        // Open silently in background tab inside the SAME Chrome window as existing same-site tabs
+        const existingTabs = await listSupportedTabs();
+        const sameSiteTab = existingTabs.find((t) => t.site === site) || existingTabs[0] || null;
+        const createOpts = { url: targetUrl, active: false };
+        if (sameSiteTab && sameSiteTab.window_id != null) {
+          createOpts.windowId = sameSiteTab.window_id;
+        }
+        const created = await chrome.tabs.create(createOpts);
         await chrome.tabs.update(created.id, { autoDiscardable: false });
         const ready = await waitTabComplete(created.id, 30000);
         await ensureContentScript(ready.id);

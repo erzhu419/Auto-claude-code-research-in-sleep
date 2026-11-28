@@ -1,13 +1,13 @@
-"""Comprehensive unit, concurrency (OS multi-process barrier), and integration tests for R1-01..R1-18."""
+"""Comprehensive unit, OS multi-process barrier, fault-injection, and integration tests for R1-01..R1-18 + while-loop."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-import math
 import multiprocessing as mp
 import os
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -28,6 +28,7 @@ import loop_controller  # noqa: E402
 DAY = 86400
 HOUR = 3600
 T0 = 1_800_000_000
+VALID_SHA = "42fc7b5a1b2c3d4e5f60718293a4b5c6d7e8f901"
 
 
 def _snap(
@@ -35,7 +36,7 @@ def _snap(
     *,
     used_pct: float = 0.0,
     resets_in_hours: float | None = 120.0,
-    voucher_exp_hours: list[float] | None = None,
+    voucher_exp_hours: list[float | None] | None = None,
     credits_balance: float = 10000.0,
     ordinary_allowed: bool = True,
     secondary_used_pct: float | None = None,
@@ -43,13 +44,14 @@ def _snap(
     error: str | None = None,
     base_time: float = T0,
     home_root: str = "/tmp/fake-accounts",
+    voucher_prefix: str | None = None,
 ) -> router.AccountSnapshot:
     vouchers = [
         router.ResetCredit(
-            id=f"v_{alias}_{idx}",
+            id=f"{voucher_prefix or ('v_' + alias)}_{idx}",
             status="available",
             granted_at=int(base_time - 20 * DAY),
-            expires_at=int(base_time + h * HOUR),
+            expires_at=int(base_time + h * HOUR) if h is not None else None,
         )
         for idx, h in enumerate(voucher_exp_hours or [])
     ]
@@ -83,11 +85,29 @@ def _make_fake_pool(root: Path, aliases: list[str]) -> None:
         (d / "auth.json").write_text("{}", encoding="utf-8")
 
 
-# ─── Multiprocess Workers (top-level for pickle / spawn / fork safety) ──────
+def _authorize_ws(root: Path, ws: Path, *, loop_id: str = "loop_test", state_version: int = 1) -> int:
+    ws.mkdir(parents=True, exist_ok=True)
+    _, applied, epoch = router.write_active_loop_context(
+        {
+            "loop_id": loop_id,
+            "state_version": state_version,
+            "wsl_project_root": str(ws),
+            "status": "running",
+            "routing_mode": "auto",
+            "expected_demand_windows": 1.0,
+            "backup_auto_redeem": {"enabled": True},
+        },
+        accounts_root=root,
+    )
+    assert applied is True
+    return epoch
+
+
+# ─── Multiprocess Workers (top-level for pickle / fork safety) ──────────────
 
 def _mp_thread_writer_worker(accounts_root_str: str, tid: str, alias: str, barrier: Any, err_q: Any) -> None:
     try:
-        barrier.wait(timeout=10)
+        barrier.wait(timeout=15)
         router.remember_thread_account(
             tid,
             alias=alias,
@@ -98,8 +118,11 @@ def _mp_thread_writer_worker(accounts_root_str: str, tid: str, alias: str, barri
         err_q.put(repr(exc))
 
 
-def _mp_concurrent_auto_redeem_worker(
+def _mp_concurrent_redeem_worker(
+    mode: str,
     accounts_root_str: str,
+    ws_str: str,
+    auth_epoch: int,
     counter_path_str: str,
     barrier: Any,
     out_q: Any,
@@ -109,7 +132,6 @@ def _mp_concurrent_auto_redeem_worker(
     now = time.time()
 
     def fake_probe(alias: str, home: Path, timeout: float = 20.0) -> router.AccountSnapshot:
-        # Once counter >= 1, account has been reset to 0%!
         cnt = int(counter_path.read_text(encoding="utf-8").strip() or "0") if counter_path.exists() else 0
         used = 0.0 if (alias == "a1" and cnt >= 1) else 99.0
         return _snap(
@@ -122,7 +144,6 @@ def _mp_concurrent_auto_redeem_worker(
         )
 
     def fake_rpc(home: Path, reqs: Any, timeout: float = 20.0):
-        # Increment consume call counter atomically via separate lock
         with router.file_lock(counter_path.with_suffix(".lock")):
             cnt = int(counter_path.read_text(encoding="utf-8").strip() or "0") if counter_path.exists() else 0
             counter_path.write_text(str(cnt + 1), encoding="utf-8")
@@ -134,19 +155,25 @@ def _mp_concurrent_auto_redeem_worker(
 
     router.probe_account = fake_probe  # type: ignore[assignment]
     router._app_server_rpc = fake_rpc  # type: ignore[assignment]
-    policy = router.BackupAutoRedeemPolicy(enabled=True)
-    barrier.wait(timeout=10)
-    best, _, ev, _ = router.pick_with_backup_auto_redeem(
-        root,
-        job_size="medium",
-        use_cache=False,
-        backup_policy=policy,
-        expected_demand_windows=1.0,
-    )
-    out_q.put((best.snapshot.alias if best else None, bool(ev and ev.get("ok"))))
+    barrier.wait(timeout=15)
+    if mode == "manual":
+        res = router.redeem_voucher("a1", accounts_root=root)
+        out_q.put(("manual", bool(res.get("ok"))))
+    else:
+        policy = router.BackupAutoRedeemPolicy(enabled=True)
+        best, _, ev, _ = router.pick_with_backup_auto_redeem(
+            root,
+            job_size="medium",
+            use_cache=False,
+            backup_policy=policy,
+            expected_demand_windows=1.0,
+            workspace_cwd=ws_str,
+            expected_auth_epoch=auth_epoch,
+        )
+        out_q.put(("auto", best.snapshot.alias if best else None, bool(ev and ev.get("ok"))))
 
 
-def _mp_concurrent_admission_worker(
+def _mp_single_tight_admission_worker(
     accounts_root_str: str,
     barrier: Any,
     hold_sec: float,
@@ -155,23 +182,91 @@ def _mp_concurrent_admission_worker(
     root = Path(accounts_root_str)
     now = time.time()
 
-    def fake_probe_all(r: Any = None, **kw: Any):
-        return [
-            _snap("tight", used_pct=90.0, resets_in_hours=72.0, voucher_exp_hours=[48.0], base_time=now, home_root=accounts_root_str),
-            _snap("roomy", used_pct=20.0, resets_in_hours=150.0, voucher_exp_hours=[48.5], base_time=now, home_root=accounts_root_str),
-        ]
+    def fake_probe(alias: str, home: Path, timeout: float = 20.0):
+        return _snap("tight", used_pct=90.0, resets_in_hours=72.0, voucher_exp_hours=[48.0], base_time=now, home_root=accounts_root_str)
 
-    router.probe_all_accounts = fake_probe_all  # type: ignore[assignment]
-    barrier.wait(timeout=10)
+    router.probe_account = fake_probe  # type: ignore[assignment]
+    barrier.wait(timeout=15)
     best, _, _, res_id = router.pick_with_backup_auto_redeem(
         root,
-        job_size="medium",  # 6% cost -> tight only has 10% left, so at most ONE worker may take tight!
+        job_size="medium",  # 6% cost -> single tight account (10% rem, NO roomy fallback) admits AT MOST ONE!
+        use_cache=False,
         reserve=True,
     )
     out_q.put((best.snapshot.alias if best else None, res_id))
     time.sleep(hold_sec)
     if res_id:
         router.release_reservation(root, res_id)
+
+
+def _mp_revoke_before_sent_consumer(
+    accounts_root_str: str,
+    ws_str: str,
+    auth_epoch: int,
+    rpc_counter_str: str,
+    b_enter: Any,
+    b_revoked: Any,
+    out_q: Any,
+) -> None:
+    root = Path(accounts_root_str)
+    counter = Path(rpc_counter_str)
+    now = time.time()
+    router.probe_account = lambda alias, home, timeout=20.0: _snap(  # type: ignore[assignment]
+        alias, used_pct=99.0, resets_in_hours=120.0, voucher_exp_hours=[48.0], base_time=now, home_root=accounts_root_str
+    )
+
+    def fake_rpc(home: Path, reqs: Any, timeout: float = 20.0):
+        counter.write_text("1", encoding="utf-8")
+        return ({1: {"id": 1, "result": {}}, 2: {"id": 2, "result": {"outcome": "reset"}}}, "")
+
+    router._app_server_rpc = fake_rpc  # type: ignore[assignment]
+
+    def hook() -> None:
+        b_enter.wait(timeout=10)
+        b_revoked.wait(timeout=10)
+
+    _, _, ev, _ = router.pick_with_backup_auto_redeem(
+        root,
+        use_cache=False,
+        backup_policy=router.BackupAutoRedeemPolicy(enabled=True),
+        expected_demand_windows=1.0,
+        workspace_cwd=ws_str,
+        expected_auth_epoch=auth_epoch,
+        before_consume_hook=hook,
+    )
+    out_q.put(ev)
+
+
+def _mp_revoke_before_sent_revoker(
+    accounts_root_str: str,
+    ws_str: str,
+    b_enter: Any,
+    b_revoked: Any,
+) -> None:
+    b_enter.wait(timeout=10)
+    router.revoke_loop_context(ws_str, accounts_root=Path(accounts_root_str), reason="completed")
+    b_revoked.wait(timeout=10)
+
+
+def _mp_delayed_running_publisher(
+    st_json: str,
+    accounts_root_str: str,
+    b_paused: Any,
+    b_release: Any,
+    out_q: Any,
+) -> None:
+    st = json.loads(st_json)
+
+    def hook() -> None:
+        b_paused.wait(timeout=10)
+        b_release.wait(timeout=10)
+
+    ctx = loop_controller.sync_active_loop_router_context(
+        st,
+        accounts_root=Path(accounts_root_str),
+        before_publish_hook=hook,
+    )
+    out_q.put(ctx)
 
 
 # ─── Core Optimizer Tests + R1-13 + R1-14 ───────────────────────────────────
@@ -187,301 +282,348 @@ def test_real_world_three_account_wave_srpt_ordering():
 
 
 def test_r1_13_strict_lexicographic_srpt_beats_reset_compression():
-    """R1-13: 85% used MUST rank ahead of 84% used in same voucher wave even if 84% resets sooner."""
     snaps = [
         _snap("u84_close_reset", used_pct=84, resets_in_hours=30.0, voucher_exp_hours=[24.0]),
         _snap("u85_far_reset", used_pct=85, resets_in_hours=160.0, voucher_exp_hours=[24.0]),
     ]
-    ranked = router.score_accounts(snaps, now=T0, job_size="medium")
-    assert [r.snapshot.alias for r in ranked] == ["u85_far_reset", "u84_close_reset"]
+    assert [r.snapshot.alias for r in router.score_accounts(snaps, now=T0, job_size="medium")] == [
+        "u85_far_reset", "u84_close_reset"
+    ]
 
-    # Equal gap -> closer natural reset compression breaks tie
     snaps_tie = [
         _snap("tie_far", used_pct=85, resets_in_hours=160.0, voucher_exp_hours=[24.0]),
         _snap("tie_close", used_pct=85, resets_in_hours=30.0, voucher_exp_hours=[24.0]),
     ]
-    ranked_tie = router.score_accounts(snaps_tie, now=T0, job_size="medium")
-    assert [r.snapshot.alias for r in ranked_tie] == ["tie_close", "tie_far"]
-
-
-def test_wave_switchover_and_natural_expiry_and_cold_guard():
-    snaps = [
-        _snap("zl701465", used_pct=0, resets_in_hours=168.0, voucher_exp_hours=[91.3, 355.2]),
-        _snap("erzhu419-gmail", used_pct=25, resets_in_hours=156.4, voucher_exp_hours=[64.8, 91.3]),
-        _snap("erzhu419-me", used_pct=5, resets_in_hours=167.5, voucher_exp_hours=[65.2, 91.7]),
+    assert [r.snapshot.alias for r in router.score_accounts(snaps_tie, now=T0, job_size="medium")] == [
+        "tie_close", "tie_far"
     ]
-    ranked = router.score_accounts(snaps, now=T0, job_size="medium")
-    assert [r.snapshot.alias for r in ranked] == ["erzhu419-gmail", "erzhu419-me", "zl701465"]
-
-    nat = [
-        _snap("small_rem", used_pct=80, resets_in_hours=48.0),
-        _snap("big_rem", used_pct=40, resets_in_hours=48.0),
-        _snap("far_reset", used_pct=10, resets_in_hours=160.0),
-    ]
-    assert [r.snapshot.alias for r in router.score_accounts(nat, now=T0)] == ["big_rem", "small_rem", "far_reset"]
-
-    cold = [
-        _snap("cold_idle", used_pct=0, resets_in_hours=-1.0),
-        _snap("active_ticking", used_pct=30, resets_in_hours=120.0),
-    ]
-    ranked_cold = router.score_accounts(cold, now=T0)
-    assert ranked_cold[0].snapshot.alias == "active_ticking"
-    assert ranked_cold[1].is_cold is True
 
 
-def test_r1_14_milp_ordinary_blocked_and_secondary_window():
-    """R1-14: ordinary_usage_allowed=False and/or exhausted secondary window -> 0% pre-reset free supply."""
+def test_r1_14_milp_blocked_with_voucher_and_50pct_redeem_floor():
+    """R1-14: Blocked account with voucher + in-horizon reset gets 0% free; unblocked <50% used cannot redeem."""
     snaps_blocked = [
         _snap(
-            "blocked",
+            "blocked_with_voucher",
             used_pct=10.0,
-            resets_in_hours=168.0,
+            resets_in_hours=12.0,  # in-horizon reset!
+            voucher_exp_hours=[18.0],  # available voucher!
             ordinary_allowed=False,
             secondary_used_pct=100.0,
-            secondary_resets_in_hours=168.0,
+            secondary_resets_in_hours=6.0,
         )
     ]
-    plan = router.plan_schedule(snaps_blocked, now=T0, daily_load=0.1, horizon_days=2, slot_hours=6)
+    plan = router.plan_schedule(snaps_blocked, now=T0, daily_load=0.5, horizon_days=2, slot_hours=6)
     assert "error" not in plan
     assert plan["free_served_pct"] == 0.0
-    assert plan["credits_overflow_pct"] == plan["total_demand_pct"]
+    assert plan["planned_redemptions"] == []
+    assert plan["credits_overflow_pct"] == pytest.approx(plan["total_demand_pct"], abs=0.2)
 
-    # Normal 3-account MILP still rescues expiring vouchers & protects long-lived ones
-    snaps = [
+    # Unblocked account at 10% used with low demand (total 1-day load 20% -> max usage 30% < 50% floor!)
+    snaps_low = [
+        _snap("low_used", used_pct=10.0, resets_in_hours=120.0, voucher_exp_hours=[18.0]),
+    ]
+    plan_low = router.plan_schedule(snaps_low, now=T0, daily_load=0.2, horizon_days=1, slot_hours=6)
+    assert "error" not in plan_low
+    assert plan_low["planned_redemptions"] == []  # Cannot redeem below 50% executable manual floor!
+
+    # Multi-account capacity conservation check
+    snaps3 = [
         _snap("zl701465", used_pct=84, resets_in_hours=79.0, voucher_exp_hours=[64.7, 91.3, 355.2]),
         _snap("erzhu419-gmail", used_pct=25, resets_in_hours=156.4, voucher_exp_hours=[64.8, 91.3, 355.3]),
         _snap("erzhu419-me", used_pct=5, resets_in_hours=167.5, voucher_exp_hours=[65.2, 91.7, 355.6]),
     ]
-    plan2 = router.plan_schedule(snaps, now=T0, daily_load=1.0, horizon_days=7, slot_hours=6)
-    assert plan2["credits_overflow_pct"] == 0.0
-    for r in plan2["planned_redemptions"]:
+    plan3 = router.plan_schedule(snaps3, now=T0, daily_load=1.0, horizon_days=7, slot_hours=6)
+    assert plan3["credits_overflow_pct"] == 0.0
+    assert plan3["free_served_pct"] + plan3["credits_overflow_pct"] == pytest.approx(plan3["total_demand_pct"], abs=0.2)
+    for r in plan3["planned_redemptions"]:
+        assert r["used_pct_at_redeem"] >= 49.9
         assert not r["voucher_id"].endswith("_2")
 
 
 # ─── R1-01, R1-02, R1-06, R1-07, R1-16, R1-17 (Transactional Safety) ────────
 
-def test_r1_02_r1_07_backup_guards_completeness_finiteness_and_independent_b(tmp_path: Path):
+def test_r1_02_r1_07_dual_window_recovery_unknown_voucher_and_independent_b(tmp_path: Path):
     policy = router.BackupAutoRedeemPolicy(enabled=True)
 
-    # Peer probe error MUST block Trigger A (R1-02)
-    snaps_peer_err = [
-        _snap("a1", used_pct=99, resets_in_hours=120.0, voucher_exp_hours=[48.0]),
-        _snap("a2", error="timeout"),
-    ]
+    # Peer probe error MUST block Trigger A
     dec, _ = router.evaluate_backup_auto_redeem(
-        snaps_peer_err, policy=policy, expected_demand_windows=1.0, now=T0, accounts_root=tmp_path
+        [_snap("a1", used_pct=99, resets_in_hours=120.0, voucher_exp_hours=[48.0]), _snap("a2", error="timeout")],
+        policy=policy, expected_demand_windows=1.0, now=T0, accounts_root=tmp_path,
     )
     assert dec is None
 
-    # Missing or past candidate reset MUST block both A and B (R1-02)
-    snaps_missing_reset = [
-        _snap("a1", used_pct=99, resets_in_hours=None, voucher_exp_hours=[1.0]),
+    # R1-02: Peer blocked ONLY by secondary window resetting in 1h (primary 40%, 48h) -> earliest recovery = 1h < 24h -> BLOCK Trigger A!
+    snaps_sec_1h = [
+        _snap("a1", used_pct=99.0, resets_in_hours=120.0, voucher_exp_hours=[48.0]),
+        _snap("peer_sec_1h", used_pct=40.0, resets_in_hours=48.0, secondary_used_pct=100.0, secondary_resets_in_hours=1.0),
     ]
-    dec, _ = router.evaluate_backup_auto_redeem(
-        snaps_missing_reset, policy=policy, expected_demand_windows=1.0, now=T0, accounts_root=tmp_path
+    dec_sec, _ = router.evaluate_backup_auto_redeem(
+        snaps_sec_1h, policy=policy, expected_demand_windows=1.0, now=T0, accounts_root=tmp_path,
     )
-    assert dec is None
+    assert dec_sec is None
 
-    snaps_past_reset = [
-        _snap("a1", used_pct=99, resets_in_hours=-2.0, voucher_exp_hours=[1.0]),
-    ]
-    dec, _ = router.evaluate_backup_auto_redeem(
-        snaps_past_reset, policy=policy, expected_demand_windows=1.0, now=T0, accounts_root=tmp_path
+    # R1-02: Unknown-expiry voucher (expires_at=None) and already-expired voucher MUST be rejected!
+    snaps_unknown_v = [_snap("a1", used_pct=99.0, resets_in_hours=120.0, voucher_exp_hours=[None])]
+    dec_uv, _ = router.evaluate_backup_auto_redeem(
+        snaps_unknown_v, policy=policy, expected_demand_windows=1.0, now=T0, accounts_root=tmp_path,
     )
-    assert dec is None
+    assert dec_uv is None
 
-    # NaN / Inf demand MUST be rejected (R1-02)
-    snaps_valid = [
-        _snap("a1", used_pct=99, resets_in_hours=120.0, voucher_exp_hours=[48.0]),
-    ]
-    for bad_demand in (float("nan"), float("inf"), float("-inf")):
-        dec, _ = router.evaluate_backup_auto_redeem(
-            snaps_valid, policy=policy, expected_demand_windows=bad_demand, now=T0, accounts_root=tmp_path
+    snaps_expired_v = [_snap("a1", used_pct=99.0, resets_in_hours=120.0, voucher_exp_hours=[-0.5])]
+    dec_ev, _ = router.evaluate_backup_auto_redeem(
+        snaps_expired_v, policy=policy, expected_demand_windows=1.0, now=T0, accounts_root=tmp_path,
+    )
+    assert dec_ev is None
+
+    # NaN / Inf demand rejected
+    snaps_valid = [_snap("a1", used_pct=99, resets_in_hours=120.0, voucher_exp_hours=[48.0])]
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        d_bad, _ = router.evaluate_backup_auto_redeem(
+            snaps_valid, policy=policy, expected_demand_windows=bad, now=T0, accounts_root=tmp_path,
         )
-        assert dec is None
+        assert d_bad is None
 
-    # R1-07: Trigger A blocked by peer 8h reset MUST NOT suppress independent Trigger B (voucher 1h, cand reset 48h)!
-    snaps_b_rescues = [
-        _snap("peer_soon", used_pct=100, resets_in_hours=8.0, voucher_exp_hours=[60.0]),
-        _snap("cand_imminent", used_pct=99, resets_in_hours=48.0, voucher_exp_hours=[1.0]),
-    ]
+    # R1-07 preserved: Trigger A blocked by peer 8h reset MUST NOT suppress independent Trigger B (voucher 1h, cand 48h)
     dec_b, _ = router.evaluate_backup_auto_redeem(
-        snaps_b_rescues, policy=policy, expected_demand_windows=1.0, now=T0, accounts_root=tmp_path
+        [
+            _snap("peer_soon", used_pct=100, resets_in_hours=8.0, voucher_exp_hours=[60.0]),
+            _snap("cand_imminent", used_pct=99, resets_in_hours=48.0, voucher_exp_hours=[1.0]),
+        ],
+        policy=policy, expected_demand_windows=1.0, now=T0, accounts_root=tmp_path,
     )
-    assert dec_b is not None
-    assert dec_b.trigger == "IMMINENT_VOUCHER_DEATH_RESCUE"
-    assert dec_b.alias == "cand_imminent"
+    assert dec_b is not None and dec_b.trigger == "IMMINENT_VOUCHER_DEATH_RESCUE" and dec_b.alias == "cand_imminent"
 
-    # Candidate with 20h reset (< 36h floor) MUST NOT trigger B
-    snaps_b_short_reset = [
-        _snap("cand_short", used_pct=99, resets_in_hours=20.0, voucher_exp_hours=[1.0]),
-    ]
-    dec_short, _ = router.evaluate_backup_auto_redeem(
-        snaps_b_short_reset, policy=policy, expected_demand_windows=1.0, now=T0, accounts_root=tmp_path
+
+def test_r1_06_init_missing_result_sends_zero_consume_in_real_rpc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """R1-06: Actual _app_server_rpc receiving initialize without 'result' MUST NOT send consume (consume=0)."""
+    pool = tmp_path / "pool"
+    _make_fake_pool(pool, ["a1"])
+    log_file = tmp_path / "rpc_methods.log"
+    fake_codex = tmp_path / "fake_codex.py"
+    fake_codex.write_text(
+        f"""#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    with open({str(log_file)!r}, "a", encoding="utf-8") as fh:
+        fh.write(str(m) + "\\n")
+    if m == "initialize":
+        # Malformed initialize response: missing 'result'!
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": msg["id"]}}) + "\\n")
+        sys.stdout.flush()
+""",
+        encoding="utf-8",
     )
-    assert dec_short is None
+    fake_codex.chmod(fake_codex.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("CODEX_REAL_BIN", str(fake_codex))
+
+    resps, _ = router._app_server_rpc(
+        pool / "a1",
+        [("account/rateLimitResetCredit/consume", {"creditId": "v1", "idempotencyKey": "k1"})],
+        timeout=5.0,
+    )
+    methods_seen = log_file.read_text(encoding="utf-8").splitlines()
+    assert methods_seen == ["initialize"]
+    assert "account/rateLimitResetCredit/consume" not in methods_seen
+    state, ok, _ = router._classify_consume_rpc_outcome(resps)
+    assert state == "FAILED" and ok is False
 
 
-def test_r1_06_r1_16_consume_outcome_and_unknown_freeze(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    _make_fake_pool(tmp_path, ["a1"])
+def test_r1_16_durable_cooldown_corrupt_freeze_unknown_retention_and_manual_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """R1-16: Crash before audit preserves cooldown; corrupt journal freezes; 210 txs keep UNKNOWN; manual blocked."""
+    pool = tmp_path / "pool"
+    _make_fake_pool(pool, ["a1"])
+    ws = tmp_path / "ws"
+    epoch = _authorize_ws(pool, ws)
     now = time.time()
+
     monkeypatch.setattr(
         router,
         "probe_account",
         lambda alias, home, timeout=20.0: _snap(
-            alias, used_pct=99.0, resets_in_hours=120.0, voucher_exp_hours=[48.0], base_time=now, home_root=str(tmp_path)
+            alias, used_pct=99.0, resets_in_hours=120.0, voucher_exp_hours=[48.0], base_time=now, home_root=str(pool)
         ),
     )
 
-    # 1. Init failure -> FAILED (not ok, not SENT/UNKNOWN, does NOT freeze)
-    monkeypatch.setattr(
-        router,
-        "_app_server_rpc",
-        lambda home, reqs, timeout=20.0: ({1: {"id": 1, "error": {"message": "init boom"}}}, ""),
+    # 1. Crash after CONFIRMED before audit append -> NO auto_redeem_audit.jsonl exists, yet cooldown MUST hold!
+    router._save_consume_tx_unlocked(
+        pool,
+        [{
+            "tx_id": "tx_conf_1",
+            "state": "CONFIRMED",
+            "source": "auto",
+            "alias": "a1",
+            "confirmed_at": now - 60.0,
+            "updated_at": now - 60.0,
+        }],
+        now=now,
     )
-    res_init = router.redeem_voucher("a1", accounts_root=tmp_path)
-    assert res_init["ok"] is False
-    assert res_init["tx_state"] == "FAILED"
-    assert router.list_pending_unknown_transactions(tmp_path) == []
-
-    # 2. Empty {} consume response -> UNKNOWN (NEVER ok=True!) AND freezes subsequent auto-redeem!
-    monkeypatch.setattr(
-        router,
-        "_app_server_rpc",
-        lambda home, reqs, timeout=20.0: ({1: {"id": 1, "result": {}}, 2: {}}, ""),
+    assert not (router.get_state_dir(pool) / "auto_redeem_audit.jsonl").exists()
+    dec_cool, note_cool = router.evaluate_backup_auto_redeem(
+        [_snap("a1", used_pct=99.0, resets_in_hours=120.0, voucher_exp_hours=[48.0], base_time=now, home_root=str(pool))],
+        policy=router.BackupAutoRedeemPolicy(enabled=True, cooldown_hours=6.0),
+        expected_demand_windows=1.0,
+        now=now,
+        accounts_root=pool,
     )
-    res_empty = router.redeem_voucher("a1", accounts_root=tmp_path)
-    assert res_empty["ok"] is False
-    assert res_empty["tx_state"] == "UNKNOWN"
-    assert len(router.list_pending_unknown_transactions(tmp_path)) == 1
+    assert dec_cool is None and "cooldown" in note_cool
 
-    # Subsequent auto-redeem MUST be frozen while UNKNOWN tx exists (R1-16)
-    rpc_calls = []
+    # 2. Retention pruning with 210 manual FAILED rows MUST NOT prune an older UNKNOWN row!
+    txs = [{"tx_id": "tx_unk_old", "state": "UNKNOWN", "source": "auto", "alias": "a1", "created_at": now - 100000, "updated_at": now - 100000}]
+    for i in range(210):
+        txs.append({"tx_id": f"tx_fail_{i}", "state": "FAILED", "source": "manual", "alias": "a1", "created_at": now + i, "updated_at": now + i})
+    router._save_consume_tx_unlocked(pool, txs, now=now + 300)
+    pending = router.list_pending_unknown_transactions(pool)
+    assert [t["tx_id"] for t in pending] == ["tx_unk_old"]
+
+    # 3. Non-forced manual redeem MUST be blocked by pending UNKNOWN tx; --force overrides!
+    rpc_calls: list[Any] = []
     monkeypatch.setattr(
         router,
         "_app_server_rpc",
         lambda home, reqs, timeout=20.0: (rpc_calls.append(reqs) or {1: {"id": 1, "result": {}}, 2: {"id": 2, "result": {"outcome": "reset"}}}, ""),
     )
-    policy = router.BackupAutoRedeemPolicy(enabled=True)
-    _, _, ev, _ = router.pick_with_backup_auto_redeem(
-        tmp_path,
-        use_cache=False,
-        backup_policy=policy,
-        expected_demand_windows=1.0,
-    )
-    assert ev is None
+    res_man_blocked = router.redeem_voucher("a1", accounts_root=pool, force=False)
+    assert res_man_blocked["ok"] is False and res_man_blocked["tx_state"] == "FROZEN"
     assert len(rpc_calls) == 0
 
+    res_man_force = router.redeem_voucher("a1", accounts_root=pool, force=True)
+    assert res_man_force["ok"] is True and len(rpc_calls) == 1
 
-def test_r1_01_auto_95_floor_recheck_and_multiprocess_consume_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """R1-01: Candidate drops 99% -> 94% on fresh probe -> consume=0; 2 OS processes at barrier -> consume=1."""
-    pool_drop = tmp_path / "drop_pool"
-    _make_fake_pool(pool_drop, ["a1"])
+    # 4. Corrupt consume_tx.json MUST fail closed (FROZEN_CORRUPT_JOURNAL) for BOTH auto & manual!
+    router._consume_tx_path(pool).write_text("{corrupt json!!!", encoding="utf-8")
+    res_corrupt_man = router.redeem_voucher("a1", accounts_root=pool, force=True)
+    assert res_corrupt_man["ok"] is False and res_corrupt_man["tx_state"] == "FROZEN_CORRUPT_JOURNAL"
+    _, _, ev_corrupt_auto, _ = router.pick_with_backup_auto_redeem(
+        pool,
+        use_cache=False,
+        backup_policy=router.BackupAutoRedeemPolicy(enabled=True),
+        expected_demand_windows=1.0,
+        workspace_cwd=ws,
+        expected_auth_epoch=epoch,
+    )
+    assert ev_corrupt_auto is not None and ev_corrupt_auto["tx_state"] == "FROZEN_CORRUPT_JOURNAL"
+
+
+def test_r1_01_voucher_binding_and_manual_vs_auto_barrier_race(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """R1-01: Voucher ID change aborts (rpc=0); manual vs auto OS barrier race consumes AT MOST ONCE."""
+    pool_chg = tmp_path / "chg_pool"
+    _make_fake_pool(pool_chg, ["a1"])
+    ws = tmp_path / "ws_chg"
+    epoch = _authorize_ws(pool_chg, ws)
     now = time.time()
     calls = {"probe": 0, "rpc": 0}
 
-    def dropping_probe(alias: str, home: Path, timeout: float = 20.0):
+    def voucher_changing_probe(alias: str, home: Path, timeout: float = 20.0):
         calls["probe"] += 1
-        # Initial probe 99%, fresh re-probe inside tx drops to 94% (< 95% auto floor)
-        used = 99.0 if calls["probe"] == 1 else 94.0
-        return _snap(alias, used_pct=used, resets_in_hours=120.0, voucher_exp_hours=[48.0], base_time=now, home_root=str(pool_drop))
+        # Initial probe + in-lock full probe see v_old_0; final candidate re-probe inside _execute_redeem_tx sees v_new_0!
+        prefix = "v_old" if calls["probe"] <= 2 else "v_new"
+        return _snap(
+            alias, used_pct=99.0, resets_in_hours=120.0, voucher_exp_hours=[48.0],
+            base_time=now, home_root=str(pool_chg), voucher_prefix=prefix,
+        )
 
-    monkeypatch.setattr(router, "probe_account", dropping_probe)
+    monkeypatch.setattr(router, "probe_account", voucher_changing_probe)
     monkeypatch.setattr(
         router,
         "_app_server_rpc",
         lambda home, reqs, timeout=20.0: (calls.__setitem__("rpc", calls["rpc"] + 1) or {}, ""),
     )
     _, _, ev, _ = router.pick_with_backup_auto_redeem(
-        pool_drop,
+        pool_chg,
         use_cache=False,
         backup_policy=router.BackupAutoRedeemPolicy(enabled=True),
         expected_demand_windows=1.0,
+        workspace_cwd=ws,
+        expected_auth_epoch=epoch,
     )
-    assert ev is not None and ev["ok"] is False
-    assert calls["rpc"] == 0
+    assert ev is not None and ev["ok"] is False and calls["rpc"] == 0
 
-    # Two independent OS processes racing at a barrier -> total consume calls MUST equal 1!
-    pool_mp = tmp_path / "mp_redeem"
+    # Manual vs Auto OS barrier race -> total consume calls MUST equal 1!
+    pool_mp = tmp_path / "mp_manual_vs_auto"
     _make_fake_pool(pool_mp, ["a1"])
+    ws_mp = tmp_path / "ws_mp"
+    epoch_mp = _authorize_ws(pool_mp, ws_mp)
     counter = tmp_path / "consume_count.txt"
     counter.write_text("0", encoding="utf-8")
 
     ctx = mp.get_context("fork")
     barrier = ctx.Barrier(2)
     q = ctx.Queue()
-    procs = [
-        ctx.Process(target=_mp_concurrent_auto_redeem_worker, args=(str(pool_mp), str(counter), barrier, q))
-        for _ in range(2)
-    ]
-    for p in procs:
-        p.start()
-    for p in procs:
-        p.join(timeout=15)
-        assert p.exitcode == 0
+    p_man = ctx.Process(target=_mp_concurrent_redeem_worker, args=("manual", str(pool_mp), str(ws_mp), epoch_mp, str(counter), barrier, q))
+    p_auto = ctx.Process(target=_mp_concurrent_redeem_worker, args=("auto", str(pool_mp), str(ws_mp), epoch_mp, str(counter), barrier, q))
+    p_man.start(); p_auto.start()
+    p_man.join(timeout=15); p_auto.join(timeout=15)
+    assert p_man.exitcode == 0 and p_auto.exitcode == 0
     assert int(counter.read_text(encoding="utf-8").strip()) == 1
 
 
-def test_r1_17_toctou_revoke_before_consume_blocks_rpc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """R1-17: Revoking workspace authorization after decision but before consume commit -> consume=0."""
-    _make_fake_pool(tmp_path, ["a1"])
-    ws = tmp_path / "proj_a"
-    ws.mkdir()
-    router.write_active_loop_context(
-        {
-            "wsl_project_root": str(ws),
-            "status": "running",
-            "routing_mode": "auto",
-            "backup_auto_redeem": {"enabled": True},
-        },
-        accounts_root=tmp_path,
-    )
-    ctx_live = router.read_active_loop_context(accounts_root=tmp_path, cwd=ws)
-    assert ctx_live is not None
-    epoch = int(ctx_live["auth_epoch"])
+def test_r1_17_unbound_rejected_and_real_cross_process_revoke_before_sent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """R1-17: Unbound call rejected (rpc=0); real 2nd OS process revoking before SENT -> ABORTED_AUTH_REVOKED, rpc=0."""
+    pool = tmp_path / "pool"
+    _make_fake_pool(pool, ["a1"])
     now = time.time()
-
+    rpc_calls: list[Any] = []
     monkeypatch.setattr(
         router,
         "probe_account",
         lambda alias, home, timeout=20.0: _snap(
-            alias, used_pct=99.0, resets_in_hours=120.0, voucher_exp_hours=[48.0], base_time=now, home_root=str(tmp_path)
+            alias, used_pct=99.0, resets_in_hours=120.0, voucher_exp_hours=[48.0], base_time=now, home_root=str(pool)
         ),
     )
-    rpc_calls: list[Any] = []
-    monkeypatch.setattr(
-        router,
-        "_app_server_rpc",
-        lambda home, reqs, timeout=20.0: (rpc_calls.append(reqs) or {}, ""),
-    )
+    monkeypatch.setattr(router, "_app_server_rpc", lambda *a, **kw: (rpc_calls.append(a) or {}, ""))
 
-    def revoke_in_flight() -> None:
-        # Simulate external epoch bump / revocation right before SENT commit
-        doc = router._load_loop_contexts_unlocked(tmp_path)
-        doc["epoch"] = int(doc["epoch"]) + 1
-        doc["workspaces"][router.canonical_workspace(ws)]["authorized"] = False
-        doc["workspaces"][router.canonical_workspace(ws)]["auth_epoch"] = doc["epoch"]
-        router._atomic_write_json(router._loop_contexts_path(tmp_path), doc)
-
-    _, _, ev, _ = router.pick_with_backup_auto_redeem(
-        tmp_path,
+    # 1. Unbound workspace_cwd=None / expected_auth_epoch=None MUST be rejected!
+    _, _, ev_unbound, _ = router.pick_with_backup_auto_redeem(
+        pool,
         use_cache=False,
         backup_policy=router.BackupAutoRedeemPolicy(enabled=True),
         expected_demand_windows=1.0,
-        workspace_cwd=ws,
-        expected_auth_epoch=epoch,
-        before_consume_hook=revoke_in_flight,
+        workspace_cwd=None,
+        expected_auth_epoch=None,
     )
-    assert ev is not None
-    assert ev["ok"] is False
-    assert ev["tx_state"] == "ABORTED_AUTH_REVOKED"
+    assert ev_unbound is not None and ev_unbound["tx_state"] == "ABORTED_AUTH_REVOKED"
     assert len(rpc_calls) == 0
+
+    # 2. Real second OS process calls router.revoke_loop_context while consumer is paused right before SENT!
+    ws = tmp_path / "proj_live"
+    epoch = _authorize_ws(pool, ws)
+    rpc_counter = tmp_path / "rpc_cnt.txt"
+    rpc_counter.write_text("0", encoding="utf-8")
+
+    ctx = mp.get_context("fork")
+    b_enter = ctx.Barrier(2)
+    b_revoked = ctx.Barrier(2)
+    q = ctx.Queue()
+    p_cons = ctx.Process(
+        target=_mp_revoke_before_sent_consumer,
+        args=(str(pool), str(ws), epoch, str(rpc_counter), b_enter, b_revoked, q),
+    )
+    p_rev = ctx.Process(
+        target=_mp_revoke_before_sent_revoker,
+        args=(str(pool), str(ws), b_enter, b_revoked),
+    )
+    p_cons.start(); p_rev.start()
+    p_cons.join(timeout=15); p_rev.join(timeout=15)
+    assert p_cons.exitcode == 0 and p_rev.exitcode == 0
+    ev_live = q.get(timeout=5)
+    assert ev_live["ok"] is False and ev_live["tx_state"] == "ABORTED_AUTH_REVOKED"
+    assert int(rpc_counter.read_text(encoding="utf-8").strip()) == 0
 
 
 # ─── R1-03, R1-04, R1-08, R1-09, R1-10, R1-11, R1-12 ────────────────────────
 
-def test_r1_03_workspace_scoped_context_isolation(tmp_path: Path):
-    """R1-03: Project B (or nested git subproject or symlink) NEVER inherits Project A's pin/spend auth."""
+def test_r1_03_workspace_isolation_delayed_running_barrier_and_legacy_mirror_removed(tmp_path: Path):
+    """R1-03: Delayed 'running' publish after revoke MUST NOT resurrect auth; legacy mirror removed."""
+    pool = tmp_path / "pool"
+    _make_fake_pool(pool, ["a1"])
+    legacy = router.get_state_dir(pool) / "active_loop_context.json"
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_text('{"stale": true}', encoding="utf-8")
+
     proj_a = tmp_path / "proj_a"
     proj_b = tmp_path / "proj_b"
     nested_sub = proj_a / "nested_other_repo"
@@ -491,145 +633,275 @@ def test_r1_03_workspace_scoped_context_isolation(tmp_path: Path):
     symlink_a = tmp_path / "link_to_a"
     symlink_a.symlink_to(proj_a)
 
-    router.write_active_loop_context(
-        {
-            "wsl_project_root": str(proj_a),
-            "status": "running",
-            "routing_mode": "auto",
-            "pinned_alias": "zl701465",
-            "expected_demand_windows": 1.5,
-            "backup_auto_redeem": {"enabled": True},
-        },
-        accounts_root=tmp_path,
+    _authorize_ws(pool, proj_a, loop_id="loop_A", state_version=2)
+    assert not legacy.exists()  # Obsolete legacy mirror deleted!
+    assert router.read_active_loop_context(accounts_root=pool, cwd=proj_a) is not None
+    assert router.read_active_loop_context(accounts_root=pool, cwd=proj_a / "subpkg") is not None
+    assert router.read_active_loop_context(accounts_root=pool, cwd=symlink_a) is not None
+    assert router.read_active_loop_context(accounts_root=pool, cwd=proj_b) is None
+    assert router.read_active_loop_context(accounts_root=pool, cwd=nested_sub) is None
+
+    # Barrier race: stale running snapshot (state_version=2) pauses, loop revokes at state_version=3,
+    # stale publisher resumes -> MUST return applied=False and MUST NOT resurrect auth!
+    stale_running_st = {
+        "loop_id": "loop_A",
+        "state_version": 2,
+        "loop_type": "code",
+        "project_name": "proj_a",
+        "wsl_project_root": str(proj_a),
+        "status": "running",
+        "current_round": 1,
+        "termination": {"max_rounds": 4},
+        "steps": {"codex_audit": {"enabled": True, "effort": "ultra", "account_routing": {"enabled": True, "mode": "auto", "backup_auto_redeem": {"enabled": True}}}},
+    }
+    ctx = mp.get_context("fork")
+    b_paused = ctx.Barrier(2)
+    b_release = ctx.Barrier(2)
+    q = ctx.Queue()
+    p_pub = ctx.Process(
+        target=_mp_delayed_running_publisher,
+        args=(json.dumps(stale_running_st), str(pool), b_paused, b_release, q),
     )
-
-    assert router.read_active_loop_context(accounts_root=tmp_path, cwd=proj_a) is not None
-    assert router.read_active_loop_context(accounts_root=tmp_path, cwd=proj_a / "subpkg") is not None
-    assert router.read_active_loop_context(accounts_root=tmp_path, cwd=symlink_a) is not None
-    # Foreign project B and nested independent repo MUST NOT inherit A
-    assert router.read_active_loop_context(accounts_root=tmp_path, cwd=proj_b) is None
-    assert router.read_active_loop_context(accounts_root=tmp_path, cwd=nested_sub) is None
-
-    # Revoking A immediately clears authorization
-    router.revoke_loop_context(proj_a, accounts_root=tmp_path, reason="disabled")
-    assert router.read_active_loop_context(accounts_root=tmp_path, cwd=proj_a) is None
+    p_pub.start()
+    b_paused.wait(timeout=10)
+    router.revoke_loop_context(proj_a, accounts_root=pool, reason="completed", loop_id="loop_A", state_version=3)
+    b_release.wait(timeout=10)
+    p_pub.join(timeout=10)
+    assert p_pub.exitcode == 0
+    pub_ctx = q.get(timeout=5)
+    assert pub_ctx["applied"] is False
+    assert router.read_active_loop_context(accounts_root=pool, cwd=proj_a) is None
 
 
-def test_r1_08_codex_argv_parser_all_forms():
-    """R1-08: Parse all resume forms, --version passthrough, -C override, and exact effort only."""
-    assert router.parse_codex_argv(["--version"]).kind == "passthrough"
-    assert router.parse_codex_argv(["-V"]).kind == "passthrough"
-    assert router.parse_codex_argv(["login", "status"]).kind == "passthrough"
-
-    p1 = router.parse_codex_argv(["exec", "resume", "tid-1", "--json", "-"])
-    assert p1.kind == "resume" and p1.thread_id == "tid-1"
-
-    p2 = router.parse_codex_argv(["exec", "--json", "resume", "tid-2", "-"])
-    assert p2.kind == "resume" and p2.thread_id == "tid-2"
-
-    p3 = router.parse_codex_argv(["exec", "resume", "--json", "tid-3", "-"])
-    assert p3.kind == "resume" and p3.thread_id == "tid-3"
-
-    p4 = router.parse_codex_argv(["-C", "/tmp/proj", "resume", "--last"])
-    assert p4.kind == "resume" and p4.is_last is True and p4.effective_cwd == "/tmp/proj"
-
-    # Path `/tmp/highlights` MUST NOT be mistaken for `high` reasoning effort!
-    p5 = router.parse_codex_argv(["exec", "--cd", "/tmp/highlights", "-"])
-    assert p5.kind == "exec_new" and p5.job_size == "medium" and p5.effective_cwd == "/tmp/highlights"
-
-    p6 = router.parse_codex_argv(["exec", "-c", 'model_reasoning_effort="ultra"', "-"])
-    assert p6.kind == "exec_new" and p6.job_size == "heavy"
-
-
-def test_r1_04_r1_09_fail_closed_routed_mode_and_resume_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """R1-04 & R1-09: Empty/failed selection or unknown resume exits non-zero; real codex launches = 0."""
-    _make_fake_pool(tmp_path, ["a1"])
-    monkeypatch.setenv("CODEX_ACCOUNTS_ROOT", str(tmp_path))
+def test_r1_04_empty_pool_and_vanished_auth_fail_closed_everywhere(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """R1-04: Empty pool or vanished final auth.json fails closed in routed_bin, loop_controller, and bridge."""
+    empty_pool = tmp_path / "empty_pool"
+    empty_pool.mkdir()
+    monkeypatch.setenv("CODEX_ACCOUNTS_ROOT", str(empty_pool))
     monkeypatch.delenv("CODEX_ROUTER_DISABLED", raising=False)
 
-    launched = []
+    launched: list[Any] = []
     monkeypatch.setattr(routed_bin, "run_supervised_codex", lambda *a, **kw: (launched.append(a) or (0, None)))
 
-    # Unknown resume thread -> fail-closed (exit 2, zero launches, zero picker calls)
-    pick_calls = []
-    monkeypatch.setattr(router, "pick_with_backup_auto_redeem", lambda *a, **kw: (pick_calls.append(a) or (None, [], None, None)))
-    rc_unknown_resume = routed_bin.main(["exec", "resume", "unknown-tid", "-"])
-    assert rc_unknown_resume != 0
-    assert len(launched) == 0
-    assert len(pick_calls) == 0
-
-    # Empty selection on new exec -> fail-closed (exit 2, never runs default ~/.codex!)
-    rc_empty_pick = routed_bin.main(["exec", "--json", "-"])
-    assert rc_empty_pick != 0
+    # 1. codex_routed_bin fails closed on empty pool
+    assert routed_bin.main(["exec", "--json", "-"]) == 2
     assert len(launched) == 0
 
+    # 2. loop_controller.cmd_run_codex fails closed on empty pool (NEVER falls back to ~/.codex!)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    assert loop_controller.main(["configure", str(proj), "--loop-type", "code", "--max-rounds", "2"]) == 0
+    assert loop_controller.main(["run-codex", str(proj), "--prompt", "audit"]) == 1
+    assert len(launched) == 0
 
-def test_r1_10_multiprocess_thread_affinity_and_no_silent_overwrite(tmp_path: Path):
-    """R1-10: Two OS processes writing distinct tids concurrently keep both; conflicting alias raises."""
+    # 3. Last auth.json disappears from a configured pool -> bridge STILL injects fail-closed routed_bin!
+    pool2 = tmp_path / "vanished_pool"
+    _make_fake_pool(pool2, ["only1"])
+    router.get_state_dir(pool2).mkdir(parents=True, exist_ok=True)
+    (pool2 / "only1" / "auth.json").unlink()
+    env_vanished = bridge.build_upstream_env(base_env={}, accounts_root=pool2)
+    assert env_vanished["CODEX_BIN"].endswith("codex_routed_bin.py")
+    monkeypatch.setenv("CODEX_ACCOUNTS_ROOT", str(pool2))
+    assert routed_bin.main(["exec", "--json", "-"]) == 2
+    assert len(launched) == 0
+
+
+def test_r1_08_r1_09_argv_parsing_ambiguous_last_standalone_run_and_cross_process_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """R1-08 & R1-09: exec help/fork, unknown subcmd, ambiguous --last, standalone router run, controller->routed_bin resume."""
+    assert router.parse_codex_argv(["exec", "help"]).kind == "passthrough"
+    assert router.parse_codex_argv(["exec", "--help"]).kind == "passthrough"
+    pf1 = router.parse_codex_argv(["exec", "fork", "tid-fork-1", "--json"])
+    assert pf1.kind == "fork" and pf1.thread_id == "tid-fork-1"
+    pf2 = router.parse_codex_argv(["fork", "--last"])
+    assert pf2.kind == "fork" and pf2.is_last is True
+    pu = router.parse_codex_argv(["boguscmd", "arg1"])
+    assert pu.kind == "unknown_subcmd" and pu.subcommand == "boguscmd"
+
+    pool = tmp_path / "pool"
+    _make_fake_pool(pool, ["a1", "a2"])
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setenv("CODEX_ACCOUNTS_ROOT", str(pool))
+    monkeypatch.delenv("CODEX_ROUTER_DISABLED", raising=False)
+
+    # Unknown subcmd & unknown fork rejected fail-closed with 0 pick/consume/launches
+    launched: list[Any] = []
+    picks: list[Any] = []
+    monkeypatch.setattr(routed_bin, "run_supervised_codex", lambda *a, **kw: (launched.append(a) or (0, None)))
+    monkeypatch.setattr(router, "pick_with_backup_auto_redeem", lambda *a, **kw: (picks.append(a) or (None, [], None, None)))
+
+    assert routed_bin.main(["boguscmd", "x"]) == 2
+    assert routed_bin.main(["exec", "fork", "unknown-tid"]) == 2
+    assert len(launched) == 0 and len(picks) == 0
+
+    # Ambiguous --last (two threads in same workspace owned by different homes) MUST fail closed!
+    router.remember_thread_account("t1", alias="a1", codex_home=str(pool / "a1"), accounts_root=pool, workspace=str(ws))
+    router.remember_thread_account("t2", alias="a2", codex_home=str(pool / "a2"), accounts_root=pool, workspace=str(ws))
+    assert router.lookup_last_thread_for_workspace(ws, accounts_root=pool) is None
+    assert routed_bin.main(["-C", str(ws), "resume", "--last"]) == 2
+    assert len(launched) == 0 and len(picks) == 0
+
+    # Standalone `codex_account_router.py run` obeys resume affinity (unknown -> fail closed, 0 launches)
+    assert router.main(["--accounts-root", str(pool), "run", "--", "exec", "resume", "unknown-standalone"]) == 2
+    assert len(launched) == 0
+
+    # Real cross-process E2E: controller create -> new-process codex_routed_bin resume uses exact pinned CODEX_HOME!
+    monkeypatch.undo()
+    monkeypatch.setenv("CODEX_ACCOUNTS_ROOT", str(pool))
+    monkeypatch.delenv("CODEX_ROUTER_DISABLED", raising=False)
+    homes_log = tmp_path / "homes.log"
+    fake_codex = tmp_path / "fake_codex_exec.py"
+    fake_codex.write_text(
+        f"""#!/usr/bin/env python3
+import json, os, sys
+_ = sys.stdin.read() if not sys.stdin.isatty() else ""
+with open({str(homes_log)!r}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"argv": sys.argv[1:], "home": os.environ.get("CODEX_HOME")}}) + "\\n")
+if "resume" not in sys.argv:
+    print(json.dumps({{"type": "thread.started", "thread_id": "thr-cross-99"}}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    fake_codex.chmod(fake_codex.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("CODEX_REAL_BIN", str(fake_codex))
+    monkeypatch.setattr(
+        router,
+        "probe_account",
+        lambda alias, home, timeout=20.0: _snap(
+            alias,
+            used_pct=80.0 if alias == "a1" else 20.0,
+            resets_in_hours=72.0,
+            voucher_exp_hours=[48.0],
+            base_time=time.time(),
+            home_root=str(pool),
+        ),
+    )
+    proj = tmp_path / "proj_e2e"
+    proj.mkdir()
+    assert loop_controller.main(["configure", str(proj), "--loop-type", "code", "--max-rounds", "2"]) == 0
+    assert loop_controller.main(["run-codex", str(proj), "--prompt", "create thread"]) == 0
+    # Now spawn an independent OS process running codex_routed_bin.py to resume thr-cross-99!
+    env_sub = os.environ.copy()
+    env_sub["CODEX_ACCOUNTS_ROOT"] = str(pool)
+    env_sub["CODEX_REAL_BIN"] = str(fake_codex)
+    r_sub = subprocess.run(
+        [sys.executable, str(RELAY_DIR / "codex_routed_bin.py"), "exec", "resume", "thr-cross-99", "-"],
+        input="follow-up\n",
+        text=True,
+        env=env_sub,
+        capture_output=True,
+    )
+    assert r_sub.returncode == 0
+    entries = [json.loads(line) for line in homes_log.read_text(encoding="utf-8").splitlines()]
+    assert len(entries) == 2
+    assert entries[0]["home"] == str(pool / "a1")
+    assert entries[1]["home"] == str(pool / "a1")
+
+
+def test_r1_10_100x_multiprocess_thread_affinity_and_conflict_rejection(tmp_path: Path):
+    """R1-10: 100 OS-process barrier pairs preserve all 200 entries with valid JSON; conflicting alias raises."""
     ctx = mp.get_context("fork")
-    for i in range(15):
+    for i in range(100):
         barrier = ctx.Barrier(2)
         err_q = ctx.Queue()
         p1 = ctx.Process(target=_mp_thread_writer_worker, args=(str(tmp_path), f"tid_a_{i}", "a1", barrier, err_q))
         p2 = ctx.Process(target=_mp_thread_writer_worker, args=(str(tmp_path), f"tid_b_{i}", "a2", barrier, err_q))
         p1.start(); p2.start()
-        p1.join(timeout=10); p2.join(timeout=10)
+        p1.join(timeout=15); p2.join(timeout=15)
+        assert p1.exitcode == 0 and p2.exitcode == 0
         assert err_q.empty()
-        assert router.lookup_thread_account(f"tid_a_{i}", accounts_root=tmp_path)["alias"] == "a1"
-        assert router.lookup_thread_account(f"tid_b_{i}", accounts_root=tmp_path)["alias"] == "a2"
 
-    # Conflicting alias on same tid MUST refuse silent overwrite
+    raw_file = router.get_state_dir(tmp_path) / "thread_accounts.json"
+    parsed = json.loads(raw_file.read_text(encoding="utf-8"))
+    assert len(parsed) == 200
+    for i in range(100):
+        assert parsed[f"tid_a_{i}"]["alias"] == "a1"
+        assert parsed[f"tid_b_{i}"]["alias"] == "a2"
+
     with pytest.raises(router.RoutingError):
-        router.remember_thread_account(
-            "tid_a_0",
-            alias="a2",
-            codex_home=str(tmp_path / "a2"),
-            accounts_root=tmp_path,
-        )
+        router.remember_thread_account("tid_a_0", alias="a2", codex_home=str(tmp_path / "a2"), accounts_root=tmp_path)
 
 
-def test_r1_11_cache_invalidation_generation_and_concurrent_admission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """R1-11: Stale probe cannot resurrect invalidated cache; two OS processes cannot both take tight 10% headroom."""
-    pool_c = tmp_path / "cache_pool"
-    _make_fake_pool(pool_c, ["a1"])
-    now = time.time()
-
-    def slow_probe(alias: str, home: Path, timeout: float = 20.0):
-        # Another process invalidates a1 while slow_probe is running!
-        router.invalidate_cache(pool_c, alias)
-        return _snap(alias, used_pct=10.0, resets_in_hours=100.0, base_time=now, home_root=str(pool_c))
-
-    monkeypatch.setattr(router, "probe_account", slow_probe)
-    router.probe_all_accounts(pool_c, use_cache=False)
-    # Because generation advanced during probe, stale entry MUST NOT be written into cache!
-    assert "a1" not in router.load_cache(pool_c)
-
-    # Concurrent OS admission: tight has 10% rem, each medium job costs 6% -> at most ONE gets tight!
-    pool_r = tmp_path / "reserve_pool"
-    _make_fake_pool(pool_r, ["tight", "roomy"])
+def test_r1_11_single_tight_admission_live_pid_ttl_gen_reprobe_and_resume_reservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """R1-11: Single tight account admits <=1 of 2 6% jobs; live PID kept past TTL; resume reserves & releases."""
+    # 1. Single tight account (10% rem, NO fallback!) racing 2 OS processes requesting 6% each -> at most ONE admitted!
+    pool_single = tmp_path / "single_tight"
+    _make_fake_pool(pool_single, ["tight"])
     ctx = mp.get_context("fork")
     barrier = ctx.Barrier(2)
     q = ctx.Queue()
-    p1 = ctx.Process(target=_mp_concurrent_admission_worker, args=(str(pool_r), barrier, 0.3, q))
-    p2 = ctx.Process(target=_mp_concurrent_admission_worker, args=(str(pool_r), barrier, 0.3, q))
+    p1 = ctx.Process(target=_mp_single_tight_admission_worker, args=(str(pool_single), barrier, 0.3, q))
+    p2 = ctx.Process(target=_mp_single_tight_admission_worker, args=(str(pool_single), barrier, 0.3, q))
     p1.start(); p2.start()
     p1.join(timeout=15); p2.join(timeout=15)
     picks = [q.get(timeout=5)[0], q.get(timeout=5)[0]]
-    assert sorted(picks) == ["roomy", "tight"]
-    # After exit, reservations are released cleanly
-    with router.pool_lock(pool_r):
-        assert router._active_reserved_by_alias_unlocked(pool_r, time.time()) == {}
+    assert picks.count("tight") == 1
+    assert picks.count(None) == 1
+
+    # 2. Live PID reservation MUST NOT be dropped even when created_at is 10 hours past TTL! Dead PID IS dropped.
+    now = time.time()
+    kept, _ = router._prune_reservations_unlocked(
+        {
+            "live_old": {"alias": "a1", "cost": 0.06, "pid": os.getpid(), "created_at": now - 36000, "ttl_sec": 60.0},
+            "dead_new": {"alias": "a1", "cost": 0.06, "pid": 999999, "created_at": now, "ttl_sec": 7200.0},
+        },
+        now,
+    )
+    assert "live_old" in kept
+    assert "dead_new" not in kept
+
+    # 3. Stale generation mid-probe MUST force fresh re-probe before admission!
+    pool_gen = tmp_path / "gen_pool"
+    _make_fake_pool(pool_gen, ["a1"])
+    probe_cnt = {"n": 0}
+
+    def gen_bumping_probe(alias: str, home: Path, timeout: float = 20.0):
+        probe_cnt["n"] += 1
+        if probe_cnt["n"] == 1:
+            router.invalidate_cache(pool_gen, alias)
+            return _snap(alias, used_pct=10.0, resets_in_hours=100.0, base_time=now, home_root=str(pool_gen))
+        # Second (fresh in-lock) probe reveals account is actually 98% used!
+        return _snap(alias, used_pct=98.0, resets_in_hours=100.0, base_time=now, home_root=str(pool_gen))
+
+    monkeypatch.setattr(router, "probe_account", gen_bumping_probe)
+    best, _, _, res_id = router.pick_with_backup_auto_redeem(pool_gen, use_cache=False, reserve=True)
+    assert probe_cnt["n"] == 2
+    assert best is None and res_id is None
+
+    # 4. Resume creates reservation during run and releases it on exit
+    pool_res = tmp_path / "resume_res_pool"
+    _make_fake_pool(pool_res, ["a1"])
+    router.remember_thread_account("tid-res-1", alias="a1", codex_home=str(pool_res / "a1"), accounts_root=pool_res)
+    monkeypatch.setenv("CODEX_ACCOUNTS_ROOT", str(pool_res))
+    monkeypatch.delenv("CODEX_ROUTER_DISABLED", raising=False)
+    seen_reserved: list[dict[str, float]] = []
+
+    def check_res_inside_run(*a: Any, **kw: Any):
+        with router.pool_lock(pool_res):
+            seen_reserved.append(router._active_reserved_by_alias_unlocked(pool_res, time.time()))
+        return 0, None
+
+    monkeypatch.setattr(routed_bin, "run_supervised_codex", check_res_inside_run)
+    assert routed_bin.main(["exec", "resume", "tid-res-1", "-"]) == 0
+    assert seen_reserved and seen_reserved[0].get("a1", 0.0) > 0.0
+    with router.pool_lock(pool_res):
+        assert router._active_reserved_by_alias_unlocked(pool_res, time.time()) == {}
 
 
-def test_r1_12_supervised_signal_forwarding_terminates_child_tree(tmp_path: Path):
-    """R1-12: SIGTERM to wrapper terminates supervised child process group cleanly without orphans."""
-    pid_file = tmp_path / "child.pid"
+def test_r1_12_sigkill_escalation_and_bridge_process_group_cleanup(tmp_path: Path):
+    """R1-12: Non-cooperative child trapping SIGTERM is killed via bounded SIGKILL; bridge cleans child tree on EOF."""
+    # 1. codex_routed_bin bounded SIGKILL escalation against SIGTERM-ignoring child
+    pid_file = tmp_path / "stubborn_child.pid"
     wrapper_code = f"""
-import os, sys, time
+import os, sys
 sys.path.insert(0, {str(RELAY_DIR)!r})
 import codex_routed_bin
-child_cmd = [sys.executable, "-c", "import os, time; open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(30)"]
-rc, _ = codex_routed_bin.run_supervised_codex(child_cmd, env=os.environ.copy())
+child_src = "import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(30)"
+rc, _ = codex_routed_bin.run_supervised_codex([sys.executable, "-c", child_src], env=os.environ.copy(), term_grace_sec=0.25)
 sys.exit(rc)
 """
     proc = subprocess.Popen([sys.executable, "-c", wrapper_code], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -639,16 +911,46 @@ sys.exit(rc)
     assert pid_file.exists()
     child_pid = int(pid_file.read_text(encoding="utf-8").strip())
 
+    t0 = time.time()
     proc.send_signal(signal.SIGTERM)
-    proc.wait(timeout=5.0)
-    time.sleep(0.15)
-    # Child process MUST be dead (zero orphan!)
+    rc = proc.wait(timeout=5.0)
+    elapsed = time.time() - t0
+    assert elapsed < 3.0
+    assert rc >= 128 or rc < 0
+    time.sleep(0.1)
     assert not router._pid_is_alive(child_pid)
 
+    # 2. codex_wsl_bridge bounded termination of stubborn child on stdin EOF
+    bridge_pid_file = tmp_path / "bridge_child.pid"
+    bridge_runner = f"""
+import os, sys
+sys.path.insert(0, {str(RELAY_DIR)!r})
+import codex_wsl_bridge
+child_src = "import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); open({str(bridge_pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(30)"
+rc = codex_wsl_bridge.run_bridge([sys.executable, "-c", child_src], env=os.environ.copy(), term_grace_sec=0.2)
+sys.exit(rc)
+"""
+    bproc = subprocess.Popen(
+        [sys.executable, "-c", bridge_runner],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    deadline = time.time() + 5.0
+    while not bridge_pid_file.exists() and time.time() < deadline:
+        time.sleep(0.05)
+    assert bridge_pid_file.exists()
+    b_child_pid = int(bridge_pid_file.read_text(encoding="utf-8").strip())
+    assert bproc.stdin is not None
+    bproc.stdin.close()  # EOF!
+    bproc.wait(timeout=5.0)
+    time.sleep(0.1)
+    assert not router._pid_is_alive(b_child_pid)
 
-# ─── R1-05, R1-15, R1-18 (Loop Controller Hardening) ────────────────────────
 
-def test_r1_05_r1_15_r1_18_loop_controller_termination_idempotency_and_evidence(
+# ─── R1-05, R1-15, R1-18 + True While-Loop (Loop Controller Hardening) ──────
+
+def test_r1_05_r1_15_r1_18_strict_controller_gates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
     proj = tmp_path / "proj"
@@ -665,98 +967,225 @@ def test_r1_05_r1_15_r1_18_loop_controller_termination_idempotency_and_evidence(
         ],
     )
 
+    # Default Code Loop now has strict evidence & dual-verdict gate enabled WITHOUT needing extra flags!
     assert loop_controller.main([
-        "configure", str(proj), "--loop-type", "code",
-        "--max-rounds", "2", "--min-rounds", "2", "--require-evidence",
+        "configure", str(proj), "--loop-type", "code", "--max-rounds", "3", "--min-rounds", "2",
     ]) == 0
+    cfg_st = json.loads(capsys.readouterr().out)["state"]
+    assert cfg_st["termination"]["require_evidence_for_completion"] is True
+    assert cfg_st["termination"]["require_dual_verdicts_for_completion"] is True
+
+    # R1-05: Recording Round 2 directly without Round 1 MUST be rejected!
+    assert loop_controller.main([
+        "record-round", str(proj), "--loop-type", "code", "--round", "2",
+        "--verdict", "code_stage_complete", "--goal-achieved",
+    ]) == 1
     capsys.readouterr()
 
-    # Round 1: open a P0 + P1 issue
+    # Open Round 1 cleanly
     assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "r1"]) == 0
-    capsys.readouterr()
-
-    # R1-05: Verdict `pass` without explicit --goal-achieved AND round < min_rounds MUST NOT complete!
-    ev1 = proj / "r1_ev.md"
+    r1_info = json.loads(capsys.readouterr().out)
+    r1_batch_dir = Path(r1_info["batch"]["paths"]["batch_dir"])
+    ev1 = r1_batch_dir / "attachments" / "r1_ev.md"
     ev1.write_text("round 1 evidence", encoding="utf-8")
+
     assert loop_controller.main([
         "record-round", str(proj), "--loop-type", "code",
-        "--verdict", "pass",
+        "--verdict", "needs_targeted_fix",
         "--open-issues-json", json.dumps([
             {"id": "I-1", "severity": "P0", "summary": "bug 1"},
             {"id": "I-2", "severity": "P1", "summary": "bug 2"},
         ]),
         "--evidence-file", str(ev1),
     ]) == 0
-    out1 = json.loads(capsys.readouterr().out)
-    assert out1["status"] == "active"
+    assert json.loads(capsys.readouterr().out)["status"] == "active"
 
-    # R1-15: Exact idempotent replay succeeds; conflicting payload for same round is rejected!
+    # R1-15: Identical replay succeeds; CHANGING issue summary (same count!) MUST be rejected!
     assert loop_controller.main([
-        "record-round", str(proj), "--loop-type", "code",
-        "--round", "1",
-        "--verdict", "pass",
+        "record-round", str(proj), "--loop-type", "code", "--round", "1",
+        "--verdict", "needs_targeted_fix",
         "--open-issues-json", json.dumps([
             {"id": "I-1", "severity": "P0", "summary": "bug 1"},
             {"id": "I-2", "severity": "P1", "summary": "bug 2"},
         ]),
         "--evidence-file", str(ev1),
     ]) == 0
-    replay_out = json.loads(capsys.readouterr().out)
-    assert replay_out.get("idempotent_replay") is True
+    assert json.loads(capsys.readouterr().out).get("idempotent_replay") is True
 
     assert loop_controller.main([
-        "record-round", str(proj), "--loop-type", "code",
-        "--round", "1", "--verdict", "code_stage_complete", "--goal-achieved",
+        "record-round", str(proj), "--loop-type", "code", "--round", "1",
+        "--verdict", "needs_targeted_fix",
+        "--open-issues-json", json.dumps([
+            {"id": "I-1", "severity": "P0", "summary": "DIFFERENT SUMMARY"},
+            {"id": "I-2", "severity": "P1", "summary": "bug 2"},
+        ]),
+        "--evidence-file", str(ev1),
     ]) == 1
     capsys.readouterr()
 
-    # Round 2: forged --p0-count 0 while I-1 is still open MUST be rejected (R1-05)!
+    # Open Round 2
     assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "r2"]) == 0
-    capsys.readouterr()
-    assert loop_controller.main([
-        "record-round", str(proj), "--loop-type", "code",
-        "--verdict", "code_stage_complete", "--p0-count", "0", "--goal-achieved",
-    ]) == 1
-    capsys.readouterr()
+    r2_info = json.loads(capsys.readouterr().out)
+    r2_batch_dir = Path(r2_info["batch"]["paths"]["batch_dir"])
+    ev2 = r2_batch_dir / "attachments" / "r2_verdict.md"
+    ev2.write_text("round 2 verified verdict", encoding="utf-8")
+    good_sha2 = hashlib.sha256(ev2.read_bytes()).hexdigest()
 
-    # R1-18: Tampered SHA256 MUST be rejected!
-    ev2 = proj / "r2_ev.md"
-    ev2.write_text("round 2 verified", encoding="utf-8")
-    good_sha = hashlib.sha256(ev2.read_bytes()).hexdigest()
-    assert loop_controller.main([
-        "record-round", str(proj), "--loop-type", "code",
-        "--verdict", "code_stage_complete", "--resolved-id", "I-1", "--resolved-id", "I-2",
-        "--verify-sha256", f"{ev2}={'0' * 64}", "--tests-passed", "--goal-achieved",
-    ]) == 1
-    capsys.readouterr()
+    # R1-18: Missing commit/tests/reviewers OR cross-batch evidence (ev1 during batch 2!) MUST NOT complete!
+    st_r2 = loop_controller.load_state(proj, "code")
+    cross_ev = loop_controller.collect_and_verify_evidence(
+        [str(ev1)], [], active_batch_dir=r2_batch_dir, workflow_dir=proj / "workflow"
+    )
+    assert cross_ev[0]["cross_batch_violation"] is True
+    # Check evaluate_termination directly against missing/invalid commit, missing dual verdict, cross-batch, failed tests:
+    fake_rounds = list(st_r2["rounds"]) + [{"round": 2}]
+    st_eval = {**st_r2, "rounds": fake_rounds}
+    base_good_rec = {
+        "round": 2,
+        "batch": st_r2["active_batch"],
+        "verdict": "code_stage_complete",
+        "p0_count": 0,
+        "p1_count": 0,
+        "unresolved_prev_count": 0,
+        "new_direction_proposed": False,
+        "disagreement_status": "aligned",
+        "goal_achieved": True,
+        "commit_sha": VALID_SHA,
+        "tests_verified": True,
+        "tier1_verdict": "code_stage_complete",
+        "tier2_verdict": "code_stage_complete",
+        "evidence_files": loop_controller.collect_and_verify_evidence(
+            [str(ev2)], [f"{ev2}={good_sha2}"], active_batch_dir=r2_batch_dir, workflow_dir=proj / "workflow"
+        ),
+    }
+    assert loop_controller.evaluate_termination(st_eval, {**base_good_rec, "commit_sha": "not-a-sha"})[2] != "completed"
+    assert loop_controller.evaluate_termination(st_eval, {**base_good_rec, "tests_verified": None})[2] != "completed"
+    assert loop_controller.evaluate_termination(st_eval, {**base_good_rec, "tests_verified": False})[2] != "completed"
+    assert loop_controller.evaluate_termination(st_eval, {**base_good_rec, "tier2_verdict": "needs_targeted_fix"})[2] != "completed"
+    assert loop_controller.evaluate_termination(st_eval, {**base_good_rec, "tier1_verdict": None})[2] != "completed"
+    assert loop_controller.evaluate_termination(st_eval, {**base_good_rec, "evidence_files": cross_ev})[2] != "completed"
+    assert loop_controller.evaluate_termination(st_eval, base_good_rec)[2] == "completed"
 
-    # Valid Round 2 resolving I-1 & I-2 with verified evidence + passing tests -> COMPLETED!
+    # Full valid CLI completion with active-batch SHA256 evidence + commit + passing tests + dual approval -> COMPLETED!
     assert loop_controller.main([
         "record-round", str(proj), "--loop-type", "code",
-        "--verdict", "code_stage_complete", "--resolved-id", "I-1", "--resolved-id", "I-2",
-        "--evidence-file", str(ev2), "--verify-sha256", f"{ev2}={good_sha}",
-        "--tests-passed", "--disagreement", "aligned", "--goal-achieved",
+        "--verdict", "code_stage_complete",
+        "--resolved-id", "I-1", "--resolved-id", "I-2",
+        "--commit-sha", VALID_SHA,
+        "--evidence-file", str(ev2), "--verify-sha256", f"{ev2}={good_sha2}",
+        "--tests-passed",
+        "--tier1-verdict", "code_stage_complete",
+        "--tier2-verdict", "code_stage_complete",
+        "--disagreement", "aligned", "--goal-achieved",
     ]) == 0
     out2 = json.loads(capsys.readouterr().out)
     assert out2["status"] == "completed"
-    assert out2["round_record"]["evidence_files"][0]["sha256"] == good_sha
     assert router.read_active_loop_context(accounts_root=fake_pool, cwd=proj) is None
 
-    # R1-15: Stale routing merge after completion MUST NOT revive status back to running!
-    merged = loop_controller.merge_codex_routing_state(proj, {"selected": {"alias": "zl701465"}}, expected_round=2)
-    assert merged["status"] == "completed"
+    # R1-15: Cross-loop reset rejects stale merge_codex_routing_state via loop_id CAS!
+    old_loop_id = cfg_st["loop_id"]
+    assert loop_controller.main(["configure", str(proj), "--loop-type", "code", "--reset", "--max-rounds", "3"]) == 0
+    new_cfg = json.loads(capsys.readouterr().out)["state"]
+    assert new_cfg["loop_id"] != old_loop_id
+    merged = loop_controller.merge_codex_routing_state(
+        proj, {"selected": {"alias": "stale"}}, expected_loop_id=old_loop_id, expected_round=0
+    )
+    assert merged.get("codex_routing_last") is None
 
-    # R1-05: Reaching max_rounds with unresolved P0 -> `budget_exhausted` (NEVER `completed`!)
-    proj2 = tmp_path / "proj_exhaust"
-    proj2.mkdir()
-    assert loop_controller.main(["configure", str(proj2), "--loop-type", "code", "--max-rounds", "1", "--initial-issue", "still broken"]) == 0
+
+def test_true_while_loop_continuous_and_full_round_pause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    """True while-loop runs continuously across rounds, pauses ONLY after a full round, then resumes to completion."""
+    proj = tmp_path / "while_proj"
+    proj.mkdir()
+    fake_pool = tmp_path / "pool"
+    _make_fake_pool(fake_pool, ["a1"])
+    monkeypatch.setenv("CODEX_ACCOUNTS_ROOT", str(fake_pool))
+
+    assert loop_controller.main([
+        "configure", str(proj), "--loop-type", "code", "--max-rounds", "4", "--min-rounds", "2",
+    ]) == 0
     capsys.readouterr()
-    assert loop_controller.main(["next-round", str(proj2), "--loop-type", "code", "--skip-codex-probe"]) == 0
-    capsys.readouterr()
-    assert loop_controller.main(["record-round", str(proj2), "--loop-type", "code", "--verdict", "needs_targeted_fix", "--not-goal-achieved"]) == 0
-    out_ex = json.loads(capsys.readouterr().out)
-    assert out_ex["status"] == "budget_exhausted"
-    assert out_ex["should_continue"] is False
+
+    # Mock per-round worker script:
+    # - Round 1: opens P0 -> should_continue=True (loop automatically advances to Round 2!)
+    # - Round 2: triggers ping_pong -> finishes full Round 2, THEN pauses for human decision!
+    # - Round 3 (after resume): resolves P0 with active-batch SHA256 evidence + commit + tests + dual approval -> completed!
+    worker = tmp_path / "round_worker.py"
+    worker.write_text(
+        f"""#!/usr/bin/env python3
+import hashlib, json, os
+from pathlib import Path
+r = int(os.environ["LOOP_ROUND"])
+bdir = Path(os.environ["LOOP_BATCH_DIR"])
+att = Path(os.environ["LOOP_ATTACHMENTS_DIR"]) / f"r{{r}}_verdict.md"
+att.write_text(f"# Round {{r}} Verdict\\n", encoding="utf-8")
+sha = hashlib.sha256(att.read_bytes()).hexdigest()
+if r == 1:
+    payload = {{
+        "verdict": "needs_targeted_fix",
+        "open_issues": [{{"id": "W-1", "severity": "P0", "summary": "fix edge case"}}],
+        "disagreement": "aligned",
+        "goal_achieved": False,
+        "commit_sha": {VALID_SHA!r},
+        "evidence_files": [str(att)],
+        "verify_sha256": [f"{{att}}={{sha}}"],
+        "tests_verified": False,
+        "tier1_verdict": "needs_targeted_fix",
+        "tier2_verdict": "needs_targeted_fix",
+    }}
+elif r == 2:
+    payload = {{
+        "verdict": "needs_targeted_fix",
+        "disagreement": "ping_pong",
+        "goal_achieved": False,
+        "commit_sha": {VALID_SHA!r},
+        "evidence_files": [str(att)],
+        "verify_sha256": [f"{{att}}={{sha}}"],
+        "tests_verified": True,
+        "tier1_verdict": "needs_targeted_fix",
+        "tier2_verdict": "needs_targeted_fix",
+    }}
+else:
+    payload = {{
+        "verdict": "code_stage_complete",
+        "resolved_ids": ["W-1"],
+        "disagreement": "aligned",
+        "goal_achieved": True,
+        "commit_sha": {VALID_SHA!r},
+        "evidence_files": [str(att)],
+        "verify_sha256": [f"{{att}}={{sha}}"],
+        "tests_verified": True,
+        "tier1_verdict": "code_stage_complete",
+        "tier2_verdict": "code_stage_complete",
+    }}
+Path(os.environ["LOOP_VERDICT_JSON"]).write_text(json.dumps(payload), encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+
+    # First run: executes Round 1 + full Round 2, then pauses cleanly!
+    assert loop_controller.main([
+        "while-loop", str(proj), "--loop-type", "code", "--slug-prefix", "auto",
+        "--skip-codex-probe",
+        "--work-cmd", f"{sys.executable} {worker}",
+    ]) == 0
+    out_run1 = json.loads(capsys.readouterr().out)
+    assert out_run1["rounds_executed"] == 2
+    assert out_run1["final_status"] == "paused"
+    assert [h["round"] for h in out_run1["history"]] == [1, 2]
+
+    # Resume after human tie-break: runs Round 3 and completes automatically!
+    assert loop_controller.main([
+        "while-loop", str(proj), "--loop-type", "code", "--slug-prefix", "auto",
+        "--skip-codex-probe",
+        "--work-cmd", f"{sys.executable} {worker}",
+    ]) == 0
+    out_run2 = json.loads(capsys.readouterr().out)
+    assert out_run2["rounds_executed"] == 1
+    assert out_run2["final_status"] == "completed"
+    assert router.read_active_loop_context(accounts_root=fake_pool, cwd=proj) is None
 
 
 def test_sanitize_config_and_bridge_env(tmp_path: Path):

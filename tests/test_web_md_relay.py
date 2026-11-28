@@ -884,9 +884,12 @@ def test_loop_controller_code_and_paper_modes(tmp_path: Path, capsys: pytest.Cap
     assert rec3_pp["should_continue"] is False
     assert rec3_pp["status"] == "paused"
 
-    # Round 4 satisfies all 4 convergence criteria -> MUST complete!
+    # Round 4 satisfies all 4 convergence criteria + strict default evidence/dual-verdict gate -> MUST complete!
     assert loop_controller.main(["next-round", str(code_proj), "--loop-type", "code", "--slug", "m941_done"]) == 0
-    capsys.readouterr()
+    r4_out = json.loads(capsys.readouterr().out)
+    ev4 = Path(r4_out["batch"]["paths"]["attachments_dir"]) / "r4_verdict.md"
+    ev4.write_text("# Round 4 Approved\n", encoding="utf-8")
+    ev4_sha = hashlib.sha256(ev4.read_bytes()).hexdigest()
     assert (
         loop_controller.main(
             [
@@ -898,6 +901,17 @@ def test_loop_controller_code_and_paper_modes(tmp_path: Path, capsys: pytest.Cap
                 "code_stage_complete",
                 "--p0-count",
                 "0",
+                "--commit-sha",
+                "42fc7b5a1b2c3d4e",
+                "--evidence-file",
+                str(ev4),
+                "--verify-sha256",
+                f"{ev4}={ev4_sha}",
+                "--tests-passed",
+                "--tier1-verdict",
+                "code_stage_complete",
+                "--tier2-verdict",
+                "code_stage_complete",
                 "--disagreement",
                 "aligned",
                 "--goal-achieved",

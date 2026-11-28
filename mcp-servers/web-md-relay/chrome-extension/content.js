@@ -245,10 +245,23 @@
     const btn = findModelSelectorButton(site);
     if (!btn) return null;
     const txt = (btn.innerText || "").trim().replace(/\s+/g, " ");
-    if (txt) return txt;
     const lbl = (btn.getAttribute("aria-label") || "").trim();
-    const m = lbl.match(/[“"]([^”"]+)[”"]/);
-    return m ? m[1] : lbl || null;
+    const quoted = lbl.match(/[“"]([^”"]+)[”"]/);
+    const ariaModel = quoted ? quoted[1].trim() : "";
+
+    if (site === "chatgpt") {
+      // On 2026 ChatGPT UI, the switcher button text can show only the effort pill (e.g. "中"/"高")
+      // while aria-label holds the real model name (e.g. '选择 ChatGPT 模型，当前为 “6 Pro”').
+      const isEffortOnly = /^(低|中|高|最高|极高|标准|light|medium|high|max|extended|standard)$/i.test(txt);
+      if (ariaModel && (!txt || isEffortOnly)) {
+        return txt ? `${ariaModel} (${txt})` : ariaModel;
+      }
+      if (ariaModel && txt && !txt.toLowerCase().includes(ariaModel.toLowerCase())) {
+        return `${ariaModel} ${txt}`;
+      }
+    }
+    if (txt) return txt;
+    return ariaModel || lbl || null;
   }
 
   function collectVisibleOverlayControls() {
@@ -365,8 +378,32 @@
         el.dispatchEvent(new Event("change", { bubbles: true }));
         return true;
       }
-      // ARIA slider: send End key to jump to max
-      el.dispatchEvent(new KeyboardEvent("keydown", { key: "End", code: "End", bubbles: true, cancelable: true }));
+      // Radix / ARIA role="slider": focus first, send End + repeated ArrowRight, and click right track edge
+      try { el.focus(); } catch (_e) {}
+      const fireKey = (key, code, keyCode) => {
+        el.dispatchEvent(new KeyboardEvent("keydown", { key, code, keyCode, which: keyCode, bubbles: true, cancelable: true }));
+        el.dispatchEvent(new KeyboardEvent("keyup", { key, code, keyCode, which: keyCode, bubbles: true, cancelable: true }));
+      };
+      fireKey("End", "End", 35);
+      for (let step = 0; step < 6; step++) {
+        const cur = el.getAttribute("aria-valuenow");
+        const mx = el.getAttribute("aria-valuemax");
+        if (cur !== null && mx !== null && Number(cur) >= Number(mx)) break;
+        fireKey("ArrowRight", "ArrowRight", 39);
+      }
+      const curAfterKey = el.getAttribute("aria-valuenow");
+      const mxAfterKey = el.getAttribute("aria-valuemax");
+      if (curAfterKey === null || mxAfterKey === null || Number(curAfterKey) < Number(mxAfterKey)) {
+        const track = el.closest('[data-orientation="horizontal"], [role="group"]') || el.parentElement || el;
+        const rect = track.getBoundingClientRect();
+        if (rect.width > 4 && rect.height > 2) {
+          const clientX = Math.max(rect.left + 1, rect.right - 2);
+          const clientY = rect.top + rect.height / 2;
+          for (const evType of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) {
+            track.dispatchEvent(new MouseEvent(evType, { bubbles: true, cancelable: true, clientX, clientY }));
+          }
+        }
+      }
       return true;
     } catch (_e) {
       return false;
