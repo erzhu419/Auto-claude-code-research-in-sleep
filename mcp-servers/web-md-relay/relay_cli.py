@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""Command-line interface for Web Markdown Relay.
+
+Works from WSL2 bash, Windows PowerShell, Codex CLI, Antigravity terminal, or scripts.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import client_lib  # noqa: E402
+
+
+def _print(obj: object) -> None:
+    print(json.dumps(obj, ensure_ascii=False, indent=2))
+
+
+def cmd_start_daemon(_args: argparse.Namespace) -> int:
+    ok = client_lib.ensure_daemon_running()
+    if not ok:
+        print(f"Failed to start daemon; check {client_lib.LOG_FILE}", file=sys.stderr)
+        return 1
+    _print(client_lib.api_request("GET", "/api/status", auto_start=False))
+    return 0
+
+
+def cmd_stop_daemon(_args: argparse.Namespace) -> int:
+    if not client_lib.daemon_healthy():
+        print("Daemon is not running.")
+        return 0
+    _print(client_lib.api_request("POST", "/api/shutdown", payload={}, auto_start=False))
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    _print(
+        client_lib.api_request(
+            "GET", "/api/status", query={"refresh": "0" if args.no_refresh else "1"}
+        )
+    )
+    return 0
+
+
+def cmd_tabs(_args: argparse.Namespace) -> int:
+    _print(client_lib.api_request("GET", "/api/tabs"))
+    return 0
+
+
+def cmd_bind(args: argparse.Namespace) -> int:
+    payload = {
+        "alias": args.alias,
+        "tab_id": args.tab_id,
+        "thread_url": args.thread_url,
+        "site": args.site,
+        "remove": args.remove,
+    }
+    payload = {k: v for k, v in payload.items() if v is not None and v is not False}
+    _print(client_lib.api_request("POST", "/api/bind", payload=payload))
+    return 0
+
+
+def _wait_loop(job: dict, wait_all: bool) -> int:
+    job_id = job["job_id"]
+    if not wait_all or job.get("done"):
+        _print(job)
+        return 0 if job.get("state") in {"done", "queued", "dispatching", "sending", "generating", "waiting_human"} else 1
+    last_state = None
+    while not job.get("done"):
+        st = job.get("state")
+        if st != last_state:
+            sys.stderr.write(
+                f"[web-md-relay] job={job_id} state={st} elapsed={job.get('elapsed_sec')}s "
+                f"chars={job.get('current_chars', 0)} detail={job.get('phase_detail', '')}\n"
+            )
+            if st == "waiting_human":
+                sys.stderr.write(
+                    f"[web-md-relay] ACTION NEEDED in Chrome: {job.get('waiting_reason')}\n"
+                )
+            sys.stderr.flush()
+            last_state = st
+        job = client_lib.api_request(
+            "GET", f"/api/jobs/{job_id}", query={"wait_seconds": 20}, timeout=35.0
+        )
+        if job.get("state") == "waiting_human" and not job.get("done"):
+            time.sleep(3.0)
+    _print(job)
+    return 0 if job.get("state") == "done" else 1
+
+
+def cmd_send(args: argparse.Namespace) -> int:
+    prompt = args.prompt or ""
+    if args.prompt_file:
+        prompt = Path(args.prompt_file).read_text(encoding="utf-8")
+    payload = {
+        "output_md": str(Path(args.output_md).expanduser().resolve()),
+        "md_files": [str(Path(f).expanduser().resolve()) for f in (args.md_file or [])],
+        "prompt": prompt,
+        "alias": args.alias,
+        "thread_url": args.thread_url,
+        "tab_id": args.tab_id,
+        "site": args.site,
+        "open_new_tab": args.open_new_tab,
+        "mode": args.mode,
+        "timeout_sec": args.timeout_sec,
+        "stable_sec": args.stable_sec,
+        "include_frontmatter": args.frontmatter,
+        "download_attachments": args.download_attachments,
+        "attachments_dir": str(Path(args.attachments_dir).expanduser().resolve()) if args.attachments_dir else None,
+        "wait_seconds": 0 if args.wait else args.wait_seconds,
+    }
+    payload = {k: v for k, v in payload.items() if v is not None}
+    job = client_lib.api_request("POST", "/api/send", payload=payload, timeout=45.0)
+    return _wait_loop(job, wait_all=args.wait)
+
+
+def cmd_read_last(args: argparse.Namespace) -> int:
+    payload = {
+        "output_md": str(Path(args.output_md).expanduser().resolve()),
+        "alias": args.alias,
+        "thread_url": args.thread_url,
+        "tab_id": args.tab_id,
+        "site": args.site,
+        "include_frontmatter": args.frontmatter,
+        "download_attachments": args.download_attachments,
+        "attachments_dir": str(Path(args.attachments_dir).expanduser().resolve()) if args.attachments_dir else None,
+        "wait_seconds": 30 if args.download_attachments else 20,
+    }
+    payload = {k: v for k, v in payload.items() if v is not None}
+    job = client_lib.api_request("POST", "/api/read_last", payload=payload, timeout=90.0 if args.download_attachments else 35.0)
+    _print(job)
+    return 0 if job.get("state") == "done" else 1
+
+
+def cmd_poll(args: argparse.Namespace) -> int:
+    job = client_lib.api_request(
+        "GET",
+        f"/api/jobs/{args.job_id}",
+        query={"wait_seconds": args.wait_seconds},
+        timeout=args.wait_seconds + 15.0,
+    )
+    return _wait_loop(job, wait_all=args.wait)
+
+
+def cmd_probe(args: argparse.Namespace) -> int:
+    payload = {
+        "alias": args.alias,
+        "thread_url": args.thread_url,
+        "tab_id": args.tab_id,
+        "site": args.site,
+    }
+    payload = {k: v for k, v in payload.items() if v is not None}
+    _print(client_lib.api_request("POST", "/api/probe", payload=payload, timeout=25.0))
+    return 0
+
+
+def cmd_cancel(args: argparse.Namespace) -> int:
+    _print(client_lib.api_request("POST", f"/api/jobs/{args.job_id}/cancel", payload={}))
+    return 0
+
+
+def cmd_new_thread(args: argparse.Namespace) -> int:
+    payload = {
+        "site": args.site,
+        "project_name": args.project,
+        "task_type": args.task_type,
+        "alias": args.alias,
+        "model": args.model,
+        "effort": args.effort,
+        "open_url": args.open_url,
+        "force_bind": args.force_bind,
+    }
+    payload = {k: v for k, v in payload.items() if v is not None and v is not False}
+    _print(client_lib.api_request("POST", "/api/new_thread", payload=payload, timeout=55.0))
+    return 0
+
+
+def cmd_select_model(args: argparse.Namespace) -> int:
+    payload = {
+        "alias": args.alias,
+        "tab_id": args.tab_id,
+        "site": args.site,
+        "model": args.model,
+        "effort": args.effort,
+    }
+    payload = {k: v for k, v in payload.items() if v is not None}
+    _print(client_lib.api_request("POST", "/api/select_model", payload=payload, timeout=30.0))
+    return 0
+
+
+def cmd_rollover(args: argparse.Namespace) -> int:
+    payload = {
+        "alias": args.alias,
+        "expected_model": args.expected_model,
+        "open_url": args.open_url,
+        "site": args.site,
+        "force_bind": args.force_bind,
+        "reason": args.reason,
+    }
+    payload = {k: v for k, v in payload.items() if v is not None and v is not False}
+    _print(client_lib.api_request("POST", "/api/rollover", payload=payload, timeout=45.0))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="relay_cli.py", description="Web Markdown Relay CLI")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp = sub.add_parser("start-daemon", help="Ensure the local relay daemon is running")
+    sp.set_defaults(func=cmd_start_daemon)
+
+    sp = sub.add_parser("stop-daemon", help="Stop the local relay daemon")
+    sp.set_defaults(func=cmd_stop_daemon)
+
+    sp = sub.add_parser("status", help="Show daemon, extension, bindings, and job status")
+    sp.add_argument("--no-refresh", action="store_true")
+    sp.set_defaults(func=cmd_status)
+
+    sp = sub.add_parser("tabs", help="List open ChatGPT and Gemini Chrome tabs")
+    sp.set_defaults(func=cmd_tabs)
+
+    sp = sub.add_parser("bind", help="Bind or remove a project alias for a tab/URL")
+    sp.add_argument("alias")
+    sp.add_argument("--tab-id", type=int)
+    sp.add_argument("--thread-url")
+    sp.add_argument("--site", choices=["chatgpt", "gemini"])
+    sp.add_argument("--remove", action="store_true")
+    sp.set_defaults(func=cmd_bind)
+
+    sp = sub.add_parser("send", help="Send .md files / prompt to a background web tab")
+    sp.add_argument("--output-md", "-o", required=True, help="Output .md path for the reply")
+    sp.add_argument("--md-file", "-f", action="append", help="Input .md/.txt/.pdf file (repeatable)")
+    sp.add_argument("--prompt", "-p", default="", help="Prompt text")
+    sp.add_argument("--prompt-file", help="Read prompt text from file")
+    sp.add_argument("--alias", "-a", help="Bound tab alias")
+    sp.add_argument("--thread-url", help="Target conversation URL")
+    sp.add_argument("--tab-id", type=int, help="Target Chrome tab_id")
+    sp.add_argument("--site", choices=["chatgpt", "gemini"])
+    sp.add_argument("--open-new-tab", action="store_true")
+    sp.add_argument("--mode", choices=["auto", "attach", "inline"], default="auto")
+    sp.add_argument("--timeout-sec", type=float, default=1800)
+    sp.add_argument("--stable-sec", type=float, default=6.0)
+    sp.add_argument("--frontmatter", action="store_true")
+    sp.add_argument("--download-attachments", action="store_true", help="Auto-download output files generated by web model")
+    sp.add_argument("--attachments-dir", help="Target directory for downloaded attachments")
+    sp.add_argument("--wait-seconds", type=float, default=0.0)
+    sp.add_argument("--wait", "-w", action="store_true", help="Block until completion")
+    sp.set_defaults(func=cmd_send)
+
+    sp = sub.add_parser("read-last", help="Extract the latest reply from an open tab to .md")
+    sp.add_argument("--output-md", "-o", required=True)
+    sp.add_argument("--alias", "-a")
+    sp.add_argument("--thread-url")
+    sp.add_argument("--tab-id", type=int)
+    sp.add_argument("--site", choices=["chatgpt", "gemini"])
+    sp.add_argument("--frontmatter", action="store_true")
+    sp.add_argument("--download-attachments", action="store_true", help="Also download output attachments from latest reply")
+    sp.add_argument("--attachments-dir", help="Target directory for downloaded attachments")
+    sp.set_defaults(func=cmd_read_last)
+
+    sp = sub.add_parser("poll", help="Poll job status")
+    sp.add_argument("job_id")
+    sp.add_argument("--wait-seconds", type=float, default=20.0)
+    sp.add_argument("--wait", "-w", action="store_true", help="Block until completion")
+    sp.set_defaults(func=cmd_poll)
+
+    sp = sub.add_parser("probe", help="Inspect structural DOM selectors on a target tab")
+    sp.add_argument("--alias", "-a")
+    sp.add_argument("--thread-url")
+    sp.add_argument("--tab-id", type=int)
+    sp.add_argument("--site", choices=["chatgpt", "gemini"])
+    sp.set_defaults(func=cmd_probe)
+
+    sp = sub.add_parser("cancel", help="Cancel a job")
+    sp.add_argument("job_id")
+    sp.set_defaults(func=cmd_cancel)
+
+    sp = sub.add_parser("new-thread", help="Open background ChatGPT/Gemini tab, select model+effort, bind as <project>-<code|paper>-<gpt|gemini>")
+    sp.add_argument("--site", choices=["chatgpt", "gemini"], required=True)
+    sp.add_argument("--project", help="Project name or path (auto-builds <project>-<code|paper>-<gpt|gemini> alias)")
+    sp.add_argument("--task-type", choices=["code", "paper"], help="Distinguish code vs paper task alias")
+    sp.add_argument("--alias", help="Explicit alias override")
+    sp.add_argument("--model", help="Target model (defaults: Neon on Gemini, 6 Pro on ChatGPT)")
+    sp.add_argument("--effort", help="Target effort (default: max)")
+    sp.add_argument("--open-url", help="Optional explicit URL (e.g. ChatGPT Project /project URL)")
+    sp.add_argument("--force-bind", action="store_true")
+    sp.set_defaults(func=cmd_new_thread)
+
+    sp = sub.add_parser("select-model", help="Select model & effort inside an already-open tab")
+    sp.add_argument("--alias", "-a")
+    sp.add_argument("--tab-id", type=int)
+    sp.add_argument("--site", choices=["chatgpt", "gemini"])
+    sp.add_argument("--model")
+    sp.add_argument("--effort")
+    sp.set_defaults(func=cmd_select_model)
+
+    sp = sub.add_parser("rollover", help="Open a background new thread in the same Project and rebind alias")
+    sp.add_argument("alias")
+    sp.add_argument("--expected-model", help="Require matching model label (e.g. '6 Pro') before auto-rebinding")
+    sp.add_argument("--open-url", help="Explicit new-chat URL (defaults to same ChatGPT Project or site home)")
+    sp.add_argument("--site", choices=["chatgpt", "gemini"])
+    sp.add_argument("--force-bind", action="store_true")
+    sp.add_argument("--reason", default="thread_limit_reached")
+    sp.set_defaults(func=cmd_rollover)
+
+    args = p.parse_args(argv)
+    try:
+        return args.func(args)
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

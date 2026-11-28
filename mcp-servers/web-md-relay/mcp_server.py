@@ -1,0 +1,432 @@
+#!/usr/bin/env python3
+"""Stdio MCP server for Web Markdown Relay (ChatGPT Web / Gemini Web).
+
+Usable simultaneously by Antigravity App, Codex CLI, and Claude Code.
+All calls route through the shared local daemon (127.0.0.1:18765) which talks
+to the non-intrusive Chrome extension running in background tabs.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import traceback
+from pathlib import Path
+from typing import Any
+
+# Ensure sibling client_lib is importable regardless of cwd
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import client_lib  # noqa: E402
+
+SERVER_NAME = "web-md-relay"
+SERVER_VERSION = "1.0.0"
+PROTOCOL_VERSION = "2024-11-05"
+
+TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "web_relay_status",
+        "description": (
+            "Check Web MD Relay daemon status, whether the Chrome extension is connected, "
+            "saved project-to-tab aliases, and active/recent relay jobs."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "refresh": {
+                    "type": "boolean",
+                    "description": "Refresh open browser tabs before reporting (default true).",
+                }
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "web_relay_list_tabs",
+        "description": (
+            "List all currently open ChatGPT (chatgpt.com) and Gemini (gemini.google.com) "
+            "tabs in Chrome along with saved aliases, so you can target a specific project thread "
+            "without disturbing the user's active browser window."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "web_relay_bind_tab",
+        "description": (
+            "Bind a friendly project alias (e.g. 'hegel-gpt6', 'thesis-gemini') to an open "
+            "ChatGPT/Gemini tab or conversation URL so future sends reuse that exact thread "
+            "(keeping the user's chosen model and thinking intensity)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "alias": {"type": "string", "description": "Short alias name for this project thread."},
+                "tab_id": {"type": "integer", "description": "Chrome tab_id from web_relay_list_tabs."},
+                "thread_url": {"type": "string", "description": "Conversation URL (chatgpt.com/c/... or gemini.google.com/app/...)."},
+                "site": {"type": "string", "enum": ["chatgpt", "gemini"]},
+                "remove": {"type": "boolean", "description": "If true, remove the alias binding."},
+            },
+            "required": ["alias"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "web_relay_send",
+        "description": (
+            "Send local Markdown report file(s) and/or a prompt to a background ChatGPT Web or "
+            "Gemini Web tab without stealing window focus or clipboard, and save the full "
+            "Markdown reply (preserving LaTeX math, tables, code fences) to output_md. "
+            "Async-safe for 20-30 minute Pro/Deep-Think runs: returns job_id immediately "
+            "(or after optional short wait_seconds), then use web_relay_poll until done=true."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "output_md": {
+                    "type": "string",
+                    "description": "Absolute path (.md) where the web model's Markdown response will be saved.",
+                },
+                "md_files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Absolute paths to local .md/.txt/.json/.pdf files to attach (or inline).",
+                },
+                "prompt": {
+                    "type": "string",
+                    "description": "Instruction prompt sent alongside md_files (or standalone).",
+                },
+                "alias": {
+                    "type": "string",
+                    "description": "Bound project thread alias (recommended; keeps user's chosen model/effort).",
+                },
+                "thread_url": {
+                    "type": "string",
+                    "description": "Target conversation URL if not using an alias.",
+                },
+                "tab_id": {
+                    "type": "integer",
+                    "description": "Specific Chrome tab_id from web_relay_list_tabs.",
+                },
+                "site": {
+                    "type": "string",
+                    "enum": ["chatgpt", "gemini"],
+                    "description": "Target site when selecting an open tab by site or opening a background tab.",
+                },
+                "open_new_tab": {
+                    "type": "boolean",
+                    "description": "If true and no matching tab is open, open a new background tab (active=false).",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["auto", "attach", "inline"],
+                    "description": "'attach' uploads md_files natively, 'inline' embeds text into prompt, 'auto' (default) attaches and falls back to inline only if upload UI is unavailable.",
+                },
+                "timeout_sec": {
+                    "type": "number",
+                    "description": "Max wait seconds for web generation (default 1800 = 30 min).",
+                },
+                "stable_sec": {
+                    "type": "number",
+                    "description": "Seconds output must stay unchanged after stop button disappears (default 6).",
+                },
+                "include_frontmatter": {
+                    "type": "boolean",
+                    "description": "If true, prepend YAML metadata header to output_md (default false; sidecar .meta.json is always written).",
+                },
+                "download_attachments": {
+                    "type": "boolean",
+                    "description": "If true, automatically download any output files/cards generated by the web model (e.g. .md/.json/.zip from ChatGPT Pro) into attachments_dir (default <output_md_dir>/attachments) without opening popups.",
+                },
+                "attachments_dir": {
+                    "type": "string",
+                    "description": "Optional absolute directory to store downloaded output attachments (defaults to <output_md_parent>/attachments).",
+                },
+                "wait_seconds": {
+                    "type": "number",
+                    "description": "Optional short initial wait (0-30s, default 0 for immediate async job_id).",
+                },
+            },
+            "required": ["output_md"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "web_relay_poll",
+        "description": (
+            "Poll an active web_relay_send / web_relay_read_last job. Supports long-polling up to "
+            "30 seconds via wait_seconds so you don't busy-spin. If state='waiting_human', alert "
+            "the user to resolve login/verification in Chrome and then continue polling."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string", "description": "Job ID returned by web_relay_send or web_relay_read_last."},
+                "wait_seconds": {
+                    "type": "number",
+                    "description": "Long-poll duration in seconds (0-30, default 20).",
+                },
+            },
+            "required": ["job_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "web_relay_read_last",
+        "description": (
+            "Extract the latest assistant reply from an already-open ChatGPT/Gemini tab directly "
+            "to output_md without sending a new message. Great for verifying selectors or pulling "
+            "a reply from a manual web chat."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "output_md": {"type": "string", "description": "Absolute .md path to save the extracted reply."},
+                "alias": {"type": "string"},
+                "thread_url": {"type": "string"},
+                "tab_id": {"type": "integer"},
+                "site": {"type": "string", "enum": ["chatgpt", "gemini"]},
+                "include_frontmatter": {"type": "boolean"},
+                "download_attachments": {
+                    "type": "boolean",
+                    "description": "If true, also download generated output attachment cards from the latest reply into attachments_dir.",
+                },
+                "attachments_dir": {"type": "string"},
+                "wait_seconds": {"type": "number", "description": "Seconds to wait for extraction (default 15; use 30 when download_attachments=true)."},
+            },
+            "required": ["output_md"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "web_relay_cancel",
+        "description": "Cancel a queued or running relay job cleanly.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string"},
+            },
+            "required": ["job_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "web_relay_new_thread",
+        "description": (
+            "Silently open a brand-new background ChatGPT or Gemini conversation tab (never "
+            "stealing focus), automatically select the requested model and reasoning effort "
+            "(defaults: Gemini='Neon'+'max', ChatGPT='6 Pro'+'max'), and bind it to the "
+            "standardized project+task alias '<project>-code-gpt' or '<project>-paper-gemini'."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "site": {"type": "string", "enum": ["chatgpt", "gemini"], "description": "Target web site."},
+                "project_name": {"type": "string", "description": "Antigravity project name or workspace path; auto-generates alias '<project>-<code|paper>-<gpt|gemini>'."},
+                "task_type": {"type": "string", "enum": ["code", "paper"], "description": "Distinguish code vs paper thread under the same project (produces '-code-gpt' or '-paper-gemini')."},
+                "alias": {"type": "string", "description": "Optional explicit alias override."},
+                "model": {"type": "string", "description": "Model to select (defaults: 'Neon' on Gemini, '6 Pro' on ChatGPT)."},
+                "effort": {"type": "string", "description": "Reasoning effort to select (default 'max' for highest intensity)."},
+                "open_url": {"type": "string", "description": "Optional URL (e.g. ChatGPT Project '/g/g-p-.../project' or 'https://gemini.google.com/app')."},
+                "force_bind": {"type": "boolean"},
+            },
+            "required": ["site"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "web_relay_rollover",
+        "description": (
+            "Handle ChatGPT/Gemini conversation length limits cleanly: silently opens a fresh "
+            "background tab inside the SAME ChatGPT Project (/g/g-p-.../project) or Gemini workspace "
+            "(never stealing window focus), verifies the active model label matches expected_model, "
+            "archives the maxed-out thread URL into bindings[alias].previous_threads, and rebinds "
+            "the alias ready for a rollover carryover .md handoff. If the model does not match "
+            "(e.g. defaulted to 6.2 instead of 6 Pro), returns needs_model_switch=true without "
+            "overwriting the alias so the user can switch model once."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "alias": {"type": "string", "description": "Bound project thread alias to roll over (e.g. 'hegel')."},
+                "expected_model": {"type": "string", "description": "Optional expected model label (e.g. '6 Pro'); defaults to the previous thread's recorded model_label."},
+                "open_url": {"type": "string", "description": "Optional explicit new-chat URL; defaults to the same ChatGPT Project /project URL or site home."},
+                "site": {"type": "string", "enum": ["chatgpt", "gemini"]},
+                "force_bind": {"type": "boolean", "description": "If true, rebind even when detected model differs from expected_model."},
+                "reason": {"type": "string", "description": "Archive note for the retired thread (default 'thread_limit_reached')."},
+            },
+            "required": ["alias"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+
+def _configure_stdio() -> None:
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+
+
+def _send(msg: dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(msg, ensure_ascii=False, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
+def _tool_ok(data: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}],
+        "structuredContent": data,
+        "isError": False,
+    }
+
+
+def _tool_err(message: str) -> dict[str, Any]:
+    return {
+        "content": [{"type": "text", "text": message}],
+        "isError": True,
+    }
+
+
+def handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    try:
+        if name == "web_relay_status":
+            refresh = "1" if args.get("refresh", True) else "0"
+            return _tool_ok(client_lib.api_request("GET", "/api/status", query={"refresh": refresh}))
+
+        if name == "web_relay_list_tabs":
+            return _tool_ok(client_lib.api_request("GET", "/api/tabs"))
+
+        if name == "web_relay_bind_tab":
+            return _tool_ok(client_lib.api_request("POST", "/api/bind", payload=args))
+
+        if name == "web_relay_send":
+            wait_sec = float(args.get("wait_seconds", 0.0) or 0.0)
+            return _tool_ok(
+                client_lib.api_request(
+                    "POST", "/api/send", payload=args, timeout=max(40.0, wait_sec + 15.0)
+                )
+            )
+
+        if name == "web_relay_poll":
+            job_id = str(args.get("job_id") or "").strip()
+            if not job_id:
+                return _tool_err("job_id is required")
+            wait_sec = float(args.get("wait_seconds", 20.0) or 0.0)
+            wait_sec = max(0.0, min(wait_sec, 30.0))
+            return _tool_ok(
+                client_lib.api_request(
+                    "GET",
+                    f"/api/jobs/{job_id}",
+                    query={"wait_seconds": wait_sec},
+                    timeout=wait_sec + 15.0,
+                )
+            )
+
+        if name == "web_relay_read_last":
+            payload = dict(args)
+            wait_sec = float(payload.setdefault("wait_seconds", 15.0) or 15.0)
+            return _tool_ok(
+                client_lib.api_request(
+                    "POST", "/api/read_last", payload=payload, timeout=max(30.0, wait_sec + 15.0)
+                )
+            )
+
+        if name == "web_relay_cancel":
+            job_id = str(args.get("job_id") or "").strip()
+            if not job_id:
+                return _tool_err("job_id is required")
+            return _tool_ok(client_lib.api_request("POST", f"/api/jobs/{job_id}/cancel", payload={}))
+
+        if name == "web_relay_new_thread":
+            return _tool_ok(client_lib.api_request("POST", "/api/new_thread", payload=args, timeout=55.0))
+
+        if name == "web_relay_rollover":
+            alias = str(args.get("alias") or "").strip()
+            if not alias:
+                return _tool_err("alias is required")
+            return _tool_ok(client_lib.api_request("POST", "/api/rollover", payload=args, timeout=45.0))
+
+        return _tool_err(f"unknown tool: {name}")
+    except Exception as exc:
+        return _tool_err(str(exc))
+
+
+def handle_rpc(msg: dict[str, Any]) -> dict[str, Any] | None:
+    req_id = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        client_proto = params.get("protocolVersion") or PROTOCOL_VERSION
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": client_proto,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
+            },
+        }
+    if method == "notifications/initialized":
+        return None
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
+    if method == "tools/call":
+        name = params.get("name", "")
+        args = params.get("arguments") or {}
+        if not isinstance(args, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "arguments must be an object"},
+            }
+        return {"jsonrpc": "2.0", "id": req_id, "result": handle_tool_call(name, args)}
+    if req_id is None:
+        return None
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "error": {"code": -32601, "message": f"method not found: {method}"},
+    }
+
+
+def main() -> int:
+    _configure_stdio()
+    while True:
+        raw = sys.stdin.readline()
+        if not raw:
+            break
+        line = raw.lstrip("\ufeff").strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(msg, dict):
+            continue
+        try:
+            resp = handle_rpc(msg)
+        except Exception:
+            if msg.get("id") is not None:
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": msg["id"],
+                    "error": {"code": -32603, "message": traceback.format_exc()},
+                }
+            else:
+                resp = None
+        if resp is not None:
+            _send(resp)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

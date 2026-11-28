@@ -1,0 +1,42 @@
+{
+  "project_name": "Auto-claude-code-research-in-sleep",
+  "wsl_project_root": "/home/erzhu419/mine_code/Auto-claude-code-research-in-sleep",
+  "codex_model": "gpt-6.2-sol",
+  "codex_effort": "ultra",
+  "codex_project": {
+    "codex_project_id": "01a1fc00-7acb-7133-bcd4-ab5bd4804042",
+    "codex_project_title": "Auto-claude-code-research-in-sleep",
+    "root_path": "/home/erzhu419/mine_code/Auto-claude-code-research-in-sleep"
+  },
+  "web_expected_model": "6 Pro",
+  "web_aliases": {
+    "default": "Auto-claude-code-research-in-sleep-code-gpt",
+    "diagnosis": "Auto-claude-code-research-in-sleep-code-gpt",
+    "plan": "Auto-claude-code-research-in-sleep-code-gpt",
+    "brainstorm": "Auto-claude-code-research-in-sleep-code-gpt"
+  },
+  "model_routing": {
+    "antigravity": {
+      "code_and_experiments": "Carbon",
+      "analysis_writing_push": "Neon"
+    },
+    "codex_audit": {
+      "purpose": "code_project_data_verification",
+      "model": "gpt-6.2-sol",
+      "deep_effort": "ultra",
+      "quick_effort": "xhigh"
+    },
+    "web_reviewers": {
+      "diagnosis_and_strategy": {
+        "provider": "chatgpt_web",
+        "expected_model": "6 Pro"
+      },
+      "paper_review": {
+        "provider": "gemini_web",
+        "expected_model": null
+      }
+    }
+  },
+  "updated_at": "2026-11-28T11:56:46+0800",
+  "web_alias": "Auto-claude-code-research-in-sleep-code-gpt"
+}

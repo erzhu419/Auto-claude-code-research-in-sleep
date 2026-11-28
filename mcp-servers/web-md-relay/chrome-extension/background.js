@@ -1,0 +1,1406 @@
+/* MV3 Service Worker for ARIS Web MD Relay.
+ *
+ * Maintains a persistent localhost WebSocket to the local relay daemon,
+ * manages background-tab job execution without ever stealing window/tab focus,
+ * and alerts the user via Chrome notifications ONLY when human action is needed
+ * (login / verification) or a long job finishes.
+ */
+
+const DEFAULT_PORT = 18765;
+const EXT_VERSION = "1.0.0";
+const SITE_HOME = {
+  chatgpt: "https://chatgpt.com/",
+  gemini: "https://gemini.google.com/app",
+};
+
+let ws = null;
+let wsConnected = false;
+let wsConnectInFlight = false;
+let lastPongAt = 0;
+let pingTimer = null;
+let reconnectTimer = null;
+let cachedBindings = {};
+const activeJobs = new Map(); // job_id -> { cancelled, tabId, site }
+
+// ─── 100% Silent Attachment Capture (Zero Save-As, Zero Download Bubble) ────
+// Strategy:
+//   1. Temporarily suppress Chrome's download UI (`downloads.setUiOptions({ enabled: false })`)
+//      during the short capture window so the top-right download bubble never interrupts the user.
+//   2. Install a reversible MAIN-world interceptor on `HTMLAnchorElement.prototype.click` and
+//      `window.open` so when ChatGPT's "下载文件" button generates a signed URL / blob URL,
+//      we capture `{url, filename}` BEFORE Chrome's download manager ever opens a dialog!
+//   3. Belt-and-suspenders: if a download still reaches `chrome.downloads.onCreated` during the
+//      capture window, cancel + erase it immediately and grab its URL.
+//   4. Fetch the captured URL bytes silently in memory (via tab fetch for same-origin/blob or
+//      SW fetch for signed CDN URLs) and send base64 straight over localhost WebSocket to daemon.py.
+
+let activeDownloadCapture = null;
+let downloadCaptureLock = Promise.resolve();
+
+function sanitizeDownloadName(raw) {
+  const base = String(raw || "attachment")
+    .split(/[\\/]/)
+    .pop()
+    .replace(/[<>:"|?*\x00-\x1f]/g, "_")
+    .trim();
+  return base || "attachment";
+}
+
+function filenameFromHeadersOrUrl(url, contentDisposition, fallbackHint) {
+  if (contentDisposition) {
+    const mStar = contentDisposition.match(/filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;\r\n]+)/i);
+    if (mStar) {
+      try {
+        return sanitizeDownloadName(decodeURIComponent(mStar[1].replace(/^["']|["']$/g, "")));
+      } catch (_e) {}
+    }
+    const mPlain = contentDisposition.match(/filename\s*=\s*"?([^";\r\n]+)"?/i);
+    if (mPlain) return sanitizeDownloadName(mPlain[1]);
+  }
+  if (fallbackHint) {
+    const cleanHint = fallbackHint
+      .replace(/^打开\s+/, "")
+      .replace(/\s+的预览$/, "")
+      .replace(/^Preview\s+/i, "")
+      .trim();
+    if (cleanHint && /\.[a-z0-9]{1,8}$/i.test(cleanHint)) {
+      return sanitizeDownloadName(cleanHint);
+    }
+  }
+  try {
+    const u = new URL(url);
+    const rscd = u.searchParams.get("rscd") || u.searchParams.get("response-content-disposition") || "";
+    if (rscd) {
+      const m = rscd.match(/filename\*?=(?:UTF-8'')?"?([^";]+)/i);
+      if (m) return sanitizeDownloadName(decodeURIComponent(m[1]));
+    }
+    const seg = u.pathname.split("/").filter(Boolean).pop();
+    if (seg && seg.includes(".")) return sanitizeDownloadName(decodeURIComponent(seg));
+  } catch (_e) {}
+  return "attachment.bin";
+}
+
+function arrayBufferToBase64(buf) {
+  const bytes = new Uint8Array(buf);
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+function isRelayDownloadItem(item, cap) {
+  if (!cap) return false;
+  const url = String(item.finalUrl || item.url || "").toLowerCase();
+  const ref = String(item.referrer || "").toLowerCase();
+  const knownHost =
+    /(chatgpt\.com|openai\.com|oaiusercontent\.com|azureedge\.net|blob\.core\.windows\.net|amazonaws\.com|cloudflarestorage\.com|gemini\.google\.com|googleusercontent\.com|googleapis\.com)/i;
+  if (knownHost.test(url) || knownHost.test(ref)) return true;
+  if (url.startsWith("blob:https://chatgpt.com") || url.startsWith("blob:https://gemini.google.com")) {
+    return true;
+  }
+  if (!ref && Date.now() - cap.lastClickAt < 15000) return true;
+  return false;
+}
+
+if (chrome.downloads && chrome.downloads.onCreated) {
+  chrome.downloads.onCreated.addListener((item) => {
+    const cap = activeDownloadCapture;
+    if (!cap || !isRelayDownloadItem(item, cap)) return;
+    const dlUrl = item.finalUrl || item.url || "";
+    if (dlUrl) {
+      cap.interceptedUrls.push({
+        url: dlUrl,
+        filename: item.filename ? sanitizeDownloadName(item.filename) : "",
+        source: "downloads_cancel",
+      });
+    }
+    // Cancel immediately BEFORE any Save-As dialog / bubble interrupts the user, then erase history entry
+    chrome.downloads.cancel(item.id, () => {
+      void chrome.runtime.lastError;
+      chrome.downloads.erase({ id: item.id }, () => {
+        void chrome.runtime.lastError;
+      });
+    });
+  });
+}
+
+async function installSilentDownloadHook(tabId) {
+  await chrome.scripting.executeScript({
+    target: { tabId },
+    world: "MAIN",
+    func: () => {
+      if (window.__ARIS_DL_HOOK_INSTALLED__) return;
+      window.__ARIS_DL_HOOK_INSTALLED__ = true;
+      window.__ARIS_DL_CAPTURED__ = [];
+      window.__ARIS_DL_DEFERRED_REVOKES__ = [];
+
+      const origAnchorClick = HTMLAnchorElement.prototype.click;
+      const origWinOpen = window.open;
+      const origRevoke = URL.revokeObjectURL;
+
+      const looksDownload = (href, hasDlAttr) => {
+        if (hasDlAttr) return true;
+        if (!href) return false;
+        return /^(blob:|data:)/i.test(href) ||
+          /(oaiusercontent\.com|blob\.core\.windows\.net|azureedge\.net|amazonaws\.com|cloudflarestorage\.com|storage\.googleapis\.com|googleusercontent\.com|backend-api\/estuary|backend-api\/files|interpreter\/download|\/download\b|rscd=attachment|response-content-disposition=attachment)/i.test(href);
+      };
+
+      // Defer revoking blob: URLs during capture so background fetch never races revokeObjectURL
+      URL.revokeObjectURL = function (u) {
+        if (typeof u === "string" && u.startsWith("blob:")) {
+          window.__ARIS_DL_DEFERRED_REVOKES__.push(u);
+          return;
+        }
+        return origRevoke.call(URL, u);
+      };
+
+      const onCaptureClick = (ev) => {
+        try {
+          const a = ev.target && ev.target.closest ? ev.target.closest("a[href]") : null;
+          if (!a) return;
+          const href = a.href || a.getAttribute("href") || "";
+          const dlAttr = a.getAttribute("download");
+          if (looksDownload(href, a.hasAttribute("download"))) {
+            ev.preventDefault();
+            ev.stopImmediatePropagation();
+            window.__ARIS_DL_CAPTURED__.push({
+              url: href,
+              filename: dlAttr || "",
+              source: "anchor_event_hook",
+            });
+          }
+        } catch (_e) {}
+      };
+      document.addEventListener("click", onCaptureClick, true);
+
+      window.__ARIS_DL_ORIG__ = { origAnchorClick, origWinOpen, origRevoke, onCaptureClick };
+
+      HTMLAnchorElement.prototype.click = function (...args) {
+        try {
+          const href = this.href || this.getAttribute("href") || "";
+          const dlAttr = this.getAttribute("download");
+          if (looksDownload(href, this.hasAttribute("download"))) {
+            window.__ARIS_DL_CAPTURED__.push({
+              url: href,
+              filename: dlAttr || "",
+              source: "anchor_hook",
+            });
+            return; // Block native Chrome download dialog/bubble!
+          }
+        } catch (_e) {}
+        return origAnchorClick.apply(this, args);
+      };
+
+      window.open = function (url, ...rest) {
+        try {
+          const s = String(url || "");
+          if (looksDownload(s, false)) {
+            window.__ARIS_DL_CAPTURED__.push({
+              url: s,
+              filename: "",
+              source: "window_open_hook",
+            });
+            return null; // Block popup window / download tab!
+          }
+        } catch (_e) {}
+        return origWinOpen.apply(this, [url, ...rest]);
+      };
+    },
+  });
+}
+
+async function collectAndRemoveSilentDownloadHook(tabId) {
+  try {
+    const res = await chrome.scripting.executeScript({
+      target: { tabId },
+      world: "MAIN",
+      func: () => {
+        const items = Array.isArray(window.__ARIS_DL_CAPTURED__)
+          ? window.__ARIS_DL_CAPTURED__.slice()
+          : [];
+        if (window.__ARIS_DL_ORIG__) {
+          HTMLAnchorElement.prototype.click = window.__ARIS_DL_ORIG__.origAnchorClick;
+          window.open = window.__ARIS_DL_ORIG__.origWinOpen;
+          if (window.__ARIS_DL_ORIG__.origRevoke) {
+            URL.revokeObjectURL = window.__ARIS_DL_ORIG__.origRevoke;
+          }
+          if (window.__ARIS_DL_ORIG__.onCaptureClick) {
+            document.removeEventListener("click", window.__ARIS_DL_ORIG__.onCaptureClick, true);
+          }
+          const origRevoke = window.__ARIS_DL_ORIG__.origRevoke;
+          const deferred = Array.isArray(window.__ARIS_DL_DEFERRED_REVOKES__)
+            ? window.__ARIS_DL_DEFERRED_REVOKES__.slice()
+            : [];
+          if (origRevoke && deferred.length) {
+            setTimeout(() => {
+              for (const u of deferred) {
+                try { origRevoke.call(URL, u); } catch (_e) {}
+              }
+            }, 10000);
+          }
+          delete window.__ARIS_DL_ORIG__;
+        }
+        delete window.__ARIS_DL_HOOK_INSTALLED__;
+        delete window.__ARIS_DL_CAPTURED__;
+        delete window.__ARIS_DL_DEFERRED_REVOKES__;
+        return items;
+      },
+    });
+    return (res && res[0] && Array.isArray(res[0].result)) ? res[0].result : [];
+  } catch (_e) {
+    return [];
+  }
+}
+
+function redactUrlForDebug(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    return `${u.protocol}//${u.host}${u.pathname.slice(0, 80)}`;
+  } catch (_e) {
+    return String(rawUrl || "").slice(0, 60);
+  }
+}
+
+async function trySwFetch(url, credentials, fallbackHint) {
+  const resp = await fetch(url, { credentials, redirect: "follow" });
+  if (!resp.ok) {
+    return { ok: false, status: resp.status, finalHost: redactUrlForDebug(resp.url || url) };
+  }
+  const buf = await resp.arrayBuffer();
+  const cd = resp.headers.get("content-disposition") || "";
+  const mime = resp.headers.get("content-type") || "";
+  const name = filenameFromHeadersOrUrl(resp.url || url, cd, fallbackHint);
+  return {
+    ok: true,
+    file: {
+      filename: name,
+      contentBase64: arrayBufferToBase64(buf),
+      fileSize: buf.byteLength,
+      mime,
+    },
+  };
+}
+
+async function fetchUrlSilently(tabId, url, fallbackHint, source) {
+  const trace = { source: source || "unknown", url: redactUrlForDebug(url), attempts: [] };
+  const isBlobOrData = /^(blob:|data:)/i.test(url);
+  const isFirstParty = /^https:\/\/(chatgpt\.com|chat\.openai\.com|gemini\.google\.com)\//i.test(url);
+
+  const tryTab = async (credentials) => {
+    try {
+      const r = await chrome.tabs.sendMessage(tabId, { action: "silent_fetch_url", url, credentials });
+      if (r && r.ok && r.contentBase64) {
+        const name = filenameFromHeadersOrUrl(url, r.contentDisposition || "", fallbackHint);
+        trace.attempts.push(`tab(${credentials}):ok:${r.sizeBytes || 0}B`);
+        return {
+          filename: name,
+          contentBase64: r.contentBase64,
+          fileSize: r.sizeBytes || 0,
+          mime: r.mime || "",
+        };
+      }
+      trace.attempts.push(`tab(${credentials}):fail:${(r && r.error) || "empty"}`);
+    } catch (err) {
+      trace.attempts.push(`tab(${credentials}):err:${String(err && err.message ? err.message : err).slice(0, 80)}`);
+    }
+    return null;
+  };
+
+  const trySw = async (credentials) => {
+    try {
+      const r = await trySwFetch(url, credentials, fallbackHint);
+      if (r.ok) {
+        trace.attempts.push(`sw(${credentials}):ok:${r.file.fileSize}B`);
+        return r.file;
+      }
+      trace.attempts.push(`sw(${credentials}):http_${r.status}:${r.finalHost}`);
+    } catch (err) {
+      trace.attempts.push(`sw(${credentials}):err:${String(err && err.message ? err.message : err).slice(0, 80)}`);
+    }
+    return null;
+  };
+
+  let file = null;
+  if (isBlobOrData) {
+    file = await tryTab("include");
+  } else if (isFirstParty) {
+    // SW fetch with cookies is CORS-exempt across 302 redirects to permitted CDN hosts!
+    file = (await trySw("include")) || (await trySw("omit")) || (await tryTab("include"));
+  } else {
+    // External signed CDN URL (oaiusercontent / Azure Blob / GCS / S3)
+    file = (await trySw("omit")) || (await trySw("include")) || (await tryTab("omit")) || (await tryTab("include"));
+  }
+  return { file, trace };
+}
+
+async function setChromeDownloadUi(enabled) {
+  try {
+    if (chrome.downloads && chrome.downloads.setUiOptions) {
+      await chrome.downloads.setUiOptions({ enabled });
+    }
+  } catch (_e) {}
+}
+
+async function captureTurnDownloads(tabId, jobId, site, timeoutSec = 45) {
+  let release;
+  const prev = downloadCaptureLock;
+  downloadCaptureLock = new Promise((r) => {
+    release = r;
+  });
+  await prev;
+
+  const cap = {
+    jobId,
+    site,
+    startedAt: Date.now(),
+    lastClickAt: Date.now(),
+    interceptedUrls: [],
+  };
+  activeDownloadCapture = cap;
+  await setChromeDownloadUi(false);
+
+  const debug = [];
+  try {
+    await installSilentDownloadHook(tabId);
+    const trig = await chrome.tabs.sendMessage(tabId, {
+      action: "trigger_downloads",
+      max_files: 25,
+    });
+    cap.lastClickAt = Date.now();
+    const clicked = (trig && trig.clickedCount) || 0;
+    const hints = (trig && Array.isArray(trig.hints)) ? trig.hints : [];
+    const directUrls = (trig && Array.isArray(trig.directUrls)) ? trig.directUrls : [];
+
+    // Wait briefly for ChatGPT's async signed-URL fetch callbacks to invoke the hooked anchor click
+    if (clicked > 0) {
+      const waitDeadline = Date.now() + Math.min(timeoutSec * 1000, 12000);
+      while (Date.now() < waitDeadline) {
+        await sleep(500);
+        const probe = await chrome.scripting.executeScript({
+          target: { tabId },
+          world: "MAIN",
+          func: () => (Array.isArray(window.__ARIS_DL_CAPTURED__) ? window.__ARIS_DL_CAPTURED__.length : 0),
+        });
+        const hookCount = (probe && probe[0] && probe[0].result) || 0;
+        if (hookCount + cap.interceptedUrls.length >= clicked) {
+          await sleep(500);
+          break;
+        }
+      }
+    }
+
+    const hooked = await collectAndRemoveSilentDownloadHook(tabId);
+    const candidates = [...directUrls, ...hooked, ...cap.interceptedUrls];
+    debug.push({
+      summary: {
+        clicked,
+        directCount: directUrls.length,
+        hookedCount: hooked.length,
+        interceptedCount: cap.interceptedUrls.length,
+      },
+    });
+
+    // Deduplicate by URL and by (filename, fileSize), then silently fetch bytes into memory
+    const seenUrl = new Set();
+    const seenFileSig = new Set();
+    const out = [];
+    let idx = 0;
+    for (const item of candidates) {
+      if (!item || !item.url || seenUrl.has(item.url)) continue;
+      seenUrl.add(item.url);
+      const hint = item.filename || hints[idx] || "";
+      idx += 1;
+      const { file, trace } = await fetchUrlSilently(tabId, item.url, hint, item.source);
+      debug.push(trace);
+      if (file && file.contentBase64) {
+        const sig = `${file.filename}:${file.fileSize}`;
+        if (!seenFileSig.has(sig)) {
+          seenFileSig.add(sig);
+          out.push(file);
+        }
+      }
+    }
+    return { files: out, debug };
+  } finally {
+    await collectAndRemoveSilentDownloadHook(tabId);
+    if (activeDownloadCapture === cap) {
+      activeDownloadCapture = null;
+    }
+    await setChromeDownloadUi(true);
+    release();
+  }
+}
+
+// ─── Config & Badge ──────────────────────────────────────────────────────────
+
+async function loadConfig() {
+  const stored = await chrome.storage.local.get(["port", "token"]);
+  let port = stored.port || DEFAULT_PORT;
+  let token = stored.token || "";
+
+  // On first install, auto-load local_config.json generated by install_windows_ext.ps1
+  if (!token) {
+    try {
+      const resp = await fetch(chrome.runtime.getURL("local_config.json"));
+      if (resp.ok) {
+        const cfg = await resp.json();
+        if (cfg.port) port = Number(cfg.port);
+        if (cfg.token) token = String(cfg.token).trim();
+        await chrome.storage.local.set({ port, token });
+      }
+    } catch (_e) {
+      // Optional file absent; user can set token in popup
+    }
+  }
+  return { port, token };
+}
+
+function updateBadge(text, color) {
+  chrome.action.setBadgeText({ text });
+  chrome.action.setBadgeBackgroundColor({ color });
+}
+
+function notifyUser(id, title, message) {
+  try {
+    chrome.notifications.create(id, {
+      type: "basic",
+      iconUrl: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+      title,
+      message,
+      priority: 1,
+    });
+  } catch (_e) {
+    // Notifications optional
+  }
+}
+
+// ─── Tab Discovery & Content Script Injection ────────────────────────────────
+
+function classifySite(url) {
+  const u = (url || "").toLowerCase();
+  if (u.startsWith("https://chatgpt.com") || u.startsWith("https://chat.openai.com")) return "chatgpt";
+  if (u.startsWith("https://gemini.google.com")) return "gemini";
+  return null;
+}
+
+async function listSupportedTabs() {
+  const all = await chrome.tabs.query({
+    url: [
+      "https://chatgpt.com/*",
+      "https://chat.openai.com/*",
+      "https://gemini.google.com/*",
+    ],
+  });
+  return all.map((t) => ({
+    tab_id: t.id,
+    window_id: t.windowId,
+    site: classifySite(t.url),
+    url: t.url || "",
+    title: t.title || "",
+    active: Boolean(t.active),
+    discarded: Boolean(t.discarded),
+  }));
+}
+
+async function ensureContentScript(tabId) {
+  try {
+    const res = await chrome.tabs.sendMessage(tabId, { action: "ping" });
+    if (res && res.ok) return true;
+  } catch (_e) {
+    // Not yet injected (e.g. tab was already open before extension load)
+  }
+  await chrome.scripting.executeScript({
+    target: { tabId },
+    files: ["md_extract.js", "content.js"],
+  });
+  await sleep(250);
+  const res = await chrome.tabs.sendMessage(tabId, { action: "ping" });
+  return Boolean(res && res.ok);
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitTabComplete(tabId, timeoutMs = 30000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const t = await chrome.tabs.get(tabId);
+    if (t && t.status === "complete") {
+      await sleep(1200);
+      return t;
+    }
+    await sleep(300);
+  }
+  return chrome.tabs.get(tabId);
+}
+
+function normalizeThreadUrl(url) {
+  return (url || "").split("?")[0].split("#")[0].replace(/\/+$/, "");
+}
+
+function isSpecificConversationUrl(url) {
+  const norm = normalizeThreadUrl(url).toLowerCase();
+  // ChatGPT standard (/c/<id>) and Project (/g/g-p-.../c/<id>)
+  if (/^https:\/\/(chatgpt\.com|chat\.openai\.com)(\/g\/[^/]+)?\/c\/[^/]+$/.test(norm)) {
+    return true;
+  }
+  // Gemini conversation (/app/<id> or /u/0/app/<id> or /gem/<gem>/<id>)
+  if (/^https:\/\/gemini\.google\.com(\/u\/\d+)?\/(app|gem\/[^/]+)\/[^/]+$/.test(norm)) {
+    return true;
+  }
+  return false;
+}
+
+function isNonChatUtilityUrl(url) {
+  const norm = normalizeThreadUrl(url).toLowerCase();
+  return /^https:\/\/(chatgpt\.com|chat\.openai\.com)\/(library|images|gpts|codex|settings|auth)(\/|$)/.test(norm);
+}
+
+async function resolveTargetTab(target) {
+  const tabs = await listSupportedTabs();
+
+  // 1. If target pins a specific conversation URL (/c/<id> or /app/<id>),
+  //    ALWAYS match by URL first so switching conversations in the same Chrome tab
+  //    NEVER sends a prompt into the wrong conversation!
+  if (target.thread_url && isSpecificConversationUrl(target.thread_url)) {
+    const norm = normalizeThreadUrl(target.thread_url);
+    const hit = tabs.find((t) => {
+      const u = normalizeThreadUrl(t.url);
+      return u === norm || u.startsWith(norm + "/");
+    });
+    if (hit) return hit;
+
+    // Tab was closed or navigated to a different chat -> open the exact bound thread in background
+    const created = await chrome.tabs.create({ url: target.thread_url, active: false });
+    await chrome.tabs.update(created.id, { autoDiscardable: false });
+    const ready = await waitTabComplete(created.id);
+    return {
+      tab_id: ready.id,
+      site: classifySite(ready.url) || target.site,
+      url: ready.url || target.thread_url,
+      title: ready.title || "",
+    };
+  }
+
+  // 2. Exact tab_id (e.g. explicit tab_id call, or bound to a fresh home tab before first send)
+  if (target.tab_id != null) {
+    const hit = tabs.find((t) => t.tab_id === target.tab_id && !isNonChatUtilityUrl(t.url));
+    if (hit) return hit;
+  }
+
+  // 3. Fallback non-specific thread_url (e.g. a ChatGPT Project root URL /g/g-p-...)
+  if (target.thread_url) {
+    const norm = normalizeThreadUrl(target.thread_url);
+    const hit = tabs.find((t) => normalizeThreadUrl(t.url) === norm);
+    if (hit) return hit;
+    const created = await chrome.tabs.create({ url: target.thread_url, active: false });
+    await chrome.tabs.update(created.id, { autoDiscardable: false });
+    const ready = await waitTabComplete(created.id);
+    return {
+      tab_id: ready.id,
+      site: classifySite(ready.url) || target.site,
+      url: ready.url || target.thread_url,
+      title: ready.title || "",
+    };
+  }
+
+  // 4. Match open chat tab by site (skip utility pages like /library)
+  if (target.site) {
+    const sameSite = tabs.filter((t) => t.site === target.site && !isNonChatUtilityUrl(t.url));
+    if (sameSite.length) {
+      const bg = sameSite.find((t) => !t.active);
+      return bg || sameSite[0];
+    }
+    if (target.open_new_tab && SITE_HOME[target.site]) {
+      const created = await chrome.tabs.create({ url: SITE_HOME[target.site], active: false });
+      await chrome.tabs.update(created.id, { autoDiscardable: false });
+      const ready = await waitTabComplete(created.id);
+      return {
+        tab_id: ready.id,
+        site: target.site,
+        url: ready.url || SITE_HOME[target.site],
+        title: ready.title || "",
+      };
+    }
+  }
+
+  throw new Error(
+    `No matching open Chrome tab found for target ${JSON.stringify(target)}. ` +
+      "Open the ChatGPT/Gemini tab in Chrome (and optionally bind an alias in the extension popup), " +
+      "or pass thread_url / open_new_tab=true."
+  );
+}
+
+// ─── WebSocket Connection to Local Daemon ────────────────────────────────────
+
+function sendWS(obj) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(obj));
+  }
+}
+
+async function connectWS() {
+  if (wsConnectInFlight) return;
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+  wsConnectInFlight = true;
+  try {
+    const { port, token } = await loadConfig();
+    if (!token) {
+      updateBadge("CFG", "#9E9E9E");
+      return;
+    }
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+
+    const url = `ws://127.0.0.1:${port}/ws?token=${encodeURIComponent(token)}`;
+    let sock;
+    try {
+      sock = new WebSocket(url);
+    } catch (_e) {
+      scheduleReconnect();
+      return;
+    }
+    ws = sock;
+
+    sock.onopen = async () => {
+      if (ws !== sock) {
+        try { sock.close(1000, "superseded"); } catch (_e) {}
+        return;
+      }
+      wsConnected = true;
+      lastPongAt = Date.now();
+      updateBadge(activeJobs.size ? String(activeJobs.size) : "ON", activeJobs.size ? "#1976D2" : "#2E7D32");
+      const tabs = await listSupportedTabs();
+      if (ws !== sock || sock.readyState !== WebSocket.OPEN) return;
+      let profileId = "";
+      try {
+        const st = await chrome.storage.local.get(["profileId"]);
+        profileId = st.profileId || "";
+        if (!profileId) {
+          profileId = `prof-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+          await chrome.storage.local.set({ profileId });
+        }
+      } catch (_e) {}
+      sendWS({
+        type: "hello",
+        version: EXT_VERSION,
+        profile_id: profileId,
+        userAgent: navigator.userAgent,
+        tabs,
+      });
+      if (pingTimer) clearInterval(pingTimer);
+      // 15s keepalive keeps MV3 service worker active and detects half-open sockets
+      pingTimer = setInterval(() => {
+        if (ws !== sock) return;
+        if (sock.readyState === WebSocket.OPEN) {
+          if (lastPongAt && Date.now() - lastPongAt > 45000) {
+            try { sock.close(4000, "pong timeout"); } catch (_e) {}
+            return;
+          }
+          sendWS({ type: "ping", ts: Date.now() });
+        }
+      }, 15000);
+    };
+
+    sock.onmessage = async (event) => {
+      if (ws !== sock) return;
+      lastPongAt = Date.now();
+      let msg;
+      try {
+        msg = JSON.parse(event.data);
+      } catch (_e) {
+        return;
+      }
+      await handleDaemonMessage(msg);
+    };
+
+    sock.onclose = () => {
+      if (ws !== sock) return;
+      wsConnected = false;
+      ws = null;
+      if (pingTimer) {
+        clearInterval(pingTimer);
+        pingTimer = null;
+      }
+      updateBadge("OFF", "#C62828");
+      scheduleReconnect();
+    };
+
+    sock.onerror = () => {
+      // onclose will handle cleanup and reconnect
+    };
+  } finally {
+    wsConnectInFlight = false;
+  }
+}
+
+function scheduleReconnect() {
+  if (reconnectTimer) return;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connectWS();
+  }, 5000);
+}
+
+// ─── Job Execution (Driven by Service Worker, immune to background tab throttling) ─
+
+function refreshBadgeForJobs() {
+  if (!wsConnected) {
+    updateBadge("OFF", "#C62828");
+    return;
+  }
+  let waitingHuman = false;
+  for (const j of activeJobs.values()) {
+    if (j.waitingHuman) waitingHuman = true;
+  }
+  if (waitingHuman) {
+    updateBadge("!", "#EF6C00");
+  } else if (activeJobs.size > 0) {
+    updateBadge(String(activeJobs.size), "#1976D2");
+  } else {
+    updateBadge("ON", "#2E7D32");
+  }
+}
+
+async function runRelayJob(msg) {
+  const jobId = msg.job_id;
+  const ctx = { cancelled: false, waitingHuman: false, tabId: null, site: null };
+  activeJobs.set(jobId, ctx);
+  refreshBadgeForJobs();
+
+  const emit = (payload) => sendWS({ type: "job_event", job_id: jobId, ...payload });
+
+  try {
+    const tab = await resolveTargetTab(msg.target || {});
+    ctx.tabId = tab.tab_id;
+    ctx.site = tab.site;
+
+    // Prevent Chrome from discarding this background tab while Pro thinks
+    try {
+      await chrome.tabs.update(tab.tab_id, { autoDiscardable: false });
+    } catch (_e) {
+      // ignore
+    }
+
+    // If tab was previously discarded, reload it cleanly in the background
+    if (tab.discarded) {
+      await chrome.tabs.reload(tab.tab_id);
+      await waitTabComplete(tab.tab_id);
+    }
+
+    await ensureContentScript(tab.tab_id);
+
+    // ── Mode 1: read_last (extract latest existing reply without sending) ──
+    if (msg.kind === "read_last") {
+      const res = await chrome.tabs.sendMessage(tab.tab_id, { action: "read_last" });
+      if (!res || !res.ok) {
+        if (res && res.waiting_human) {
+          emit({ event: "failed", error: res.waiting_human, tab_id: tab.tab_id, site: tab.site });
+        } else {
+          emit({
+            event: "failed",
+            error: (res && res.error) || "Failed to read latest reply",
+            tab_id: tab.tab_id,
+            site: tab.site,
+          });
+        }
+        return;
+      }
+      let downloadedFiles = [];
+      let downloadDebug = [];
+      if (msg.download_attachments) {
+        emit({
+          event: "progress",
+          state: "generating",
+          detail: "Downloading generated output attachments silently in background",
+          tab_id: tab.tab_id,
+          site: res.site || tab.site,
+          thread_url: res.url || tab.url,
+        });
+        try {
+          const dlRes = await captureTurnDownloads(tab.tab_id, jobId, res.site || tab.site, 60);
+          downloadedFiles = dlRes.files || [];
+          downloadDebug = dlRes.debug || [];
+        } catch (dlErr) {
+          downloadDebug = [{ error: String(dlErr && dlErr.message ? dlErr.message : dlErr) }];
+        }
+      }
+      emit({
+        event: "completed",
+        markdown: res.markdown,
+        thoughts: res.thoughts || "",
+        downloaded_files: downloadedFiles,
+        download_debug: downloadDebug,
+        tab_id: tab.tab_id,
+        site: res.site || tab.site,
+        thread_url: res.url || tab.url,
+        title: res.title || tab.title || "",
+        model_label: res.model_label || null,
+        thread_limit_reached: Boolean(res.thread_limit_reached),
+        suggested_new_thread_url: res.suggested_new_thread_url || null,
+        delivery_mode: "read_last",
+      });
+      return;
+    }
+
+    // ── Mode 2: send (.md files + prompt -> wait -> extract Markdown) ──
+    const deadline = Date.now() + (Number(msg.timeout_sec) || 1800) * 1000;
+    const stableMs = Math.max(1000, (Number(msg.stable_sec) || 6) * 1000);
+
+    // Wait passively if tab currently needs human login/verification or is busy
+    let notifiedHuman = false;
+    while (!ctx.cancelled && Date.now() < deadline) {
+      const st = await chrome.tabs.sendMessage(tab.tab_id, { action: "check_state" });
+      if (st && st.thread_limit_reached) {
+        const reason = st.thread_limit_reason || "Conversation has reached its maximum length.";
+        notifyUser(
+          `relay-limit-${jobId}`,
+          "ARIS Web MD Relay: 对话已达长度上限",
+          "请让 Agent 打包 Rollover 交接文档并在同 Project 新建线程接力。"
+        );
+        emit({
+          event: "failed",
+          error_code: "thread_limit_reached",
+          thread_limit_reached: true,
+          error: `Conversation length limit reached: ${reason}`,
+          detail: "Thread reached length limit; call web_relay_rollover and send a rollover handoff brief.",
+          model_label: st.model_label || null,
+          suggested_new_thread_url: st.suggested_new_thread_url || null,
+          tab_id: tab.tab_id,
+          site: st.site || tab.site,
+          thread_url: st.url || tab.url,
+        });
+        return;
+      }
+      if (st && st.waiting_human) {
+        ctx.waitingHuman = true;
+        refreshBadgeForJobs();
+        emit({
+          event: "progress",
+          state: "waiting_human",
+          waiting_reason: st.waiting_human,
+          detail: st.waiting_human,
+          tab_id: tab.tab_id,
+          site: st.site || tab.site,
+          thread_url: st.url || tab.url,
+        });
+        if (!notifiedHuman) {
+          notifyUser(
+            `relay-human-${jobId}`,
+            "ARIS Web MD Relay 需要手动确认",
+            st.waiting_human
+          );
+          notifiedHuman = true;
+        }
+        await sleep(4000);
+        continue;
+      }
+      if (st && st.generating) {
+        emit({
+          event: "progress",
+          state: "sending",
+          detail: "Waiting for previous generation in this tab to finish",
+          tab_id: tab.tab_id,
+          site: st.site || tab.site,
+          thread_url: st.url || tab.url,
+        });
+        await sleep(3000);
+        continue;
+      }
+      ctx.waitingHuman = false;
+      refreshBadgeForJobs();
+      break;
+    }
+    if (ctx.cancelled) return;
+
+    emit({
+      event: "progress",
+      state: "sending",
+      detail: "Attaching .md files and submitting prompt in background tab",
+      tab_id: tab.tab_id,
+      site: tab.site,
+      thread_url: tab.url,
+    });
+
+    const sub = await chrome.tabs.sendMessage(tab.tab_id, {
+      action: "submit_turn",
+      prompt: msg.prompt || "",
+      attachments: msg.attachments || [],
+      mode: msg.mode || "auto",
+    });
+
+    if (!sub || !sub.ok) {
+      if (sub && sub.thread_limit_reached) {
+        notifyUser(
+          `relay-limit-${jobId}`,
+          "ARIS Web MD Relay: 对话已达长度上限",
+          "请让 Agent 打包 Rollover 交接文档并在同 Project 新建线程接力。"
+        );
+      }
+      emit({
+        event: "failed",
+        error: (sub && (sub.waiting_human || sub.error)) || "Failed to submit turn",
+        error_code: (sub && sub.error_code) || null,
+        thread_limit_reached: Boolean(sub && sub.thread_limit_reached),
+        model_label: (sub && sub.model_label) || null,
+        suggested_new_thread_url: (sub && sub.suggested_new_thread_url) || null,
+        tab_id: tab.tab_id,
+        site: (sub && sub.site) || tab.site,
+        thread_url: (sub && sub.url) || tab.url,
+      });
+      return;
+    }
+
+    const baseline = sub.baseline;
+    const deliveryMode = sub.deliveryMode || "attach";
+    emit({
+      event: "progress",
+      state: "generating",
+      detail: "Prompt submitted; waiting for model response",
+      delivery_mode: deliveryMode,
+      tab_id: tab.tab_id,
+      site: sub.site || tab.site,
+      thread_url: sub.url || tab.url,
+    });
+
+    // Poll loop driven from Service Worker (unaffected by background-tab timer throttling)
+    let lastStableSig = null;
+    let stableSince = null;
+    let sendGraceStart = Date.now();
+    let humanNotifiedDuringRun = false;
+
+    while (!ctx.cancelled && Date.now() < deadline) {
+      await sleep(3000);
+      if (ctx.cancelled) return;
+
+      let poll;
+      try {
+        poll = await chrome.tabs.sendMessage(tab.tab_id, {
+          action: "poll_turn",
+          baseline,
+          jobId,
+        });
+      } catch (_e) {
+        // Tab may have navigated (e.g., from / to /c/<new-id>); re-inject cleanly
+        try {
+          await ensureContentScript(tab.tab_id);
+          continue;
+        } catch (err2) {
+          emit({
+            event: "failed",
+            error: `Lost target Chrome tab during generation: ${err2.message || err2}`,
+            tab_id: tab.tab_id,
+            site: tab.site,
+          });
+          return;
+        }
+      }
+
+      if (!poll || !poll.ok) continue;
+
+      if (poll.phase === "waiting_human") {
+        ctx.waitingHuman = true;
+        refreshBadgeForJobs();
+        emit({
+          event: "progress",
+          state: "waiting_human",
+          waiting_reason: poll.waiting_reason,
+          detail: poll.waiting_reason,
+          tab_id: tab.tab_id,
+          site: poll.site || tab.site,
+          thread_url: poll.url,
+        });
+        if (!humanNotifiedDuringRun) {
+          notifyUser(
+            `relay-human-${jobId}`,
+            "ARIS Web MD Relay 需要手动确认",
+            poll.waiting_reason || "Please check Chrome tab."
+          );
+          humanNotifiedDuringRun = true;
+        }
+        lastStableSig = null;
+        stableSince = null;
+        continue;
+      }
+
+      ctx.waitingHuman = false;
+      refreshBadgeForJobs();
+
+      if (poll.phase === "error") {
+        emit({
+          event: "failed",
+          error: poll.error || "Web model reported an error",
+          tab_id: tab.tab_id,
+          site: poll.site || tab.site,
+          thread_url: poll.url,
+        });
+        return;
+      }
+
+      if (poll.phase === "generating") {
+        lastStableSig = null;
+        stableSince = null;
+        emit({
+          event: "progress",
+          state: "generating",
+          detail: poll.detail || "Generating response",
+          current_chars: poll.current_chars || 0,
+          delivery_mode: deliveryMode,
+          tab_id: tab.tab_id,
+          site: poll.site || tab.site,
+          thread_url: poll.url,
+        });
+        continue;
+      }
+
+      if (poll.phase === "sending") {
+        lastStableSig = null;
+        stableSince = null;
+        // If >90s passed after submit and still no turn or spinner, surface clearly
+        if (Date.now() - sendGraceStart > 90000) {
+          emit({
+            event: "failed",
+            error: "No response started within 90s after clicking Send. Check if the tab requires input or hit a limit.",
+            tab_id: tab.tab_id,
+            site: poll.site || tab.site,
+            thread_url: poll.url,
+          });
+          return;
+        }
+        emit({
+          event: "progress",
+          state: "sending",
+          detail: poll.detail || "Waiting for generation to begin",
+          tab_id: tab.tab_id,
+          site: poll.site || tab.site,
+          thread_url: poll.url,
+        });
+        continue;
+      }
+
+      if (poll.phase === "idle_with_new_reply") {
+        if (poll.signature && poll.signature === lastStableSig) {
+          if (Date.now() - stableSince >= stableMs) {
+            let downloadedFiles = [];
+            let downloadDebug = [];
+            if (msg.download_attachments) {
+              emit({
+                event: "progress",
+                state: "generating",
+                detail: "Downloading generated output attachments silently in background",
+                current_chars: poll.current_chars || 0,
+                delivery_mode: deliveryMode,
+                tab_id: tab.tab_id,
+                site: poll.site || tab.site,
+                thread_url: poll.url,
+              });
+              try {
+                const dlRes = await captureTurnDownloads(tab.tab_id, jobId, poll.site || tab.site, 60);
+                downloadedFiles = dlRes.files || [];
+                downloadDebug = dlRes.debug || [];
+              } catch (dlErr) {
+                downloadDebug = [{ error: String(dlErr && dlErr.message ? dlErr.message : dlErr) }];
+              }
+            }
+            emit({
+              event: "completed",
+              markdown: poll.markdown,
+              thoughts: poll.thoughts || "",
+              downloaded_files: downloadedFiles,
+              download_debug: downloadDebug,
+              tab_id: tab.tab_id,
+              site: poll.site || tab.site,
+              thread_url: poll.url,
+              title: poll.title || "",
+              model_label: poll.model_label || null,
+              thread_limit_reached: Boolean(poll.thread_limit_reached),
+              suggested_new_thread_url: poll.suggested_new_thread_url || null,
+              delivery_mode: deliveryMode,
+            });
+            return;
+          }
+        } else {
+          lastStableSig = poll.signature;
+          stableSince = Date.now();
+        }
+        emit({
+          event: "progress",
+          state: "generating",
+          detail: `Verifying output stability (${poll.current_chars || 0} chars)`,
+          current_chars: poll.current_chars || 0,
+          delivery_mode: deliveryMode,
+          tab_id: tab.tab_id,
+          site: poll.site || tab.site,
+          thread_url: poll.url,
+        });
+      }
+    }
+
+    if (!ctx.cancelled) {
+      emit({
+        event: "failed",
+        error: `Timed out after ${msg.timeout_sec || 1800}s waiting for web reply`,
+        tab_id: ctx.tabId,
+        site: ctx.site,
+      });
+    }
+  } catch (err) {
+    emit({
+      event: "failed",
+      error: String(err && err.message ? err.message : err),
+      tab_id: ctx.tabId,
+      site: ctx.site,
+    });
+  } finally {
+    activeJobs.delete(jobId);
+    refreshBadgeForJobs();
+  }
+}
+
+function modelLabelsMatch(actual, expected) {
+  if (!expected) return true;
+  if (!actual) return false;
+  const a = String(actual).trim().toLowerCase().replace(/\s+/g, " ");
+  const e = String(expected).trim().toLowerCase().replace(/\s+/g, " ");
+  if (a === e) return true;
+  // Allow "ChatGPT 6 Pro" <-> "6 Pro" while keeping "6 Pro" distinct from "6.2 中"
+  return a.includes(e) || e.includes(a);
+}
+
+async function handleDaemonMessage(msg) {
+  const type = msg.type;
+  if (type === "hello_ack" || type === "bindings_sync") {
+    cachedBindings = msg.bindings || {};
+    await chrome.storage.local.set({ bindings: cachedBindings });
+    return;
+  }
+  if (type === "pong") {
+    lastPongAt = Date.now();
+    return;
+  }
+  if (type === "rpc") {
+    if (msg.action === "list_tabs") {
+      const tabs = await listSupportedTabs();
+      sendWS({ type: "rpc_result", req_id: msg.req_id, ok: true, tabs });
+      return;
+    }
+    if (msg.action === "dom_probe") {
+      try {
+        const tab = await resolveTargetTab(msg.params || {});
+        await ensureContentScript(tab.tab_id);
+        const probe = await chrome.tabs.sendMessage(tab.tab_id, { action: "dom_probe" });
+        sendWS({ type: "rpc_result", req_id: msg.req_id, ok: true, tab_id: tab.tab_id, probe });
+      } catch (err) {
+        sendWS({ type: "rpc_result", req_id: msg.req_id, ok: false, error: String(err) });
+      }
+      return;
+    }
+    if (msg.action === "select_model") {
+      try {
+        const p = msg.params || {};
+        const tab = await resolveTargetTab(p);
+        await ensureContentScript(tab.tab_id);
+        const res = await chrome.tabs.sendMessage(tab.tab_id, {
+          action: "select_model",
+          model: p.model || null,
+          effort: p.effort || null,
+        });
+        sendWS({ type: "rpc_result", req_id: msg.req_id, ok: Boolean(res && res.ok), tab_id: tab.tab_id, result: res });
+      } catch (err) {
+        sendWS({ type: "rpc_result", req_id: msg.req_id, ok: false, error: String(err) });
+      }
+      return;
+    }
+    if (msg.action === "open_new_thread") {
+      try {
+        const p = msg.params || {};
+        const site = p.site || classifySite(p.url) || "chatgpt";
+        const targetUrl = p.url || SITE_HOME[site] || SITE_HOME.chatgpt;
+        const expectedModel = p.expected_model || null;
+        const selectModel = p.select_model || null;
+        const selectEffort = p.select_effort || null;
+
+        // Open silently in background tab (NEVER steals active window/tab focus!)
+        const created = await chrome.tabs.create({ url: targetUrl, active: false });
+        await chrome.tabs.update(created.id, { autoDiscardable: false });
+        const ready = await waitTabComplete(created.id, 30000);
+        await ensureContentScript(ready.id);
+
+        // Wait briefly for SPA composer and model selector to finish mounting
+        let st = null;
+        const mountDeadline = Date.now() + 10000;
+        while (Date.now() < mountDeadline) {
+          try {
+            st = await chrome.tabs.sendMessage(ready.id, { action: "check_state" });
+            if (st && (st.composer_ready || st.waiting_human)) break;
+          } catch (_e) {}
+          await sleep(500);
+        }
+
+        // Automatically select requested model & reasoning effort if composer is ready
+        let modelSelection = null;
+        if (st && st.composer_ready && !st.waiting_human && (selectModel || selectEffort)) {
+          try {
+            modelSelection = await chrome.tabs.sendMessage(ready.id, {
+              action: "select_model",
+              model: selectModel,
+              effort: selectEffort,
+            });
+            await sleep(400);
+            st = await chrome.tabs.sendMessage(ready.id, { action: "check_state" });
+          } catch (selErr) {
+            modelSelection = { ok: false, error: String(selErr) };
+          }
+        }
+
+        const actualModel = (st && st.model_label) || (modelSelection && modelSelection.afterModel) || null;
+        const expCheck = expectedModel || selectModel || null;
+        const matches = modelLabelsMatch(actualModel, expCheck);
+        await broadcastTabs();
+
+        sendWS({
+          type: "rpc_result",
+          req_id: msg.req_id,
+          ok: true,
+          tab_id: ready.id,
+          site: (st && st.site) || classifySite(ready.url) || site,
+          url: (st && st.url) || ready.url || targetUrl,
+          title: (st && st.title) || ready.title || "",
+          model_label: actualModel,
+          expected_model: expCheck,
+          model_matches: matches,
+          model_selection: modelSelection,
+          composer_ready: Boolean(st && st.composer_ready),
+          waiting_human: (st && st.waiting_human) || null,
+        });
+      } catch (err) {
+        sendWS({ type: "rpc_result", req_id: msg.req_id, ok: false, error: String(err) });
+      }
+      return;
+    }
+    sendWS({ type: "rpc_result", req_id: msg.req_id, ok: false, error: `unknown rpc: ${msg.action}` });
+    return;
+  }
+  if (type === "run_job") {
+    // Run asynchronously so concurrent jobs on different tabs do not block each other
+    runRelayJob(msg);
+    return;
+  }
+  if (type === "cancel_job") {
+    const ctx = activeJobs.get(msg.job_id);
+    if (ctx) ctx.cancelled = true;
+    return;
+  }
+}
+
+// ─── Popup & Lifecycle Events ────────────────────────────────────────────────
+
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg && msg.type === "sw_sleep") {
+    const ms = Math.max(0, Math.min(Number(msg.ms) || 0, 15000));
+    setTimeout(() => sendResponse({ ok: true }), ms);
+    return true;
+  }
+  (async () => {
+    if (msg.type === "popup_get_state") {
+      const cfg = await loadConfig();
+      const tabs = await listSupportedTabs();
+      const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      sendResponse({
+        connected: wsConnected,
+        port: cfg.port,
+        hasToken: Boolean(cfg.token),
+        tokenPreview: cfg.token ? cfg.token.slice(0, 8) + "…" : "",
+        bindings: cachedBindings,
+        tabs,
+        activeTab: activeTab
+          ? {
+              tab_id: activeTab.id,
+              site: classifySite(activeTab.url),
+              url: activeTab.url || "",
+              title: activeTab.title || "",
+            }
+          : null,
+        activeJobCount: activeJobs.size,
+      });
+      return;
+    }
+    if (msg.type === "popup_save_config") {
+      await chrome.storage.local.set({
+        port: Number(msg.port) || DEFAULT_PORT,
+        token: String(msg.token || "").trim(),
+      });
+      if (ws) {
+        try {
+          ws.close();
+        } catch (_e) {}
+      }
+      ws = null;
+      await connectWS();
+      sendResponse({ ok: true });
+      return;
+    }
+    if (msg.type === "popup_bind_alias") {
+      if (!wsConnected) {
+        sendResponse({ ok: false, error: "Daemon not connected" });
+        return;
+      }
+      sendWS({
+        type: "bind_alias",
+        alias: msg.alias,
+        site: msg.site,
+        tab_id: msg.tab_id,
+        thread_url: msg.thread_url,
+        title: msg.title || "",
+        remove: Boolean(msg.remove),
+      });
+      if (!msg.remove && msg.tab_id != null) {
+        try {
+          await chrome.tabs.update(msg.tab_id, { autoDiscardable: false });
+        } catch (_e) {}
+      }
+      sendResponse({ ok: true });
+      return;
+    }
+    if (msg.type === "popup_test_extract") {
+      await ensureContentScript(msg.tab_id);
+      const res = await chrome.tabs.sendMessage(msg.tab_id, { action: "read_last" });
+      sendResponse(res || { ok: false, error: "No response from content script" });
+      return;
+    }
+    sendResponse({ ok: false, error: "Unknown popup request" });
+  })().catch((err) => sendResponse({ ok: false, error: String(err) }));
+  return true;
+});
+
+// Keep tab list updated when user opens/closes/navigates supported tabs
+async function broadcastTabs() {
+  if (!wsConnected) return;
+  const tabs = await listSupportedTabs();
+  sendWS({ type: "tabs_update", tabs });
+}
+
+chrome.tabs.onRemoved.addListener(() => broadcastTabs());
+chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
+  if ((changeInfo.status === "complete" || changeInfo.url) && classifySite(tab.url)) {
+    broadcastTabs();
+  }
+});
+
+// Alarm wakes MV3 service worker if idle and reconnects cleanly
+chrome.alarms.create("relay-watchdog", { periodInMinutes: 1 });
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === "relay-watchdog") {
+    connectWS();
+  }
+});
+
+chrome.runtime.onStartup.addListener(() => connectWS());
+chrome.runtime.onInstalled.addListener(() => connectWS());
+connectWS();

@@ -1,0 +1,1903 @@
+#!/usr/bin/env python3
+"""Local HTTP + WebSocket bridge daemon for Web Markdown Relay.
+
+Pure Python stdlib (asyncio). Binds strictly to 127.0.0.1 so both WSL2 clients
+(Codex CLI, Claude Code, scripts) and Windows clients (Chrome extension,
+Antigravity App via WSL2 localhostForwarding) share the same endpoint with zero
+firewall changes and zero external dependencies.
+
+Contract:
+  - Extension connects via WebSocket: ws://127.0.0.1:<port>/ws?token=<token>
+  - Clients (MCP / CLI) talk HTTP JSON: http://127.0.0.1:<port>/api/<endpoint>
+    with header X-Relay-Token: <token>
+  - Input: one or more local .md/.txt/.json/.pdf files + optional prompt
+  - Output: clean Markdown written atomically to output_md (+ .meta.json sidecar)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import json
+import mimetypes
+import os
+import re
+import secrets
+import shutil
+import signal
+import struct
+import sys
+import tempfile
+import time
+import urllib.parse
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+HOST = os.environ.get("WEB_MD_RELAY_HOST", "127.0.0.1")
+PORT = int(os.environ.get("WEB_MD_RELAY_PORT", "18765"))
+STATE_DIR = Path(
+    os.environ.get("WEB_MD_RELAY_STATE_DIR", str(Path.home() / ".aris" / "web-md-relay"))
+).expanduser().resolve()
+TOKEN_FILE = STATE_DIR / "token"
+PID_FILE = STATE_DIR / "daemon.pid"
+BINDINGS_FILE = STATE_DIR / "bindings.json"
+JOBS_DIR = STATE_DIR / "jobs"
+LOG_FILE = STATE_DIR / "daemon.log"
+
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+MAX_HTTP_BODY = 128 * 1024 * 1024  # 128 MB
+MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024  # 25 MB per file
+ALLOWED_WS_ORIGINS_PREFIX = ("chrome-extension://", "extension://")
+
+
+# ─── Path & token helpers ────────────────────────────────────────────────────
+
+def ensure_state_dir() -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    JOBS_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(STATE_DIR, 0o700)
+    except OSError:
+        pass
+
+
+def load_or_create_token() -> str:
+    ensure_state_dir()
+    env_tok = os.environ.get("WEB_MD_RELAY_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    if TOKEN_FILE.is_file():
+        tok = TOKEN_FILE.read_text(encoding="utf-8").strip()
+        if tok:
+            return tok
+    tok = secrets.token_hex(24)
+    fd, tmp = tempfile.mkstemp(prefix="token-", dir=STATE_DIR)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(tok + "\n")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, TOKEN_FILE)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    return tok
+
+
+def normalize_local_path(raw: str) -> Path:
+    """Convert Windows / WSL UNC paths into native Path for the current OS."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("path must be a nonempty string")
+    s = raw.strip()
+    if os.name != "nt":
+        # Running inside WSL / Linux:
+        # 1) \\wsl.localhost\<distro>\path or \\wsl$\<distro>\path -> /path
+        m = re.match(r"^(?:\\\\|//)(?:wsl\.localhost|wsl\$)[\\/][^\\/]+([\\/].*)$", s, re.I)
+        if m:
+            s = m.group(1).replace("\\", "/")
+        else:
+            # 2) C:\Users\... or C:/Users/... -> /mnt/c/Users/...
+            m2 = re.match(r"^([A-Za-z]):[\\/](.*)$", s)
+            if m2:
+                drive = m2.group(1).lower()
+                rest = m2.group(2).replace("\\", "/")
+                s = f"/mnt/{drive}/{rest}"
+    p = Path(s).expanduser()
+    if not p.is_absolute():
+        raise ValueError(f"path must be absolute: {raw!r}")
+    return p.resolve()
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".relay-", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def guess_mime(path: Path) -> str:
+    ext = path.suffix.lower()
+    if ext in {".md", ".markdown"}:
+        # text/plain is universally accepted by both ChatGPT and Gemini file uploaders
+        # while preserving the .md filename.
+        return "text/plain"
+    if ext == ".json":
+        return "application/json"
+    if ext == ".pdf":
+        return "application/pdf"
+    if ext in {".txt", ".csv", ".tsv", ".yaml", ".yml", ".tex", ".py", ".log"}:
+        return "text/plain"
+    mime, _ = mimetypes.guess_type(str(path))
+    return mime or "application/octet-stream"
+
+
+def load_attachments(paths: list[str]) -> list[dict[str, Any]]:
+    attachments: list[dict[str, Any]] = []
+    for raw in paths:
+        p = normalize_local_path(raw)
+        if not p.is_file():
+            raise FileNotFoundError(f"attachment not found: {raw} (resolved: {p})")
+        data = p.read_bytes()
+        if len(data) > MAX_ATTACHMENT_BYTES:
+            raise ValueError(
+                f"attachment exceeds {MAX_ATTACHMENT_BYTES // (1024 * 1024)} MB limit: {p.name}"
+            )
+        text_preview = None
+        if p.suffix.lower() in {".md", ".markdown", ".txt", ".json", ".yaml", ".yml", ".tex", ".py", ".csv"}:
+            text_preview = data.decode("utf-8", errors="replace")
+        attachments.append(
+            {
+                "name": p.name,
+                "sourcePath": str(p),
+                "mimeType": guess_mime(p),
+                "sizeBytes": len(data),
+                "contentBase64": base64.b64encode(data).decode("ascii"),
+                "textContent": text_preview,
+            }
+        )
+    return attachments
+
+
+def build_inline_bundle(prompt: str, attachments: list[dict[str, Any]]) -> str:
+    parts: list[str] = []
+    if prompt.strip():
+        parts.append(prompt.strip())
+    for att in attachments:
+        if att.get("textContent") is None:
+            raise ValueError(f"inline mode only supports text/markdown files, got binary: {att['name']}")
+        parts.append(f"\n\n===== BEGIN FILE: {att['name']} =====\n{att['textContent']}\n===== END FILE: {att['name']} =====")
+    return "".join(parts).strip()
+
+
+# ─── RFC 6455 WebSocket framing (pure stdlib) ────────────────────────────────
+
+class WebSocketClosed(Exception):
+    pass
+
+
+class WebSocketConnection:
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self.reader = reader
+        self.writer = writer
+        self.closed = False
+        self._send_lock = asyncio.Lock()
+
+    async def send_frame(self, opcode: int, payload: bytes) -> None:
+        if self.closed:
+            raise WebSocketClosed("socket closed")
+        async with self._send_lock:
+            header = bytearray()
+            header.append(0x80 | (opcode & 0x0F))
+            length = len(payload)
+            if length < 126:
+                header.append(length)
+            elif length < 65536:
+                header.append(126)
+                header.extend(struct.pack("!H", length))
+            else:
+                header.append(127)
+                header.extend(struct.pack("!Q", length))
+            self.writer.write(bytes(header) + payload)
+            await self.writer.drain()
+
+    async def send_json(self, obj: dict[str, Any]) -> None:
+        data = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        await self.send_frame(0x1, data)
+
+    async def send_pong(self, payload: bytes = b"") -> None:
+        await self.send_frame(0xA, payload[:125])
+
+    async def send_ping(self, payload: bytes = b"ka") -> None:
+        await self.send_frame(0x9, payload[:125])
+
+    async def close(self, code: int = 1000, reason: str = "") -> None:
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            body = struct.pack("!H", code) + reason.encode("utf-8")[:120]
+            self.writer.write(bytes([0x88, len(body)]) + body)
+            await self.writer.drain()
+        except OSError:
+            pass
+        try:
+            self.writer.close()
+            await self.writer.wait_closed()
+        except OSError:
+            pass
+
+    async def recv_message(self) -> str:
+        """Read one complete WebSocket text message (handling fragmentation & pings)."""
+        chunks: list[bytes] = []
+        msg_opcode: int | None = None
+        while True:
+            try:
+                head = await self.reader.readexactly(2)
+            except (asyncio.IncompleteReadError, ConnectionError, OSError) as exc:
+                self.closed = True
+                raise WebSocketClosed("EOF") from exc
+            b1, b2 = head[0], head[1]
+            fin = bool(b1 & 0x80)
+            opcode = b1 & 0x0F
+            masked = bool(b2 & 0x80)
+            length = b2 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", await self.reader.readexactly(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", await self.reader.readexactly(8))[0]
+            if length > MAX_HTTP_BODY:
+                await self.close(1009, "message too large")
+                raise WebSocketClosed("frame too large")
+            mask_key = await self.reader.readexactly(4) if masked else b""
+            payload = await self.reader.readexactly(length) if length else b""
+            if masked and payload:
+                payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+
+            if opcode == 0x8:  # close
+                await self.close(1000)
+                raise WebSocketClosed("peer closed")
+            if opcode == 0x9:  # ping
+                await self.send_pong(payload)
+                continue
+            if opcode == 0xA:  # pong
+                continue
+
+            if opcode in (0x1, 0x2):
+                msg_opcode = opcode
+                chunks = [payload]
+            elif opcode == 0x0:
+                if msg_opcode is None:
+                    await self.close(1002, "unexpected continuation")
+                    raise WebSocketClosed("protocol error")
+                chunks.append(payload)
+            else:
+                await self.close(1002, "unsupported opcode")
+                raise WebSocketClosed("unsupported opcode")
+
+            if fin:
+                full = b"".join(chunks)
+                return full.decode("utf-8", errors="replace")
+
+
+def derive_new_thread_url(thread_url: str | None, site: str | None = None) -> str:
+    """Derive a clean new-chat URL while preserving ChatGPT Project or Gemini Gem/account scope."""
+    u = (thread_url or "").split("?")[0].split("#")[0].rstrip("/")
+    low = u.lower()
+    if (site == "chatgpt") or ("chatgpt.com" in low or "chat.openai.com" in low):
+        m_proj = re.match(r"^(https://(?:chatgpt\.com|chat\.openai\.com)/g/[^/]+)(?:/.*)?$", u, re.I)
+        if m_proj:
+            return f"{m_proj.group(1)}/project"
+        return "https://chatgpt.com/"
+    if (site == "gemini") or ("gemini.google.com" in low):
+        m_gem = re.match(r"^(https://gemini\.google\.com(?:/u/\d+)?/gem/[^/]+)(?:/.*)?$", u, re.I)
+        if m_gem:
+            return m_gem.group(1)
+        m_app = re.match(r"^(https://gemini\.google\.com(?:/u/\d+)?)/(?:app|chat)(?:/.*)?$", u, re.I)
+        if m_app:
+            return f"{m_app.group(1)}/app"
+        return "https://gemini.google.com/app"
+    return u or "https://chatgpt.com/"
+
+
+def build_project_alias(project_name: str, site: str, task_type: str | None = None) -> str:
+    """Build standardized '<project>-<code|paper>-<gpt|gemini>' (or '<project>-<gpt|gemini>') alias."""
+    raw = Path(project_name.rstrip("\\/")).name if ("/" in project_name or "\\" in project_name) else project_name
+    clean = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff._-]+", "-", raw.strip()).strip("-")
+    clean = re.sub(r"-+", "-", clean) or "project"
+    suffix = "gemini" if site == "gemini" else "gpt"
+    tt = (task_type or "").strip().lower()
+    if tt in {"code", "paper"}:
+        tail = f"-{tt}-{suffix}"
+        if clean.lower().endswith(tail):
+            return clean
+        # Strip trailing bare -gpt / -gemini if present so we don't duplicate
+        clean = re.sub(rf"-{suffix}$", "", clean, flags=re.I)
+        return f"{clean}{tail}"
+    if clean.lower().endswith(f"-{suffix}"):
+        return clean
+    return f"{clean}-{suffix}"
+
+
+def default_model_and_effort_for_site(site: str) -> tuple[str, str]:
+    """Default top-tier model & max reasoning effort per web site."""
+    if site == "gemini":
+        return ("Neon", "max")
+    return ("6 Pro", "max")
+
+
+def is_specific_conversation_url(url: str | None) -> bool:
+    u = (url or "").split("?")[0].split("#")[0].rstrip("/").lower()
+    if re.match(r"^https://(chatgpt\.com|chat\.openai\.com)(/g/[^/]+)?/c/[^/]+$", u):
+        return True
+    if re.match(r"^https://gemini\.google\.com(/u/\d+)?/(app|gem/[^/]+)/[^/]+$", u):
+        return True
+    return False
+
+
+# ─── Relay State & Job Manager ───────────────────────────────────────────────
+
+@dataclass
+class RelayJob:
+    job_id: str
+    kind: str  # "send" | "read_last"
+    state: str  # queued | dispatching | sending | generating | waiting_human | done | error | cancelled
+    created_at: float
+    updated_at: float
+    target: dict[str, Any]
+    prompt: str
+    mode: str
+    attachment_paths: list[str]
+    output_md: str
+    timeout_sec: float
+    stable_sec: float
+    include_frontmatter: bool = False
+    download_attachments: bool = False
+    attachments_dir: str | None = None
+    tab_id: int | None = None
+    thread_url: str | None = None
+    site: str | None = None
+    model_label: str | None = None
+    delivery_mode: str | None = None
+    phase_detail: str = ""
+    waiting_reason: str | None = None
+    current_chars: int = 0
+    error: str | None = None
+    error_code: str | None = None
+    thread_limit_reached: bool = False
+    suggested_new_thread_url: str | None = None
+    response_chars: int = 0
+    response_preview: str = ""
+    downloaded_attachments: list[dict[str, Any]] = field(default_factory=list)
+    meta_path: str | None = None
+    finished_at: float | None = None
+    _event: asyncio.Event = field(default_factory=asyncio.Event, repr=False, compare=False)
+    _payload_attachments: list[dict[str, Any]] = field(default_factory=list, repr=False, compare=False)
+
+    def to_public(self) -> dict[str, Any]:
+        now = time.time()
+        elapsed = round((self.finished_at or now) - self.created_at, 1)
+        return {
+            "job_id": self.job_id,
+            "kind": self.kind,
+            "state": self.state,
+            "done": self.state in {"done", "error", "cancelled"},
+            "site": self.site,
+            "tab_id": self.tab_id,
+            "thread_url": self.thread_url,
+            "model_label": self.model_label,
+            "target": self.target,
+            "mode": self.mode,
+            "delivery_mode": self.delivery_mode,
+            "attachment_paths": self.attachment_paths,
+            "download_attachments": self.download_attachments,
+            "attachments_dir": self.attachments_dir,
+            "downloaded_attachments": self.downloaded_attachments,
+            "output_md": self.output_md,
+            "meta_path": self.meta_path,
+            "elapsed_sec": elapsed,
+            "timeout_sec": self.timeout_sec,
+            "phase_detail": self.phase_detail,
+            "waiting_reason": self.waiting_reason,
+            "current_chars": self.current_chars,
+            "response_chars": self.response_chars,
+            "response_preview": self.response_preview,
+            "error": self.error,
+            "error_code": self.error_code,
+            "thread_limit_reached": self.thread_limit_reached,
+            "suggested_new_thread_url": self.suggested_new_thread_url,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "finished_at": self.finished_at,
+        }
+
+
+@dataclass
+class ExtClient:
+    client_id: str
+    ws: WebSocketConnection
+    info: dict[str, Any]
+    connected_at: float
+    last_seen: float
+    tabs: list[dict[str, Any]] = field(default_factory=list)
+
+
+class RelayHub:
+    def __init__(self, token: str) -> None:
+        self.token = token
+        self.started_at = time.time()
+        self.ext_clients: dict[str, ExtClient] = {}
+        self.ext_info: dict[str, Any] = {}
+        self.ext_connected_at: float | None = None
+        self.ext_last_seen: float | None = None
+        self.tabs: list[dict[str, Any]] = []
+        self.bindings: dict[str, dict[str, Any]] = self._load_bindings()
+        self.jobs: dict[str, RelayJob] = {}
+        self._load_persisted_jobs()
+        self._tab_locks: dict[str, asyncio.Lock] = {}
+        self._pending_rpc: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._job_tasks: dict[str, asyncio.Task[None]] = {}
+        self._job_clients: dict[str, str] = {}
+
+    @property
+    def ext_ws(self) -> WebSocketConnection | None:
+        for c in self._active_clients():
+            return c.ws
+        return None
+
+    def _active_clients(self) -> list[ExtClient]:
+        return [c for c in self.ext_clients.values() if not c.ws.closed]
+
+    def _rebuild_tabs(self) -> list[dict[str, Any]]:
+        merged: list[dict[str, Any]] = []
+        for cid, c in list(self.ext_clients.items()):
+            if c.ws.closed:
+                continue
+            for t in c.tabs:
+                item = dict(t)
+                item["client_id"] = cid
+                merged.append(item)
+        self.tabs = merged
+        return merged
+
+    async def broadcast_bindings(self) -> None:
+        for c in self._active_clients():
+            try:
+                await c.ws.send_json({"type": "bindings_sync", "bindings": self.bindings})
+            except Exception:
+                pass
+
+    def _pick_client(
+        self,
+        *,
+        target: dict[str, Any] | None = None,
+        site: str | None = None,
+        client_id: str | None = None,
+    ) -> ExtClient:
+        active = self._active_clients()
+        if not active:
+            raise RuntimeError(
+                "Chrome extension is not connected to daemon. "
+                "Load the unpacked extension in Chrome and confirm its badge shows ON."
+            )
+        if len(active) == 1:
+            return active[0]
+
+        tgt = target or {}
+        # 1. Explicit client_id or saved binding client_id
+        want_cid = client_id or tgt.get("client_id")
+        if not want_cid and tgt.get("alias"):
+            b = self.bindings.get(str(tgt["alias"]))
+            if b:
+                want_cid = b.get("client_id")
+
+        # 2. Exact open tab_id match across profiles (highest truth!)
+        want_tab_id = tgt.get("tab_id")
+        if want_tab_id is not None:
+            for c in active:
+                if any(t.get("tab_id") == want_tab_id for t in c.tabs):
+                    return c
+
+        # 3. Exact conversation thread_url match across profiles
+        want_url = (tgt.get("thread_url") or "").split("?")[0].split("#")[0].rstrip("/")
+        if want_url and is_specific_conversation_url(want_url):
+            for c in active:
+                for t in c.tabs:
+                    tu = (t.get("url") or "").split("?")[0].split("#")[0].rstrip("/")
+                    if tu == want_url or tu.startswith(want_url + "/"):
+                        return c
+
+        if want_cid and want_cid in self.ext_clients and not self.ext_clients[want_cid].ws.closed:
+            return self.ext_clients[want_cid]
+
+        # 4. Site affinity: prefer the Chrome profile that already has active chats on this site
+        want_site = site or tgt.get("site")
+        if want_site:
+            def _site_score(c: ExtClient) -> tuple[int, int, float]:
+                site_tabs = [t for t in c.tabs if t.get("site") == want_site]
+                specific = sum(1 for t in site_tabs if is_specific_conversation_url(t.get("url")))
+                return (specific, len(site_tabs), c.last_seen)
+
+            ranked = sorted(active, key=_site_score, reverse=True)
+            if _site_score(ranked[0])[1] > 0:
+                return ranked[0]
+
+        # 5. Fallback: most recently active profile
+        return max(active, key=lambda c: c.last_seen)
+
+    def _load_bindings(self) -> dict[str, dict[str, Any]]:
+        if BINDINGS_FILE.is_file():
+            try:
+                data = json.loads(BINDINGS_FILE.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except (OSError, ValueError):
+                pass
+        return {}
+
+    def _save_bindings(self) -> None:
+        atomic_write_text(BINDINGS_FILE, json.dumps(self.bindings, ensure_ascii=False, indent=2) + "\n")
+
+    def _persist_job(self, job: RelayJob) -> None:
+        p = JOBS_DIR / f"{job.job_id}.json"
+        atomic_write_text(p, json.dumps(job.to_public(), ensure_ascii=False, indent=2) + "\n")
+
+    def _load_persisted_jobs(self) -> None:
+        if not JOBS_DIR.is_dir():
+            return
+        for p in sorted(JOBS_DIR.glob("*.json"))[-100:]:
+            try:
+                d = json.loads(p.read_text(encoding="utf-8"))
+                state = d.get("state", "error")
+                if state not in {"done", "error", "cancelled"}:
+                    state = "error"
+                    d["error"] = "daemon restarted while job was in flight"
+                    d["finished_at"] = time.time()
+                job = RelayJob(
+                    job_id=d["job_id"],
+                    kind=d.get("kind", "send"),
+                    state=state,
+                    created_at=d.get("created_at", time.time()),
+                    updated_at=d.get("updated_at", time.time()),
+                    target=d.get("target") or {},
+                    prompt="",
+                    mode=d.get("mode", "attach"),
+                    attachment_paths=d.get("attachment_paths") or [],
+                    output_md=d.get("output_md", ""),
+                    timeout_sec=d.get("timeout_sec", 1800),
+                    stable_sec=6.0,
+                    tab_id=d.get("tab_id"),
+                    thread_url=d.get("thread_url"),
+                    site=d.get("site"),
+                    model_label=d.get("model_label"),
+                    delivery_mode=d.get("delivery_mode"),
+                    phase_detail=d.get("phase_detail", ""),
+                    waiting_reason=d.get("waiting_reason"),
+                    current_chars=d.get("current_chars", 0),
+                    error=d.get("error"),
+                    error_code=d.get("error_code"),
+                    thread_limit_reached=bool(d.get("thread_limit_reached", False)),
+                    suggested_new_thread_url=d.get("suggested_new_thread_url"),
+                    response_chars=d.get("response_chars", 0),
+                    response_preview=d.get("response_preview", ""),
+                    download_attachments=bool(d.get("download_attachments", False)),
+                    attachments_dir=d.get("attachments_dir"),
+                    downloaded_attachments=d.get("downloaded_attachments") or [],
+                    meta_path=d.get("meta_path"),
+                    finished_at=d.get("finished_at"),
+                )
+                job._event.set()
+                self.jobs[job.job_id] = job
+            except Exception:
+                continue
+
+    def _notify_job(self, job: RelayJob) -> None:
+        job.updated_at = time.time()
+        self._persist_job(job)
+        job._event.set()
+        if job.state not in {"done", "error", "cancelled"}:
+            # Clear right away on next waiter cycle via fresh replace
+            job._event = asyncio.Event()
+
+    def _lock_key(self, target: dict[str, Any]) -> str:
+        if target.get("alias"):
+            return f"alias:{target['alias']}"
+        if target.get("tab_id") is not None:
+            return f"tab:{target['tab_id']}"
+        if target.get("thread_url"):
+            return f"url:{target['thread_url'].split('?')[0]}"
+        return f"site:{target.get('site', 'chatgpt')}"
+
+    def _get_lock(self, key: str) -> asyncio.Lock:
+        if key not in self._tab_locks:
+            self._tab_locks[key] = asyncio.Lock()
+        return self._tab_locks[key]
+
+    async def register_extension(self, ws: WebSocketConnection, hello: dict[str, Any]) -> ExtClient:
+        tabs = hello.get("tabs") if isinstance(hello.get("tabs"), list) else []
+        raw_pid = str(hello.get("profile_id") or "").strip()
+        if raw_pid:
+            cid = raw_pid
+        else:
+            win_ids = sorted({int(t["window_id"]) for t in tabs if t.get("window_id") is not None})
+            cid = f"win:{win_ids[0]}" if win_ids else f"conn:{uuid.uuid4().hex[:8]}"
+
+        now = time.time()
+        info = {
+            "version": hello.get("version", "unknown"),
+            "userAgent": hello.get("userAgent", ""),
+            "client_id": cid,
+        }
+        old = self.ext_clients.get(cid)
+        client = ExtClient(
+            client_id=cid,
+            ws=ws,
+            info=info,
+            connected_at=now,
+            last_seen=now,
+            tabs=list(tabs),
+        )
+        self.ext_clients[cid] = client
+        self.ext_info = info
+        self.ext_connected_at = now
+        self.ext_last_seen = now
+        self._rebuild_tabs()
+        if old and old.ws is not ws and not old.ws.closed:
+            await old.ws.close(1000, "replaced by newer extension connection for same profile")
+        await ws.send_json({"type": "hello_ack", "bindings": self.bindings, "client_id": cid})
+        return client
+
+    def unregister_extension(self, ws: WebSocketConnection) -> None:
+        removed = False
+        for cid, c in list(self.ext_clients.items()):
+            if c.ws is ws:
+                del self.ext_clients[cid]
+                removed = True
+        if removed:
+            self._rebuild_tabs()
+
+    def _upsert_binding(
+        self,
+        alias: str,
+        *,
+        site: str | None,
+        tab_id: int | None,
+        thread_url: str | None,
+        title: str = "",
+        model_label: str | None = None,
+        client_id: str | None = None,
+        rollover_reason: str | None = None,
+    ) -> dict[str, Any]:
+        old = self.bindings.get(alias) or {}
+        prev_threads: list[dict[str, Any]] = list(old.get("previous_threads") or [])
+        old_url = old.get("thread_url")
+        if (
+            old_url
+            and thread_url
+            and old_url.split("?")[0].rstrip("/") != thread_url.split("?")[0].rstrip("/")
+            and is_specific_conversation_url(old_url)
+        ):
+            if not any(p.get("thread_url") == old_url for p in prev_threads):
+                prev_threads.append(
+                    {
+                        "thread_url": old_url,
+                        "title": old.get("title", ""),
+                        "model_label": old.get("model_label"),
+                        "retired_at": time.time(),
+                        "reason": rollover_reason or "rebound",
+                    }
+                )
+            prev_threads = prev_threads[-50:]
+
+        entry: dict[str, Any] = {
+            "alias": alias,
+            "site": site or old.get("site"),
+            "tab_id": tab_id if tab_id is not None else old.get("tab_id"),
+            "thread_url": thread_url or old_url,
+            "title": title or old.get("title", ""),
+            "model_label": model_label or old.get("model_label"),
+            "updated_at": time.time(),
+        }
+        cid = client_id or old.get("client_id")
+        if cid:
+            entry["client_id"] = cid
+        if prev_threads:
+            entry["previous_threads"] = prev_threads
+        self.bindings[alias] = entry
+        self._save_bindings()
+        return entry
+
+    async def create_and_bind_thread(
+        self,
+        *,
+        site: str,
+        alias: str | None = None,
+        project_name: str | None = None,
+        task_type: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        open_url: str | None = None,
+        auto_bind: bool = True,
+        force_bind: bool = False,
+    ) -> dict[str, Any]:
+        if site not in {"chatgpt", "gemini"}:
+            raise ValueError("site must be 'chatgpt' or 'gemini'")
+        tt = (task_type or "").strip().lower() or None
+        if tt is not None and tt not in {"code", "paper"}:
+            raise ValueError("task_type must be 'code' or 'paper'")
+        final_alias = (alias or "").strip()
+        if not final_alias and project_name:
+            final_alias = build_project_alias(project_name, site, task_type=tt)
+        if not final_alias:
+            raise ValueError("alias or project_name is required")
+
+        def_model, def_effort = default_model_and_effort_for_site(site)
+        req_model = model if model is not None else def_model
+        req_effort = effort if effort is not None else def_effort
+        target_url = open_url or ("https://gemini.google.com/app" if site == "gemini" else "https://chatgpt.com/")
+
+        client = self._pick_client(site=site)
+        res = await self.rpc_extension(
+            "open_new_thread",
+            {
+                "url": target_url,
+                "site": site,
+                "select_model": req_model,
+                "select_effort": req_effort,
+                "expected_model": req_model,
+            },
+            timeout=45.0,
+            client=client,
+        )
+        if not res.get("ok"):
+            raise RuntimeError(str(res.get("error") or "failed to create background thread"))
+
+        waiting_human = res.get("waiting_human")
+        actual_model = res.get("model_label")
+        model_matches = bool(res.get("model_matches", True))
+        should_bind = auto_bind and (not waiting_human) and (model_matches or force_bind or not req_model)
+
+        binding = None
+        if should_bind:
+            binding = self._upsert_binding(
+                final_alias,
+                site=res.get("site") or site,
+                tab_id=res.get("tab_id"),
+                thread_url=res.get("url") or target_url,
+                title=res.get("title") or "",
+                model_label=actual_model or req_model,
+                client_id=client.client_id,
+                rollover_reason="new_thread",
+            )
+            await self.broadcast_bindings()
+
+        return {
+            "ok": True,
+            "alias": final_alias,
+            "site": res.get("site") or site,
+            "bound": bool(binding),
+            "needs_model_switch": bool(req_model and not model_matches),
+            "waiting_human": waiting_human,
+            "requested_model": req_model,
+            "requested_effort": req_effort,
+            "actual_model": actual_model,
+            "tab_id": res.get("tab_id"),
+            "url": res.get("url") or target_url,
+            "binding": binding,
+            "model_selection": res.get("model_selection"),
+            "tab": res,
+        }
+
+    async def rollover_alias(
+        self,
+        alias: str,
+        *,
+        expected_model: str | None = None,
+        select_effort: str | None = None,
+        open_url: str | None = None,
+        site: str | None = None,
+        force_bind: bool = False,
+        reason: str = "thread_limit_reached",
+    ) -> dict[str, Any]:
+        old = self.bindings.get(alias)
+        if not old and not open_url and not site:
+            raise ValueError(
+                f"unknown alias {alias!r}; pass open_url or site, or bind the alias first"
+            )
+        target_site = site or (old.get("site") if old else None)
+        if not target_site and open_url:
+            low = open_url.lower()
+            if "chatgpt.com" in low or "chat.openai.com" in low:
+                target_site = "chatgpt"
+            elif "gemini.google.com" in low:
+                target_site = "gemini"
+        target_url = open_url or derive_new_thread_url(old.get("thread_url") if old else None, target_site)
+        exp_model = expected_model if expected_model is not None else (old.get("model_label") if old else None)
+
+        client = self._pick_client(
+            target={"alias": alias, "site": target_site, "tab_id": old.get("tab_id") if old else None, "thread_url": old.get("thread_url") if old else None},
+            site=target_site,
+            client_id=old.get("client_id") if old else None,
+        )
+        res = await self.rpc_extension(
+            "open_new_thread",
+            {
+                "url": target_url,
+                "site": target_site or "chatgpt",
+                "expected_model": exp_model,
+                "select_model": exp_model,
+                "select_effort": select_effort,
+            },
+            timeout=45.0,
+            client=client,
+        )
+        if not res.get("ok"):
+            raise RuntimeError(str(res.get("error") or "failed to open new background thread"))
+
+        waiting_human = res.get("waiting_human")
+        actual_model = res.get("model_label")
+        model_matches = bool(res.get("model_matches", True))
+        should_rebind = (not waiting_human) and (model_matches or force_bind or not exp_model)
+
+        if should_rebind:
+            binding = self._upsert_binding(
+                alias,
+                site=res.get("site") or target_site,
+                tab_id=res.get("tab_id"),
+                thread_url=res.get("url") or target_url,
+                title=res.get("title") or "",
+                model_label=actual_model or exp_model,
+                client_id=client.client_id,
+                rollover_reason=reason,
+            )
+            await self.broadcast_bindings()
+            return {
+                "ok": True,
+                "alias": alias,
+                "rebound": True,
+                "needs_model_switch": False,
+                "waiting_human": None,
+                "expected_model": exp_model,
+                "actual_model": actual_model,
+                "previous_thread_url": old.get("thread_url") if old else None,
+                "binding": binding,
+                "tab": res,
+            }
+
+        return {
+            "ok": True,
+            "alias": alias,
+            "rebound": False,
+            "needs_model_switch": bool(exp_model and not model_matches),
+            "waiting_human": waiting_human,
+            "expected_model": exp_model,
+            "actual_model": actual_model,
+            "previous_thread_url": old.get("thread_url") if old else None,
+            "opened_tab_id": res.get("tab_id"),
+            "opened_url": res.get("url") or target_url,
+            "message": (
+                waiting_human
+                or f"Opened background tab {res.get('tab_id')} at {res.get('url') or target_url}, "
+                f"but detected model {actual_model!r} != expected {exp_model!r}. "
+                f"Switch model in Chrome, then rebind alias {alias!r} (or call rollover with force_bind=true)."
+            ),
+            "tab": res,
+        }
+
+    async def handle_ext_message(self, msg: dict[str, Any], client: ExtClient | None = None) -> None:
+        now = time.time()
+        self.ext_last_seen = now
+        if client is not None:
+            client.last_seen = now
+        mtype = msg.get("type")
+        if mtype == "ping":
+            ws = client.ws if client else self.ext_ws
+            if ws and not ws.closed:
+                await ws.send_json({"type": "pong", "ts": now})
+            return
+        if mtype == "tabs_update":
+            if isinstance(msg.get("tabs"), list):
+                if client is not None:
+                    client.tabs = msg["tabs"]
+                    self._rebuild_tabs()
+                else:
+                    self.tabs = msg["tabs"]
+            return
+        if mtype == "bind_alias":
+            alias = str(msg.get("alias", "")).strip()
+            if alias:
+                if msg.get("remove"):
+                    self.bindings.pop(alias, None)
+                    self._save_bindings()
+                else:
+                    self._upsert_binding(
+                        alias,
+                        site=msg.get("site"),
+                        tab_id=msg.get("tab_id"),
+                        thread_url=msg.get("thread_url"),
+                        title=msg.get("title", ""),
+                        model_label=msg.get("model_label"),
+                        client_id=client.client_id if client else None,
+                    )
+                await self.broadcast_bindings()
+            return
+        if mtype == "rpc_result":
+            req_id = msg.get("req_id")
+            fut = self._pending_rpc.pop(req_id, None)
+            if fut and not fut.done():
+                fut.set_result(msg)
+            return
+        if mtype == "job_event":
+            await self._on_job_event(msg, client=client)
+            return
+
+    async def _on_job_event(self, msg: dict[str, Any], client: ExtClient | None = None) -> None:
+        job_id = msg.get("job_id")
+        job = self.jobs.get(job_id)
+        if not job or job.state in {"done", "error", "cancelled"}:
+            return
+
+        if msg.get("tab_id") is not None:
+            job.tab_id = msg["tab_id"]
+        if msg.get("model_label"):
+            job.model_label = str(msg["model_label"])
+        if msg.get("thread_limit_reached"):
+            job.thread_limit_reached = True
+        if msg.get("suggested_new_thread_url"):
+            job.suggested_new_thread_url = str(msg["suggested_new_thread_url"])
+        if msg.get("thread_url"):
+            job.thread_url = msg["thread_url"]
+            # Keep bound alias URL/title/model fresh (e.g. when a rollover tab transitions /project -> /c/<new-id>)
+            alias = job.target.get("alias")
+            if alias and alias in self.bindings:
+                self._upsert_binding(
+                    alias,
+                    site=msg.get("site") or job.site,
+                    tab_id=job.tab_id,
+                    thread_url=job.thread_url,
+                    title=str(msg.get("title") or ""),
+                    model_label=job.model_label,
+                    client_id=client.client_id if client else None,
+                    rollover_reason="auto_nav",
+                )
+        elif job.model_label:
+            alias = job.target.get("alias")
+            if alias and alias in self.bindings and self.bindings[alias].get("model_label") != job.model_label:
+                self.bindings[alias]["model_label"] = job.model_label
+                self.bindings[alias]["updated_at"] = time.time()
+                self._save_bindings()
+        if msg.get("site"):
+            job.site = msg["site"]
+        if msg.get("delivery_mode"):
+            job.delivery_mode = msg["delivery_mode"]
+
+        ev = msg.get("event")
+        if ev == "progress":
+            new_state = msg.get("state") or job.state
+            if new_state in {"sending", "generating", "waiting_human"}:
+                job.state = new_state
+            job.phase_detail = str(msg.get("detail") or "")
+            job.waiting_reason = msg.get("waiting_reason")
+            if isinstance(msg.get("current_chars"), int):
+                job.current_chars = msg["current_chars"]
+            self._notify_job(job)
+        elif ev == "completed":
+            markdown = str(msg.get("markdown") or "").strip()
+            if not markdown:
+                job.state = "error"
+                job.error = "extension returned empty markdown response"
+                job.finished_at = time.time()
+                self._notify_job(job)
+                return
+            try:
+                self._write_output_files(
+                    job,
+                    markdown,
+                    msg.get("thoughts"),
+                    msg.get("downloaded_files") or [],
+                    msg.get("download_debug") or [],
+                )
+                job.state = "done"
+                job.response_chars = len(markdown)
+                job.response_preview = markdown[:400]
+                job.phase_detail = (
+                    "saved markdown output (thread length limit reached; rollover recommended before next send)"
+                    if job.thread_limit_reached
+                    else "saved markdown output"
+                )
+                job.waiting_reason = None
+                job.finished_at = time.time()
+            except Exception as exc:
+                job.state = "error"
+                job.error = f"failed writing output_md: {exc}"
+                job.finished_at = time.time()
+            self._notify_job(job)
+        elif ev == "failed":
+            job.state = "error"
+            job.error = str(msg.get("error") or "unknown extension error")
+            if msg.get("error_code"):
+                job.error_code = str(msg["error_code"])
+            if job.error_code == "thread_limit_reached" or msg.get("thread_limit_reached"):
+                job.thread_limit_reached = True
+                if not job.suggested_new_thread_url:
+                    job.suggested_new_thread_url = derive_new_thread_url(job.thread_url, job.site)
+            job.phase_detail = str(msg.get("detail") or "")
+            job.finished_at = time.time()
+            self._notify_job(job)
+
+    def _collect_downloaded_attachments(
+        self, job: RelayJob, out_path: Path, downloaded_files: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        if not downloaded_files:
+            return []
+        dest_dir = (
+            normalize_local_path(job.attachments_dir)
+            if job.attachments_dir
+            else (out_path.parent / "attachments")
+        )
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        collected: list[dict[str, Any]] = []
+        staging_dirs: set[Path] = set()
+        for item in downloaded_files:
+            # 1) Preferred 100% silent in-memory transfer (zero Chrome download UI, zero Downloads/ folder!)
+            b64 = item.get("contentBase64")
+            if isinstance(b64, str) and b64:
+                raw_bytes = base64.b64decode(b64)
+                safe_name = Path(item.get("filename") or "attachment.bin").name
+                target = dest_dir / safe_name
+                if target.exists():
+                    stem, suf = target.stem, target.suffix
+                    for idx in range(1, 100):
+                        cand = dest_dir / f"{stem}_{idx}{suf}"
+                        if not cand.exists():
+                            target = cand
+                            break
+                fd, tmp = tempfile.mkstemp(prefix=".att-", suffix=".tmp", dir=dest_dir)
+                try:
+                    with os.fdopen(fd, "wb") as fh:
+                        fh.write(raw_bytes)
+                    os.replace(tmp, target)
+                finally:
+                    if os.path.exists(tmp):
+                        os.unlink(tmp)
+                collected.append(
+                    {
+                        "name": target.name,
+                        "path": str(target),
+                        "size_bytes": len(raw_bytes),
+                        "mime": item.get("mime") or "",
+                    }
+                )
+                continue
+
+            # 2) Fallback: move staged file from Chrome Downloads
+            raw_full = item.get("fullPath") or ""
+            if not raw_full:
+                continue
+            try:
+                src = normalize_local_path(raw_full)
+            except ValueError:
+                continue
+            if not src.is_file():
+                continue
+            safe_name = Path(item.get("filename") or src.name).name
+            target = dest_dir / safe_name
+            if target.exists():
+                stem, suf = target.stem, target.suffix
+                for idx in range(1, 100):
+                    cand = dest_dir / f"{stem}_{idx}{suf}"
+                    if not cand.exists():
+                        target = cand
+                        break
+            if src.parent.name == job.job_id and src.parent.parent.name == "aris-relay":
+                staging_dirs.add(src.parent)
+            shutil.move(str(src), str(target))
+            collected.append(
+                {
+                    "name": target.name,
+                    "path": str(target),
+                    "size_bytes": target.stat().st_size,
+                    "mime": item.get("mime") or "",
+                }
+            )
+        # Clean up empty staging folders inside Windows Downloads/aris-relay/
+        for sdir in staging_dirs:
+            try:
+                if sdir.is_dir() and not any(sdir.iterdir()):
+                    sdir.rmdir()
+                parent = sdir.parent
+                if parent.name == "aris-relay" and parent.is_dir() and not any(parent.iterdir()):
+                    parent.rmdir()
+            except OSError:
+                pass
+        return collected
+
+    def _write_output_files(
+        self,
+        job: RelayJob,
+        markdown: str,
+        thoughts: str | None,
+        downloaded_files: list[dict[str, Any]] | None = None,
+        download_debug: list[dict[str, Any]] | None = None,
+    ) -> None:
+        out_path = normalize_local_path(job.output_md)
+        body = markdown
+        if job.include_frontmatter:
+            fm_lines = [
+                "---",
+                f"relay_job_id: {job.job_id}",
+                f"site: {job.site or ''}",
+                f"thread_url: {job.thread_url or ''}",
+                f"captured_at: {time.strftime('%Y-%m-%dT%H:%M:%S%z')}",
+                "---",
+                "",
+            ]
+            body = "\n".join(fm_lines) + markdown + "\n"
+        else:
+            body = markdown + "\n"
+        atomic_write_text(out_path, body)
+
+        collected = self._collect_downloaded_attachments(job, out_path, downloaded_files or [])
+        job.downloaded_attachments = collected
+
+        meta_path = out_path.with_suffix(out_path.suffix + ".meta.json")
+        meta = {
+            "job_id": job.job_id,
+            "kind": job.kind,
+            "site": job.site,
+            "tab_id": job.tab_id,
+            "thread_url": job.thread_url,
+            "model_label": job.model_label,
+            "thread_limit_reached": job.thread_limit_reached,
+            "suggested_new_thread_url": job.suggested_new_thread_url,
+            "target": job.target,
+            "delivery_mode": job.delivery_mode,
+            "attachment_paths": job.attachment_paths,
+            "downloaded_attachments": collected,
+            "output_md": str(out_path),
+            "response_chars": len(markdown),
+            "duration_sec": round(time.time() - job.created_at, 1),
+            "captured_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        }
+        if thoughts:
+            meta["thoughts_chars"] = len(thoughts)
+        if download_debug:
+            meta["download_debug"] = download_debug
+        atomic_write_text(meta_path, json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
+        job.meta_path = str(meta_path)
+
+    async def rpc_extension(
+        self,
+        action: str,
+        params: dict[str, Any],
+        timeout: float = 10.0,
+        client: ExtClient | None = None,
+    ) -> dict[str, Any]:
+        chosen = client or self._pick_client(target=params if isinstance(params, dict) else None)
+        req_id = uuid.uuid4().hex[:12]
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._pending_rpc[req_id] = fut
+        try:
+            await chosen.ws.send_json({"type": "rpc", "req_id": req_id, "action": action, "params": params})
+            return await asyncio.wait_for(fut, timeout=timeout)
+        except asyncio.TimeoutError as exc:
+            raise RuntimeError(f"extension RPC '{action}' timed out after {timeout:g}s") from exc
+        finally:
+            self._pending_rpc.pop(req_id, None)
+
+    async def refresh_tabs(self) -> list[dict[str, Any]]:
+        active = self._active_clients()
+        if active:
+            async def _fetch_one(c: ExtClient) -> None:
+                try:
+                    res = await self.rpc_extension("list_tabs", {}, timeout=5.0, client=c)
+                    if isinstance(res.get("tabs"), list):
+                        c.tabs = res["tabs"]
+                except Exception:
+                    pass
+
+            await asyncio.gather(*(_fetch_one(c) for c in active))
+            return self._rebuild_tabs()
+        return self.tabs
+
+    def resolve_target(self, raw_target: dict[str, Any]) -> dict[str, Any]:
+        target = dict(raw_target)
+        alias = target.get("alias")
+        if alias:
+            b = self.bindings.get(alias)
+            if not b:
+                raise ValueError(
+                    f"unknown tab alias {alias!r}; available aliases: {sorted(self.bindings.keys())}"
+                )
+            if not target.get("site"):
+                target["site"] = b.get("site")
+            if target.get("tab_id") is None:
+                target["tab_id"] = b.get("tab_id")
+            if not target.get("thread_url"):
+                target["thread_url"] = b.get("thread_url")
+        if target.get("thread_url") and not target.get("site"):
+            u = target["thread_url"].lower()
+            if "chatgpt.com" in u or "chat.openai.com" in u:
+                target["site"] = "chatgpt"
+            elif "gemini.google.com" in u:
+                target["site"] = "gemini"
+        return target
+
+    async def submit_job(self, req: dict[str, Any], kind: str = "send") -> RelayJob:
+        if not self.ext_ws or self.ext_ws.closed:
+            raise RuntimeError(
+                "Chrome extension is not connected. Open Chrome with the Web MD Relay extension enabled."
+            )
+        output_md = req.get("output_md")
+        if not isinstance(output_md, str) or not output_md.strip():
+            raise ValueError("output_md is required (absolute path to write the Markdown reply)")
+        resolved_out = str(normalize_local_path(output_md))
+
+        target = self.resolve_target(
+            {
+                "alias": req.get("alias"),
+                "site": req.get("site"),
+                "tab_id": req.get("tab_id"),
+                "thread_url": req.get("thread_url"),
+                "open_new_tab": bool(req.get("open_new_tab", False)),
+            }
+        )
+        if not any(target.get(k) is not None for k in ("alias", "tab_id", "thread_url", "site")):
+            raise ValueError("must specify one of alias, tab_id, thread_url, or site ('chatgpt'|'gemini')")
+
+        mode = str(req.get("mode", "auto")).lower()
+        if mode not in {"attach", "inline", "auto"}:
+            raise ValueError("mode must be 'attach', 'inline', or 'auto'")
+
+        md_files = req.get("md_files") or []
+        if not isinstance(md_files, list) or not all(isinstance(x, str) for x in md_files):
+            raise ValueError("md_files must be a list of absolute file paths")
+
+        prompt = str(req.get("prompt") or "")
+        if kind == "send":
+            attachments = load_attachments(md_files)
+            if not prompt.strip() and not attachments:
+                raise ValueError("send requires a non-empty prompt and/or at least one file in md_files")
+            if not prompt.strip() and attachments:
+                names = ", ".join(a["name"] for a in attachments)
+                prompt = f"请仔细阅读附件（{names}）并给出完整的 Markdown 审查与回复。"
+            if mode == "inline" and attachments:
+                prompt = build_inline_bundle(prompt, attachments)
+                attachments = []
+        else:
+            attachments = []
+
+        timeout_sec = float(req.get("timeout_sec", 1800))
+        if timeout_sec <= 0 or timeout_sec > 7200:
+            raise ValueError("timeout_sec must be between 1 and 7200")
+        stable_sec = float(req.get("stable_sec", 6.0))
+        if stable_sec < 1.0 or stable_sec > 60.0:
+            raise ValueError("stable_sec must be between 1 and 60")
+
+        raw_att_dir = req.get("attachments_dir")
+        resolved_att_dir = str(normalize_local_path(raw_att_dir)) if raw_att_dir else None
+
+        job_id = uuid.uuid4().hex[:16]
+        now = time.time()
+        job = RelayJob(
+            job_id=job_id,
+            kind=kind,
+            state="queued",
+            created_at=now,
+            updated_at=now,
+            target=target,
+            prompt=prompt,
+            mode=mode,
+            attachment_paths=[str(normalize_local_path(p)) for p in md_files],
+            output_md=resolved_out,
+            timeout_sec=timeout_sec,
+            stable_sec=stable_sec,
+            include_frontmatter=bool(req.get("include_frontmatter", False)),
+            download_attachments=bool(req.get("download_attachments", False)),
+            attachments_dir=resolved_att_dir,
+            site=target.get("site"),
+            tab_id=target.get("tab_id"),
+            thread_url=target.get("thread_url"),
+            _payload_attachments=attachments,
+        )
+        self.jobs[job_id] = job
+        self._persist_job(job)
+
+        task = asyncio.create_task(self._run_job(job))
+        self._job_tasks[job_id] = task
+        return job
+
+    async def _run_job(self, job: RelayJob) -> None:
+        lock = self._get_lock(self._lock_key(job.target))
+        try:
+            async with lock:
+                if job.state == "cancelled":
+                    return
+                try:
+                    chosen_client = self._pick_client(target=job.target, site=job.site)
+                except RuntimeError:
+                    job.state = "error"
+                    job.error = "Chrome extension disconnected before job dispatch"
+                    job.finished_at = time.time()
+                    self._notify_job(job)
+                    return
+
+                self._job_clients[job.job_id] = chosen_client.client_id
+                job.state = "dispatching"
+                job.phase_detail = "dispatching to Chrome extension"
+                self._notify_job(job)
+
+                # Strip textContent before sending over WS unless auto fallback needs it
+                wire_atts = []
+                for a in job._payload_attachments:
+                    item = {
+                        "name": a["name"],
+                        "mimeType": a["mimeType"],
+                        "sizeBytes": a["sizeBytes"],
+                        "contentBase64": a["contentBase64"],
+                    }
+                    if job.mode == "auto" and a.get("textContent") is not None:
+                        item["textContent"] = a["textContent"]
+                    wire_atts.append(item)
+
+                payload = {
+                    "type": "run_job",
+                    "job_id": job.job_id,
+                    "kind": job.kind,
+                    "target": job.target,
+                    "prompt": job.prompt,
+                    "mode": job.mode,
+                    "attachments": wire_atts,
+                    "download_attachments": job.download_attachments,
+                    "timeout_sec": job.timeout_sec,
+                    "stable_sec": job.stable_sec,
+                }
+                # Release large memory copy once dispatched
+                job._payload_attachments = []
+                await chosen_client.ws.send_json(payload)
+
+                deadline = time.time() + job.timeout_sec + 30.0
+                while job.state not in {"done", "error", "cancelled"}:
+                    rem = deadline - time.time()
+                    if rem <= 0:
+                        job.state = "error"
+                        job.error = f"job timed out after {job.timeout_sec:g}s"
+                        job.finished_at = time.time()
+                        if not chosen_client.ws.closed:
+                            try:
+                                await chosen_client.ws.send_json({"type": "cancel_job", "job_id": job.job_id})
+                            except Exception:
+                                pass
+                        self._notify_job(job)
+                        break
+                    ev = job._event
+                    try:
+                        await asyncio.wait_for(ev.wait(), timeout=min(rem, 5.0))
+                    except asyncio.TimeoutError:
+                        # Check if target profile dropped permanently while waiting
+                        if chosen_client.ws.closed and (
+                            chosen_client.last_seen and time.time() - chosen_client.last_seen > 60
+                        ):
+                            job.state = "error"
+                            job.error = "Chrome extension disconnected for >60s during job"
+                            job.finished_at = time.time()
+                            self._notify_job(job)
+                            break
+        except asyncio.CancelledError:
+            if job.state not in {"done", "error", "cancelled"}:
+                job.state = "cancelled"
+                job.finished_at = time.time()
+                self._notify_job(job)
+        except Exception as exc:
+            job.state = "error"
+            job.error = f"daemon error: {exc}"
+            job.finished_at = time.time()
+            self._notify_job(job)
+        finally:
+            self._job_tasks.pop(job.job_id, None)
+            self._job_clients.pop(job.job_id, None)
+
+    async def wait_job(self, job_id: str, wait_seconds: float = 0.0) -> RelayJob:
+        job = self.jobs.get(job_id)
+        if not job:
+            raise KeyError(f"unknown job_id: {job_id}")
+        if wait_seconds > 0 and job.state not in {"done", "error", "cancelled", "waiting_human"}:
+            deadline = time.time() + min(wait_seconds, 30.0)
+            while job.state not in {"done", "error", "cancelled", "waiting_human"}:
+                rem = deadline - time.time()
+                if rem <= 0:
+                    break
+                ev = job._event
+                try:
+                    await asyncio.wait_for(ev.wait(), timeout=rem)
+                except asyncio.TimeoutError:
+                    break
+        return job
+
+    async def cancel_job(self, job_id: str) -> RelayJob:
+        job = self.jobs.get(job_id)
+        if not job:
+            raise KeyError(f"unknown job_id: {job_id}")
+        if job.state in {"done", "error", "cancelled"}:
+            return job
+        job.state = "cancelled"
+        job.phase_detail = "cancelled by client"
+        job.finished_at = time.time()
+        self._notify_job(job)
+        cid = self._job_clients.get(job_id)
+        targets = [self.ext_clients[cid]] if (cid and cid in self.ext_clients) else self._active_clients()
+        for c in targets:
+            if not c.ws.closed:
+                try:
+                    await c.ws.send_json({"type": "cancel_job", "job_id": job_id})
+                except Exception:
+                    pass
+        task = self._job_tasks.get(job_id)
+        if task:
+            task.cancel()
+        return job
+
+    def status_snapshot(self) -> dict[str, Any]:
+        active_clients = self._active_clients()
+        connected = bool(active_clients)
+        active = [j.to_public() for j in self.jobs.values() if j.state not in {"done", "error", "cancelled"}]
+        recent = sorted(self.jobs.values(), key=lambda j: j.created_at, reverse=True)[:10]
+        return {
+            "ok": True,
+            "host": HOST,
+            "port": PORT,
+            "pid": os.getpid(),
+            "uptime_sec": round(time.time() - self.started_at, 1),
+            "extension_connected": connected,
+            "connected_profiles_count": len(active_clients),
+            "connected_profiles": [
+                {
+                    "client_id": c.client_id,
+                    "tabs_count": len(c.tabs),
+                    "sites": sorted({str(t.get("site")) for t in c.tabs if t.get("site")}),
+                    "last_seen_sec_ago": round(time.time() - c.last_seen, 1),
+                }
+                for c in active_clients
+            ],
+            "extension_info": self.ext_info if connected else None,
+            "extension_last_seen_sec_ago": (
+                round(time.time() - self.ext_last_seen, 1) if self.ext_last_seen else None
+            ),
+            "open_tabs_count": len(self.tabs),
+            "bindings": self.bindings,
+            "active_jobs": active,
+            "recent_jobs": [j.to_public() for j in recent],
+        }
+
+
+# ─── HTTP + WebSocket Server ─────────────────────────────────────────────────
+
+async def write_http_response(
+    writer: asyncio.StreamWriter,
+    status: int,
+    reason: str,
+    body: dict[str, Any] | str,
+    extra_headers: dict[str, str] | None = None,
+) -> None:
+    if isinstance(body, dict):
+        raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        ctype = "application/json; charset=utf-8"
+    else:
+        raw = body.encode("utf-8")
+        ctype = "text/plain; charset=utf-8"
+    headers = [
+        f"HTTP/1.1 {status} {reason}",
+        f"Content-Type: {ctype}",
+        f"Content-Length: {len(raw)}",
+        "Connection: close",
+    ]
+    for k, v in (extra_headers or {}).items():
+        headers.append(f"{k}: {v}")
+    writer.write(("\r\n".join(headers) + "\r\n\r\n").encode("utf-8") + raw)
+    await writer.drain()
+
+
+def is_allowed_ws_origin(origin: str) -> bool:
+    if not origin:
+        return True
+    low = origin.lower()
+    return any(low.startswith(pref) for pref in ALLOWED_WS_ORIGINS_PREFIX)
+
+
+class RelayServer:
+    def __init__(self, hub: RelayHub, host: str = HOST, port: int = PORT) -> None:
+        self.hub = hub
+        self.host = host
+        self.port = port
+        self._server: asyncio.AbstractServer | None = None
+        self._stop_event = asyncio.Event()
+
+    async def start(self) -> None:
+        self._server = await asyncio.start_server(self._handle_client, self.host, self.port)
+        # Update port if ephemeral port 0 was passed in tests
+        sock = self._server.sockets[0]
+        self.port = sock.getsockname()[1]
+
+    async def serve_forever(self) -> None:
+        await self.start()
+        ensure_state_dir()
+        PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
+        try:
+            await self._stop_event.wait()
+        finally:
+            await self.stop()
+
+    async def stop(self) -> None:
+        self._stop_event.set()
+        for c in list(self.hub.ext_clients.values()):
+            if not c.ws.closed:
+                await c.ws.close(1001, "daemon shutting down")
+        if self._server:
+            self._server.close()
+            await self._server.wait_closed()
+        try:
+            if PID_FILE.is_file() and PID_FILE.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                PID_FILE.unlink()
+        except OSError:
+            pass
+
+    async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            head_bytes = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=15.0)
+        except Exception:
+            writer.close()
+            return
+
+        try:
+            lines = head_bytes.decode("iso-8859-1").split("\r\n")
+            req_line = lines[0].split(" ", 2)
+            if len(req_line) != 3:
+                await write_http_response(writer, 400, "Bad Request", {"error": "malformed request"})
+                writer.close()
+                return
+            method, target_path, _proto = req_line
+            headers: dict[str, str] = {}
+            for line in lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+
+            parsed = urllib.parse.urlsplit(target_path)
+            path = parsed.path
+            query = urllib.parse.parse_qs(parsed.query)
+
+            # WebSocket upgrade for extension
+            if path == "/ws" and headers.get("upgrade", "").lower() == "websocket":
+                await self._handle_ws(reader, writer, headers, query)
+                return
+
+            # Health endpoint without leaking internals
+            if method == "GET" and path == "/health":
+                await write_http_response(writer, 200, "OK", {"ok": True, "service": "web-md-relay"})
+                writer.close()
+                return
+
+            # Authenticate all /api/* calls
+            tok = headers.get("x-relay-token") or (query.get("token", [""])[0])
+            if not secrets.compare_digest(tok, self.hub.token):
+                await write_http_response(writer, 401, "Unauthorized", {"error": "invalid token"})
+                writer.close()
+                return
+
+            body_bytes = b""
+            clen = int(headers.get("content-length", "0") or "0")
+            if clen < 0 or clen > MAX_HTTP_BODY:
+                await write_http_response(writer, 413, "Payload Too Large", {"error": "body too large"})
+                writer.close()
+                return
+            if clen:
+                body_bytes = await asyncio.wait_for(reader.readexactly(clen), timeout=30.0)
+            body: dict[str, Any] = {}
+            if body_bytes:
+                try:
+                    body = json.loads(body_bytes.decode("utf-8"))
+                except ValueError as exc:
+                    await write_http_response(writer, 400, "Bad Request", {"error": f"invalid JSON: {exc}"})
+                    writer.close()
+                    return
+
+            await self._dispatch_api(writer, method, path, query, body)
+        except Exception as exc:
+            try:
+                await write_http_response(writer, 500, "Internal Server Error", {"error": str(exc)})
+            except Exception:
+                pass
+        finally:
+            try:
+                if not writer.is_closing():
+                    writer.close()
+            except Exception:
+                pass
+
+    async def _handle_ws(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        headers: dict[str, str],
+        query: dict[str, list[str]],
+    ) -> None:
+        origin = headers.get("origin", "")
+        if not is_allowed_ws_origin(origin):
+            await write_http_response(writer, 403, "Forbidden", {"error": "disallowed origin"})
+            writer.close()
+            return
+        tok = headers.get("x-relay-token") or (query.get("token", [""])[0])
+        if not secrets.compare_digest(tok, self.hub.token):
+            await write_http_response(writer, 401, "Unauthorized", {"error": "invalid token"})
+            writer.close()
+            return
+        ws_key = headers.get("sec-websocket-key", "")
+        if not ws_key:
+            await write_http_response(writer, 400, "Bad Request", {"error": "missing Sec-WebSocket-Key"})
+            writer.close()
+            return
+
+        accept = base64.b64encode(hashlib.sha1((ws_key + WS_GUID).encode("ascii")).digest()).decode("ascii")
+        resp = (
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+        )
+        writer.write(resp.encode("ascii"))
+        await writer.drain()
+
+        ws = WebSocketConnection(reader, writer)
+        client: ExtClient | None = None
+        try:
+            # First frame should be hello
+            raw = await asyncio.wait_for(ws.recv_message(), timeout=15.0)
+            msg = json.loads(raw)
+            if msg.get("type") != "hello":
+                await ws.close(1002, "expected hello")
+                return
+            client = await self.hub.register_extension(ws, msg)
+
+            while not ws.closed:
+                text = await ws.recv_message()
+                try:
+                    data = json.loads(text)
+                except ValueError:
+                    continue
+                if isinstance(data, dict):
+                    await self.hub.handle_ext_message(data, client=client)
+        except (WebSocketClosed, asyncio.TimeoutError, ConnectionError, OSError):
+            pass
+        finally:
+            self.hub.unregister_extension(ws)
+            await ws.close()
+
+    async def _dispatch_api(
+        self,
+        writer: asyncio.StreamWriter,
+        method: str,
+        path: str,
+        query: dict[str, list[str]],
+        body: dict[str, Any],
+    ) -> None:
+        if method == "GET" and path == "/api/status":
+            if query.get("refresh", ["0"])[0] == "1":
+                await self.hub.refresh_tabs()
+            await write_http_response(writer, 200, "OK", self.hub.status_snapshot())
+            return
+
+        if method == "GET" and path == "/api/tabs":
+            tabs = await self.hub.refresh_tabs()
+            await write_http_response(
+                writer,
+                200,
+                "OK",
+                {
+                    "extension_connected": bool(self.hub.ext_ws and not self.hub.ext_ws.closed),
+                    "tabs": tabs,
+                    "bindings": self.hub.bindings,
+                },
+            )
+            return
+
+        if method == "POST" and path == "/api/bind":
+            alias = str(body.get("alias") or "").strip()
+            if not alias:
+                await write_http_response(writer, 400, "Bad Request", {"error": "alias is required"})
+                return
+            if body.get("remove"):
+                removed = self.hub.bindings.pop(alias, None) is not None
+                self.hub._save_bindings()
+                await self.hub.broadcast_bindings()
+                await write_http_response(writer, 200, "OK", {"ok": True, "removed": removed, "bindings": self.hub.bindings})
+                return
+            tab_id = body.get("tab_id")
+            thread_url = body.get("thread_url")
+            site = body.get("site")
+            title = body.get("title", "")
+            matched_client_id = body.get("client_id")
+            # Look up metadata from open tabs if tab_id or thread_url given
+            tabs = await self.hub.refresh_tabs()
+            for t in tabs:
+                if (tab_id is not None and t.get("tab_id") == tab_id) or (
+                    thread_url and t.get("url") and t["url"].startswith(thread_url)
+                ):
+                    tab_id = t.get("tab_id")
+                    thread_url = thread_url or t.get("url")
+                    site = site or t.get("site")
+                    title = title or t.get("title", "")
+                    matched_client_id = matched_client_id or t.get("client_id")
+                    break
+            if not thread_url and tab_id is None:
+                await write_http_response(writer, 400, "Bad Request", {"error": "tab_id or thread_url is required"})
+                return
+            if not site and thread_url:
+                u = thread_url.lower()
+                if "chatgpt.com" in u or "chat.openai.com" in u:
+                    site = "chatgpt"
+                elif "gemini.google.com" in u:
+                    site = "gemini"
+            binding = self.hub._upsert_binding(
+                alias,
+                site=site,
+                tab_id=tab_id,
+                thread_url=thread_url,
+                title=title,
+                model_label=body.get("model_label"),
+                client_id=matched_client_id,
+            )
+            await self.hub.broadcast_bindings()
+            await write_http_response(writer, 200, "OK", {"ok": True, "binding": binding})
+            return
+
+        if method == "POST" and path == "/api/new_thread":
+            try:
+                res = await self.hub.create_and_bind_thread(
+                    site=str(body.get("site") or "gemini"),
+                    alias=body.get("alias"),
+                    project_name=body.get("project_name"),
+                    task_type=body.get("task_type"),
+                    model=body.get("model"),
+                    effort=body.get("effort"),
+                    open_url=body.get("open_url"),
+                    auto_bind=bool(body.get("auto_bind", True)),
+                    force_bind=bool(body.get("force_bind", False)),
+                )
+                await write_http_response(writer, 200, "OK", res)
+            except ValueError as exc:
+                await write_http_response(writer, 400, "Bad Request", {"error": str(exc)})
+            except RuntimeError as exc:
+                await write_http_response(writer, 503, "Service Unavailable", {"error": str(exc)})
+            return
+
+        if method == "POST" and path == "/api/select_model":
+            try:
+                target = self.hub.resolve_target(
+                    {
+                        "alias": body.get("alias"),
+                        "site": body.get("site"),
+                        "tab_id": body.get("tab_id"),
+                        "thread_url": body.get("thread_url"),
+                    }
+                )
+                target["model"] = body.get("model")
+                target["effort"] = body.get("effort")
+                res = await self.hub.rpc_extension("select_model", target, timeout=25.0)
+                await write_http_response(writer, 200, "OK", res)
+            except Exception as exc:
+                await write_http_response(writer, 400, "Bad Request", {"error": str(exc)})
+            return
+
+        if method == "POST" and path == "/api/rollover":
+            alias = str(body.get("alias") or "").strip()
+            if not alias:
+                await write_http_response(writer, 400, "Bad Request", {"error": "alias is required"})
+                return
+            try:
+                res = await self.hub.rollover_alias(
+                    alias,
+                    expected_model=body.get("expected_model"),
+                    select_effort=body.get("select_effort"),
+                    open_url=body.get("open_url"),
+                    site=body.get("site"),
+                    force_bind=bool(body.get("force_bind", False)),
+                    reason=str(body.get("reason") or "thread_limit_reached"),
+                )
+                await write_http_response(writer, 200, "OK", res)
+            except ValueError as exc:
+                await write_http_response(writer, 400, "Bad Request", {"error": str(exc)})
+            except RuntimeError as exc:
+                await write_http_response(writer, 503, "Service Unavailable", {"error": str(exc)})
+            return
+
+        if method == "POST" and path == "/api/probe":
+            try:
+                target = self.hub.resolve_target(
+                    {
+                        "alias": body.get("alias"),
+                        "site": body.get("site"),
+                        "tab_id": body.get("tab_id"),
+                        "thread_url": body.get("thread_url"),
+                    }
+                )
+                res = await self.hub.rpc_extension("dom_probe", target, timeout=15.0)
+                await write_http_response(writer, 200, "OK", res)
+            except Exception as exc:
+                await write_http_response(writer, 400, "Bad Request", {"error": str(exc)})
+            return
+
+        if method == "POST" and path in ("/api/send", "/api/read_last"):
+            kind = "send" if path == "/api/send" else "read_last"
+            try:
+                job = await self.hub.submit_job(body, kind=kind)
+                wait_sec = float(body.get("wait_seconds", 0.0) or 0.0)
+                if wait_sec > 0:
+                    job = await self.hub.wait_job(job.job_id, wait_seconds=wait_sec)
+                await write_http_response(writer, 200, "OK", job.to_public())
+            except (ValueError, FileNotFoundError) as exc:
+                await write_http_response(writer, 400, "Bad Request", {"error": str(exc)})
+            except RuntimeError as exc:
+                await write_http_response(writer, 503, "Service Unavailable", {"error": str(exc)})
+            return
+
+        if method == "GET" and path.startswith("/api/jobs/"):
+            job_id = path[len("/api/jobs/"):].strip("/")
+            wait_sec = float(query.get("wait_seconds", ["0"])[0] or "0")
+            try:
+                job = await self.hub.wait_job(job_id, wait_seconds=wait_sec)
+                await write_http_response(writer, 200, "OK", job.to_public())
+            except KeyError as exc:
+                await write_http_response(writer, 404, "Not Found", {"error": str(exc)})
+            return
+
+        if method == "POST" and path.startswith("/api/jobs/") and path.endswith("/cancel"):
+            job_id = path[len("/api/jobs/"):-len("/cancel")].strip("/")
+            try:
+                job = await self.hub.cancel_job(job_id)
+                await write_http_response(writer, 200, "OK", job.to_public())
+            except KeyError as exc:
+                await write_http_response(writer, 404, "Not Found", {"error": str(exc)})
+            return
+
+        if method == "POST" and path == "/api/shutdown":
+            await write_http_response(writer, 200, "OK", {"ok": True, "shutting_down": True})
+            asyncio.get_running_loop().call_later(0.1, self._stop_event.set)
+            return
+
+        await write_http_response(writer, 404, "Not Found", {"error": f"unknown endpoint: {method} {path}"})
+
+
+def main() -> int:
+    token = load_or_create_token()
+    hub = RelayHub(token=token)
+    server = RelayServer(hub=hub, host=HOST, port=PORT)
+
+    async def _runner() -> None:
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, server._stop_event.set)
+            except NotImplementedError:
+                pass
+        sys.stderr.write(
+            f"[web-md-relay] listening on http://{HOST}:{PORT} (ws://{HOST}:{PORT}/ws)\n"
+        )
+        sys.stderr.flush()
+        await server.serve_forever()
+
+    asyncio.run(_runner())
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

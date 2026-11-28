@@ -1,0 +1,1701 @@
+/* Non-intrusive background-tab content driver for chatgpt.com and gemini.google.com.
+ *
+ * Design guarantees:
+ *   - NEVER calls window.focus() or steals active tab/window focus.
+ *   - NEVER reads or writes the user's OS clipboard.
+ *   - NEVER attempts to click or bypass login prompts, CAPTCHAs, or anti-bot gates;
+ *     when detected, reports waiting_human cleanly so the user can resolve manually.
+ */
+(function () {
+  "use strict";
+
+  if (window.__ARIS_WEB_MD_RELAY_LOADED__) {
+    return;
+  }
+  window.__ARIS_WEB_MD_RELAY_LOADED__ = true;
+
+  function detectSite() {
+    const host = (location.hostname || "").toLowerCase();
+    if (host.includes("chatgpt.com") || host.includes("chat.openai.com")) return "chatgpt";
+    if (host.includes("gemini.google.com")) return "gemini";
+    return "unknown";
+  }
+
+  function isVisible(el) {
+    if (!el || !el.getBoundingClientRect) return false;
+    const style = window.getComputedStyle(el);
+    if (!style || style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
+      return false;
+    }
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }
+
+  function queryFirstVisible(selectors, root) {
+    const scope = root || document;
+    for (const sel of selectors) {
+      const nodes = scope.querySelectorAll(sel);
+      for (const n of nodes) {
+        if (isVisible(n)) return n;
+      }
+    }
+    return null;
+  }
+
+  function simpleHash(str) {
+    let h = 2166136261;
+    const s = str || "";
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return `${s.length}:${(h >>> 0).toString(16)}`;
+  }
+
+  function sleep(ms) {
+    // Delegate timers to the MV3 Service Worker so hidden background tabs are NEVER
+    // stalled by Chrome's intensive background-tab setTimeout throttling (up to 60s!).
+    const delay = Math.max(0, Math.min(Number(ms) || 0, 15000));
+    if (delay > 0 && typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.sendMessage) {
+      return new Promise((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+        };
+        try {
+          chrome.runtime.sendMessage({ type: "sw_sleep", ms: delay }, () => {
+            void chrome.runtime.lastError;
+            finish();
+          });
+        } catch (_e) {
+          setTimeout(finish, delay);
+        }
+      });
+    }
+    return new Promise((resolve) => setTimeout(resolve, delay));
+  }
+
+  // ─── Thread Length Limit & Project URL Derivation ────────────────────────
+
+  const THREAD_LIMIT_RE =
+    /(你已达到此对话的长度上限|已达到此对话的长度上限|此对话已达到.{0,8}上限|对话已达到.{0,8}长度上限|达到对话长度上限|你可以开始新聊天以继续|reached the maximum length for this conversation|maximum length for this conversation|this conversation has reached its maximum length|conversation is too long|start a new chat to continue)/i;
+
+  function deriveNewChatUrl(site, rawUrl) {
+    const u = String(rawUrl || location.href || "").split("?")[0].split("#")[0].replace(/\/+$/, "");
+    if (site === "chatgpt" || /chatgpt\.com|chat\.openai\.com/i.test(u)) {
+      // Preserve ChatGPT Project container: /g/g-p-.../c/... -> /g/g-p-.../project
+      const mProj = u.match(/^(https:\/\/(?:chatgpt\.com|chat\.openai\.com)\/g\/[^/]+)(?:\/.*)?$/i);
+      if (mProj) {
+        return `${mProj[1]}/project`;
+      }
+      return "https://chatgpt.com/";
+    }
+    if (site === "gemini" || /gemini\.google\.com/i.test(u)) {
+      const mGem = u.match(/^(https:\/\/gemini\.google\.com(?:\/u\/\d+)?\/gem\/[^/]+)(?:\/.*)?$/i);
+      if (mGem) return mGem[1];
+      const mApp = u.match(/^(https:\/\/gemini\.google\.com(?:\/u\/\d+)?)\/(?:app|chat)(?:\/.*)?$/i);
+      if (mApp) return `${mApp[1]}/app`;
+      return "https://gemini.google.com/app";
+    }
+    return u || "https://chatgpt.com/";
+  }
+
+  function detectThreadLengthLimit(site) {
+    const main = findActiveMain(site);
+    const turns = findAssistantTurnContainers(site);
+    const isInsideTurn = (el) => turns.some((t) => t === el || t.contains(el));
+
+    // 1. Check visible banners/alerts/footers/composer-replacement containers outside assistant prose
+    const candidates = Array.from(
+      main.querySelectorAll('[role="alert"], [role="status"], footer, form, div, p, span')
+    );
+    for (let i = candidates.length - 1; i >= 0; i--) {
+      const el = candidates[i];
+      if (!isVisible(el)) continue;
+      if (isInsideTurn(el)) continue;
+      // Only inspect compact leaf/banner containers (not huge wrapper divs)
+      if (el.children.length > 6) continue;
+      const txt = (el.innerText || "").replace(/\s+/g, " ").trim();
+      if (!txt || txt.length > 260) continue;
+      if (THREAD_LIMIT_RE.test(txt)) {
+        return txt;
+      }
+    }
+
+    // 2. If composer is gone/disabled and a visible "开始新聊天" / "Start a new chat" CTA is shown in main
+    const composer = findComposer(site);
+    const composerDisabled =
+      !composer ||
+      composer.getAttribute("contenteditable") === "false" ||
+      composer.getAttribute("aria-disabled") === "true" ||
+      Boolean(composer.disabled);
+    if (composerDisabled) {
+      const tailText = (main.innerText || "").slice(-1200);
+      const m = tailText.match(THREAD_LIMIT_RE);
+      if (m) {
+        return m[0];
+      }
+    }
+    return null;
+  }
+
+  // ─── Auth / Human-Verification Detection (passive, never bypasses) ────────
+
+  function detectHumanGate(site) {
+    // Thread length limit is NOT a login/CAPTCHA gate; handle separately so rollover triggers cleanly
+    if (detectThreadLengthLimit(site)) {
+      return null;
+    }
+    const title = (document.title || "").toLowerCase();
+    const url = (location.href || "").toLowerCase();
+
+    if (
+      title.includes("just a moment") ||
+      title.includes("attention required") ||
+      document.querySelector("#challenge-running, #challenge-stage, iframe[src*='challenges.cloudflare.com'], iframe[src*='recaptcha']")
+    ) {
+      return "Human verification / anti-bot challenge detected in browser tab. Please complete it manually in Chrome.";
+    }
+
+    if (
+      url.includes("accounts.google.com") ||
+      url.includes("auth.openai.com") ||
+      url.includes("/auth/login")
+    ) {
+      return "Sign-in required in browser tab. Please log in manually in Chrome.";
+    }
+
+    // If neither composer nor assistant messages exist, check for explicit login banners
+    const composer = findComposer(site);
+    if (!composer) {
+      const bodyText = (document.body && document.body.innerText || "").slice(0, 1500);
+      if (/verify you are human|unusual traffic|confirm you're not a robot/i.test(bodyText)) {
+        return "Verification prompt visible in browser tab. Please complete it manually in Chrome.";
+      }
+      if (/log in|sign in|登录/i.test(bodyText) && !findAssistantNodes(site).length) {
+        return "Chat composer not available (likely logged out). Please verify login state in Chrome.";
+      }
+    }
+    return null;
+  }
+
+  // ─── Site-Specific Selectors ──────────────────────────────────────────────
+
+  function findComposer(site) {
+    if (site === "chatgpt") {
+      // Strictly avoid .cm-content (CodeMirror blocks inside assistant replies!)
+      const candidates = [
+        "#prompt-textarea",
+        'div.ProseMirror[role="textbox"]',
+        'div.ProseMirror[contenteditable="true"]',
+        'div[contenteditable="true"][aria-label*="ChatGPT" i]',
+        'div[contenteditable="true"][aria-label*="询问"]',
+        'div[contenteditable="true"][aria-label*="Ask" i]',
+        'form div[contenteditable="true"]',
+        "form textarea",
+      ];
+      for (const sel of candidates) {
+        for (const el of document.querySelectorAll(sel)) {
+          const cls = typeof el.className === "string" ? el.className : "";
+          if (/\bcm-content\b/.test(cls)) continue;
+          if (isVisible(el)) return el;
+        }
+      }
+      return null;
+    }
+    if (site === "gemini") {
+      return queryFirstVisible([
+        'rich-textarea .ql-editor[contenteditable="true"]',
+        '.ql-editor[contenteditable="true"]',
+        'div[role="textbox"][contenteditable="true"]',
+        'div[contenteditable="true"][aria-label*="prompt" i]',
+        'div[contenteditable="true"][aria-label*="Gemini" i]',
+        'div[contenteditable="true"][aria-label*="输入"]',
+      ]);
+    }
+    return null;
+  }
+
+  function findModelSelectorButton(site) {
+    if (site === "chatgpt") {
+      return queryFirstVisible([
+        'button[aria-label*="选择 ChatGPT 模型"]',
+        'button[aria-label*="Model selector" i]',
+        'button[data-testid="model-switcher-dropdown-button"]',
+      ]);
+    }
+    if (site === "gemini") {
+      return queryFirstVisible([
+        'button[aria-label*="打开模式选择器"]',
+        'button[aria-label*="mode picker" i]',
+        'button[aria-label*="model picker" i]',
+        'bard-mode-switcher button',
+        'button[data-test-id*="bard-mode"]',
+        'button[aria-label*="model" i]',
+        'button[aria-label*="模型"]',
+      ]);
+    }
+    return null;
+  }
+
+  function detectModelLabel(site) {
+    const btn = findModelSelectorButton(site);
+    if (!btn) return null;
+    const txt = (btn.innerText || "").trim().replace(/\s+/g, " ");
+    if (txt) return txt;
+    const lbl = (btn.getAttribute("aria-label") || "").trim();
+    const m = lbl.match(/[“"]([^”"]+)[”"]/);
+    return m ? m[1] : lbl || null;
+  }
+
+  function collectVisibleOverlayControls() {
+    const containers = Array.from(
+      document.querySelectorAll(
+        '.cdk-overlay-container, [role="menu"], [role="listbox"], [role="dialog"], [data-radix-popper-content-wrapper], [data-radix-menu-content], .mat-mdc-menu-panel, [popover]:popover-open'
+      )
+    );
+    const seen = new Set();
+    const controls = [];
+    const pushIfControl = (el) => {
+      if (!el || seen.has(el) || !isVisible(el)) return;
+      const disabled = Boolean(el.disabled || el.getAttribute("aria-disabled") === "true");
+      const text = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+      const ariaLabel = (el.getAttribute("aria-label") || "").trim();
+      const role = (el.getAttribute("role") || el.tagName.toLowerCase()).toLowerCase();
+      if (!text && !ariaLabel && role !== "slider" && el.tagName !== "INPUT") return;
+      seen.add(el);
+      controls.push({ el, text, ariaLabel, role, disabled });
+    };
+
+    for (const c of containers) {
+      if (!isVisible(c)) continue;
+      for (const el of c.querySelectorAll(
+        'button, [role="menuitem"], [role="menuitemradio"], [role="option"], [role="radio"], [role="tab"], [role="slider"], input[type="range"], a[role="menuitem"]'
+      )) {
+        pushIfControl(el);
+      }
+    }
+    return controls;
+  }
+
+  function matchScoreForText(item, needle) {
+    const n = String(needle || "").trim().toLowerCase().replace(/\s+/g, " ");
+    if (!n) return -1;
+    const t = (item.text || "").toLowerCase();
+    const a = (item.ariaLabel || "").toLowerCase();
+    const combined = `${t} ${a}`.trim();
+    if (!combined) return -1;
+    if (t === n || a === n) return 100;
+    // Match line 1 / title of a multi-line menu item (e.g. "Neon\n最强的推理与创作模型")
+    const firstLine = (item.el && item.el.innerText ? item.el.innerText.split("\n")[0] : item.text || "")
+      .trim()
+      .toLowerCase();
+    if (firstLine === n) return 95;
+    if (firstLine.includes(n)) return 85 - Math.min(20, firstLine.length - n.length);
+    if (combined.includes(n)) return 70 - Math.min(30, combined.length / 5);
+    // Token match (e.g. "gpt 6 pro" -> "6 pro")
+    const tokens = n.split(/\s+/).filter((tok) => tok && tok !== "gpt" && tok !== "chatgpt" && tok !== "gemini");
+    if (tokens.length && tokens.every((tok) => combined.includes(tok))) {
+      return 60 - Math.min(20, combined.length / 10);
+    }
+    return -1;
+  }
+
+  function pickEffortControl(controls, targetEffort) {
+    const raw = String(targetEffort || "").trim().toLowerCase();
+    if (!raw) return null;
+    const wantMax = /^(max|highest|ultra|xhigh|heavy|extended|最高|极高|超强|最大)$/.test(raw);
+    const enabled = controls.filter((c) => !c.disabled);
+
+    // 1. Slider control (e.g. reasoning effort range slider)
+    const slider = enabled.find((c) => c.role === "slider" || (c.el.tagName === "INPUT" && c.el.type === "range"));
+    if (slider) {
+      return { kind: "slider", control: slider };
+    }
+
+    // 2. Explicit keyword match by priority tier (test first line first, then full text/ariaLabel)
+    const firstLineOf = (c) =>
+      ((c.el && c.el.innerText ? c.el.innerText.split("\n")[0] : c.text) || "").trim();
+
+    const tiers = wantMax
+      ? [
+          /^(最高|极高|超高|超强|深度思考|ultra|max|maximum|extra[\s-]*high|xhigh|heavy|deep\s*think)$/i,
+          /(最高|极高|超高|超强|\bultra\b|\bmax\b|extra[\s-]*high|\bxhigh\b|\bheavy\b|\bextended\b|深度思考|deep\s*think)/i,
+          /^(高|high)(\s|$)/i,
+          /(\bhigh\b|高强度|高\s*$)/i,
+        ]
+      : [
+          new RegExp(`^${raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(\\s|$)`, "i"),
+          new RegExp(raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i"),
+        ];
+
+    for (const re of tiers) {
+      const hits = enabled.filter((c) => re.test(firstLineOf(c)) || re.test(c.text) || re.test(c.ariaLabel));
+      if (hits.length) {
+        hits.sort((a, b) => a.text.length - b.text.length);
+        return { kind: "click", control: hits[0] };
+      }
+    }
+
+    // 3. Ordered effort group fallback: pick last enabled option in a sibling effort radio/button list
+    if (wantMax) {
+      const effortLike = enabled.filter((c) =>
+        /^(自动|低|中|高|极高|超高|最高|快速|平衡|深度|auto|low|medium|standard|high|extended|heavy|max|ultra)(\s|$)/i.test(
+          firstLineOf(c)
+        )
+      );
+      if (effortLike.length >= 2) {
+        return { kind: "click", control: effortLike[effortLike.length - 1] };
+      }
+    }
+    return null;
+  }
+
+  function applySliderMax(el) {
+    try {
+      if (el.tagName === "INPUT") {
+        const maxVal = el.max !== "" ? el.max : "100";
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+        if (setter) setter.call(el, maxVal);
+        else el.value = maxVal;
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+        return true;
+      }
+      // ARIA slider: send End key to jump to max
+      el.dispatchEvent(new KeyboardEvent("keydown", { key: "End", code: "End", bubbles: true, cancelable: true }));
+      return true;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function closeOpenOverlays() {
+    try {
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, bubbles: true, cancelable: true })
+      );
+      const backdrop = document.querySelector(".cdk-overlay-backdrop");
+      if (backdrop && isVisible(backdrop)) {
+        backdrop.click();
+      }
+    } catch (_e) {}
+  }
+
+  async function selectModelAndEffort(site, targetModel, targetEffort) {
+    const beforeModel = detectModelLabel(site);
+    const btn = findModelSelectorButton(site);
+    if (!btn) {
+      return {
+        ok: false,
+        error: `Model selector button not found on ${site}`,
+        beforeModel,
+        afterModel: beforeModel,
+      };
+    }
+
+    let clickedModelText = null;
+    let clickedEffortText = null;
+    let menuSnapshot = [];
+    let effortMenuSnapshot = [];
+
+    // Helper: open model dropdown if overlay not currently visible
+    const ensureMenuOpen = async () => {
+      if (collectVisibleOverlayControls().length === 0) {
+        const curBtn = findModelSelectorButton(site) || btn;
+        curBtn.click();
+        await sleep(500);
+      }
+      return collectVisibleOverlayControls();
+    };
+
+    // 1. Select target model if specified and not already active
+    const alreadyOnTargetModel =
+      Boolean(targetModel && beforeModel) &&
+      matchScoreForText({ text: beforeModel, ariaLabel: "", el: null }, targetModel) >= 60;
+
+    if (targetModel && !alreadyOnTargetModel) {
+      const controls = await ensureMenuOpen();
+      menuSnapshot = controls.slice(0, 30).map((c) => ({
+        text: c.text.slice(0, 80),
+        ariaLabel: c.ariaLabel.slice(0, 80),
+        role: c.role,
+        disabled: c.disabled,
+      }));
+      const scored = controls
+        .filter((c) => !c.disabled)
+        .map((c) => ({ c, score: matchScoreForText(c, targetModel) }))
+        .filter((x) => x.score > 0)
+        .sort((a, b) => b.score - a.score);
+
+      if (scored.length) {
+        const best = scored[0].c;
+        clickedModelText = best.text || best.ariaLabel;
+        best.el.click();
+        await sleep(550);
+      }
+    }
+
+    // 2. Select target effort if specified
+    if (targetEffort) {
+      // First check if effort controls are already visible in the open overlay OR right inside composer area
+      let controls = collectVisibleOverlayControls();
+      let picked = pickEffortControl(controls, targetEffort);
+
+      if (!picked) {
+        // Also check visible buttons/pills in the composer scope (e.g. a sibling thinking/effort toggle)
+        const scope = findComposerScope(site);
+        const scopeBtns = scope
+          ? Array.from(scope.querySelectorAll('button, [role="radio"], [role="button"]'))
+              .filter((el) => isVisible(el) && el !== findModelSelectorButton(site))
+              .map((el) => ({
+                el,
+                text: (el.innerText || "").replace(/\s+/g, " ").trim(),
+                ariaLabel: (el.getAttribute("aria-label") || "").trim(),
+                role: (el.getAttribute("role") || "button").toLowerCase(),
+                disabled: Boolean(el.disabled || el.getAttribute("aria-disabled") === "true"),
+              }))
+          : [];
+        // Look for an effort trigger button in composer bar (e.g. "思考强度"/"Reasoning"/"Thinking effort")
+        const effortTrigger = scopeBtns.find(
+          (c) =>
+            !c.disabled &&
+            /(思考|推理|强度|effort|thinking|reasoning|pro\s*thinking)/i.test(`${c.text} ${c.ariaLabel}`)
+        );
+        if (effortTrigger) {
+          effortTrigger.el.click();
+          await sleep(450);
+          controls = collectVisibleOverlayControls();
+          picked = pickEffortControl(controls, targetEffort);
+        }
+      }
+
+      if (!picked) {
+        // Re-open the model selector menu: Gemini ("思考等级") & ChatGPT ("思考时间"/"Reasoning effort")
+        // expose effort controls either inline or inside a submenu item inside the model menu.
+        controls = await ensureMenuOpen();
+        picked = pickEffortControl(controls, targetEffort);
+
+        // Check for a dedicated effort submenu trigger inside the open menu (e.g. Gemini "思考等级")
+        if (!picked) {
+          const submenuTrigger = controls.find(
+            (c) =>
+              !c.disabled &&
+              /(思考等级|思考强度|思考时间|推理等级|推理强度|thinking\s*level|thinking\s*time|reasoning\s*effort|thinking\s*effort|effort\s*level)/i.test(
+                `${c.text} ${c.ariaLabel}`
+              )
+          );
+          if (submenuTrigger) {
+            const parentEls = new Set(controls.map((c) => c.el));
+            submenuTrigger.el.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
+            submenuTrigger.el.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+            submenuTrigger.el.click();
+            await sleep(550);
+            const allNow = collectVisibleOverlayControls();
+            const subControls = allNow.filter((c) => !parentEls.has(c.el));
+            controls = subControls.length ? subControls : allNow;
+            picked = pickEffortControl(controls, targetEffort);
+          }
+        }
+
+        // Fallback: hover the active model row in case effort options appear in a flyout submenu
+        if (!picked && targetModel) {
+          const activeRow = controls.find((c) => !c.disabled && matchScoreForText(c, targetModel) >= 60);
+          if (activeRow) {
+            const parentEls = new Set(controls.map((c) => c.el));
+            activeRow.el.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
+            activeRow.el.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+            await sleep(450);
+            const allNow = collectVisibleOverlayControls();
+            const subControls = allNow.filter((c) => !parentEls.has(c.el));
+            controls = subControls.length ? subControls : allNow;
+            picked = pickEffortControl(controls, targetEffort);
+          }
+        }
+      }
+
+      effortMenuSnapshot = controls.slice(0, 30).map((c) => ({
+        text: c.text.slice(0, 80),
+        ariaLabel: c.ariaLabel.slice(0, 80),
+        role: c.role,
+        disabled: c.disabled,
+      }));
+
+      if (picked) {
+        if (picked.kind === "slider") {
+          applySliderMax(picked.control.el);
+          clickedEffortText = "slider:max";
+        } else {
+          clickedEffortText = picked.control.text || picked.control.ariaLabel;
+          picked.control.el.click();
+        }
+        await sleep(500);
+      }
+    }
+
+    if (collectVisibleOverlayControls().length > 0) {
+      closeOpenOverlays();
+      await sleep(250);
+    }
+
+    const afterModel = detectModelLabel(site);
+    return {
+      ok: true,
+      site,
+      beforeModel,
+      afterModel,
+      clickedModelText,
+      clickedEffortText,
+      menuSnapshot,
+      effortMenuSnapshot,
+    };
+  }
+
+  function findSendButton(site) {
+    if (site === "chatgpt") {
+      return queryFirstVisible([
+        'button[data-testid="send-button"]',
+        'button[aria-label*="Send prompt" i]',
+        'button[aria-label*="Send message" i]',
+        'button[aria-label*="Send" i]',
+        'button[aria-label*="发送"]',
+        'button[aria-label*="提交"]',
+      ]);
+    }
+    if (site === "gemini") {
+      return queryFirstVisible([
+        "button.send-button",
+        'button[aria-label*="Send message" i]',
+        'button[aria-label*="Send" i]',
+        'button[aria-label*="发送"]',
+        'button[mattooltip*="Send" i]',
+        'button[mattooltip*="发送"]',
+      ]);
+    }
+    return null;
+  }
+
+  function isGenerating(site) {
+    if (site === "chatgpt") {
+      const stopBtn = queryFirstVisible([
+        'button[data-testid="stop-button"]',
+        'button[aria-label*="Stop streaming" i]',
+        'button[aria-label*="Stop generating" i]',
+        'button[aria-label*="Stop" i]',
+        'button[aria-label*="停止"]',
+      ]);
+      if (stopBtn) return { active: true, detail: "ChatGPT generating / thinking (stop button active)" };
+      const streaming = document.querySelector(".result-streaming, [data-is-streaming='true']");
+      if (streaming) return { active: true, detail: "ChatGPT streaming response" };
+      const lastTurn = findAssistantTurnContainers(site).slice(-1)[0];
+      if (lastTurn) {
+        const text = (lastTurn.innerText || "").trim();
+        if (/^(Thinking|Pro thinking|Searching|Reasoning|正在思考|思考中)/i.test(text) && text.length < 180) {
+          const md = extractMarkdownFromTurn(site, lastTurn);
+          if (!md || md.length < 40) {
+            return { active: true, detail: "ChatGPT Pro thinking in progress" };
+          }
+        }
+      }
+      return { active: false, detail: "" };
+    }
+
+    if (site === "gemini") {
+      const stopBtn = queryFirstVisible([
+        'button[aria-label*="Stop response" i]',
+        'button[aria-label*="Stop generating" i]',
+        'button[aria-label*="Stop" i]',
+        'button[aria-label*="停止"]',
+        "button.stop-button",
+        'mat-icon[fonticon="stop"]',
+      ]);
+      if (stopBtn) return { active: true, detail: "Gemini generating / thinking (stop button active)" };
+      const spinner = queryFirstVisible([
+        "model-response .avatar_spinner_animation",
+        "model-response mat-progress-bar",
+        "model-response [aria-busy='true']",
+      ]);
+      if (spinner) return { active: true, detail: "Gemini thinking spinner active" };
+      return { active: false, detail: "" };
+    }
+    return { active: false, detail: "" };
+  }
+
+  function lowestCommonAncestor(nodes) {
+    if (!nodes || !nodes.length) return null;
+    const ancestorChain = (n) => {
+      const chain = [];
+      let cur = n;
+      while (cur) {
+        chain.push(cur);
+        cur = cur.parentElement;
+      }
+      return chain;
+    };
+    let common = ancestorChain(nodes[0]);
+    for (let i = 1; i < nodes.length; i++) {
+      const set = new Set(ancestorChain(nodes[i]));
+      common = common.filter((el) => set.has(el));
+      if (!common.length) return null;
+    }
+    return common[0];
+  }
+
+  function isLaidOut(el) {
+    if (!el || !el.getBoundingClientRect) return false;
+    const style = window.getComputedStyle(el);
+    if (!style || style.display === "none" || style.visibility === "hidden") {
+      return false;
+    }
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }
+
+  function findActiveMain(site) {
+    const composer = findComposer(site);
+    if (composer) {
+      const m = composer.closest("main");
+      if (m) return m;
+    }
+    const mains = Array.from(document.querySelectorAll("main"));
+    const visibleMains = mains.filter((m) => isLaidOut(m));
+    if (visibleMains.length) {
+      visibleMains.sort((a, b) => (b.innerText || "").length - (a.innerText || "").length);
+      return visibleMains[0];
+    }
+    return document.body;
+  }
+
+  function findChatGPTAssistantTurnsByActionBar() {
+    const main = findActiveMain("chatgpt");
+    const composer = findComposer("chatgpt");
+    // Locate exact turn-level Copy buttons (NOT "复制代码"/"复制表格"/"Copy code"/"Copy table").
+    // Use isLaidOut (allows opacity-0 hover-revealed action bars on older turns, skips display:none SPA caches).
+    const copyBtns = Array.from(main.querySelectorAll("button[aria-label]")).filter((b) => {
+      if (!isLaidOut(b)) return false;
+      const lbl = (b.getAttribute("aria-label") || "").trim();
+      return /^(copy|copy response|copy message|复制|复制消息|复制回复)$/i.test(lbl);
+    });
+    if (!copyBtns.length) return [];
+
+    // Assistant action bars always sit next to assistant-only buttons (朗读/分享/来源/更多操作/重新生成/点赞)
+    const assistantSiblingRe =
+      /^(read aloud|share|sources|more actions|regenerate|switch model|good response|bad response|try again|朗读|分享|来源|更多操作|重新生成|切换模型|好回复|坏回复|赞|踩)$/i;
+
+    const assistantBars = [];
+    const allTurnAnchors = [];
+
+    for (const copyBtn of copyBtns) {
+      // Walk up at most 3 levels to get the button row container
+      let bar = copyBtn.parentElement;
+      for (let up = 0; up < 3 && bar && bar.parentElement; up++) {
+        const btns = Array.from(bar.querySelectorAll("button[aria-label]"));
+        if (btns.length >= 2) break;
+        bar = bar.parentElement;
+      }
+      if (!bar) continue;
+      if (composer && bar.contains(composer)) continue;
+      allTurnAnchors.push(bar);
+      const siblingLabels = Array.from(bar.querySelectorAll("button[aria-label]")).map((b) =>
+        (b.getAttribute("aria-label") || "").trim()
+      );
+      if (siblingLabels.some((lbl) => assistantSiblingRe.test(lbl))) {
+        assistantBars.push(bar);
+      }
+    }
+    if (!assistantBars.length) return [];
+
+    // From each assistant action bar, climb UP and stop at the FIRST ancestor
+    // that merges the action bar with actual assistant prose (<p>, headings, tables,
+    // lists, code blocks) — this lands cleanly on the AssistantMessage component
+    // and NEVER climbs up into an outer User+Assistant exchange wrapper!
+    const nonButtonTextLen = (el) => {
+      if (!el) return 0;
+      const clone = el.cloneNode(true);
+      for (const b of clone.querySelectorAll("button, svg, script, style")) {
+        b.remove();
+      }
+      return (clone.textContent || "").replace(/\s+/g, " ").trim().length;
+    };
+    const hasProseContent = (el) => {
+      if (!el) return false;
+      for (const n of el.querySelectorAll("p, h1, h2, h3, h4, h5, h6, table, ul, ol, pre, .cm-editor")) {
+        if (!n.closest("button") && (n.textContent || "").trim().length > 0) {
+          return true;
+        }
+      }
+      return nonButtonTextLen(el) >= 120;
+    };
+
+    const turns = [];
+    const seen = new Set();
+
+    for (const bar of assistantBars) {
+      let cur = bar;
+      let turnEl = null;
+      while (cur && cur.parentElement && cur.parentElement !== main && cur.parentElement !== document.body) {
+        const par = cur.parentElement;
+        if (composer && par.contains(composer)) break;
+        if (assistantBars.some((other) => other !== bar && par.contains(other))) break;
+        cur = par;
+        if (hasProseContent(cur)) {
+          turnEl = cur;
+          break;
+        }
+      }
+      if (!turnEl) turnEl = cur;
+      if (turnEl && !seen.has(turnEl)) {
+        seen.add(turnEl);
+        turns.push(turnEl);
+      }
+    }
+    return turns;
+  }
+
+  function findAssistantTurnContainers(site) {
+    if (site === "chatgpt") {
+      // Legacy ChatGPT selectors first (still used on some surfaces)
+      const byRole = Array.from(
+        document.querySelectorAll('[data-message-author-role="assistant"]')
+      );
+      if (byRole.length) return byRole;
+      const byArticle = Array.from(
+        document.querySelectorAll('article[data-testid^="conversation-turn-"]')
+      ).filter((art) => !art.querySelector('[data-message-author-role="user"]'));
+      if (byArticle.length) return byArticle;
+      // 2026 ChatGPT selectorless / Tailwind DOM: anchor cleanly from assistant action bars via LCA
+      return findChatGPTAssistantTurnsByActionBar();
+    }
+    if (site === "gemini") {
+      const resps = Array.from(document.querySelectorAll("model-response"));
+      if (resps.length) return resps;
+      return Array.from(document.querySelectorAll("message-content"));
+    }
+    return [];
+  }
+
+  function findAssistantNodes(site) {
+    return findAssistantTurnContainers(site);
+  }
+
+  function isChatGPTUserBlock(el) {
+    if (!el) return false;
+    // Check sr-only speaker heading ("你说：" / "You said:")
+    for (const h of el.querySelectorAll("h1, h2, h3, h4, h5, h6, .sr-only, [class*='sr-only']")) {
+      const t = (h.textContent || "").trim();
+      if (/^(你说|you said)\s*[:：]?$/i.test(t)) return true;
+    }
+    const head = (el.innerText || "").trim().slice(0, 40);
+    if (/^(你说：|you said:)/i.test(head)) return true;
+    // Check for user-message Edit button (exclude CodeMirror "编辑代码")
+    for (const b of el.querySelectorAll("button[aria-label]")) {
+      const lbl = (b.getAttribute("aria-label") || "").trim();
+      if (/^(编辑|编辑消息|edit|edit message)$/i.test(lbl)) return true;
+    }
+    return false;
+  }
+
+  function isChatGPTThoughtSummaryBlock(el) {
+    if (!el) return false;
+    if (el.querySelector("table, h1, h2, h3, pre, .cm-editor")) return false;
+    const txt = (el.innerText || "").trim();
+    if (!txt) return true;
+    if (txt.length < 400 && /^(已思考|思考了|思考过程|thought for|reasoned for|worked for|pro thinking|activity|活动)/i.test(txt)) {
+      return true;
+    }
+    return false;
+  }
+
+  function extractMarkdownFromTurn(site, turnEl) {
+    if (!turnEl) return "";
+    const extractor = window.ARIS_MD_EXTRACT;
+    let contentRoot = turnEl;
+
+    if (site === "chatgpt") {
+      // 1) 2026 ChatGPT: turnEl wraps [div[data-spacing="activity"], ..., div.turn-action-controls]
+      //    where data-spacing="activity" holds [userBlock, thoughtBlock?, assistantBlock].
+      const activityStack = turnEl.querySelector('[data-spacing="activity"]');
+      if (activityStack && activityStack.children.length > 0) {
+        const assistantParts = [];
+        for (const child of Array.from(activityStack.children)) {
+          if (isChatGPTUserBlock(child)) continue;
+          if (isChatGPTThoughtSummaryBlock(child)) continue;
+          // Skip pure action bar if nested
+          if (child.classList && child.classList.contains("turn-action-controls")) continue;
+          const md = extractor ? extractor.domToMarkdown(child) : (child.innerText || "").trim();
+          if (md) assistantParts.push(md);
+        }
+        if (assistantParts.length) {
+          return assistantParts.join("\n\n").trim();
+        }
+      }
+
+      // 2) Legacy ChatGPT: .markdown / .prose containers
+      const mdNodes = Array.from(turnEl.querySelectorAll(".markdown, .prose")).filter((el) => {
+        return !el.closest("[data-testid*='thought'], [class*='thought'], details");
+      });
+      if (mdNodes.length) {
+        const topMd = mdNodes.filter(
+          (n) => !mdNodes.some((other) => other !== n && other.contains(n))
+        );
+        if (topMd.length === 1) {
+          contentRoot = topMd[0];
+        } else {
+          return topMd
+            .map((n) => (extractor ? extractor.domToMarkdown(n) : n.innerText || ""))
+            .filter(Boolean)
+            .join("\n\n")
+            .trim();
+        }
+      }
+    } else if (site === "gemini") {
+      // Gemini puts answer in message-content / .markdown, separate from <model-thoughts>
+      const mc =
+        turnEl.querySelector("message-content .markdown") ||
+        turnEl.querySelector("message-content") ||
+        turnEl.querySelector(".markdown");
+      if (mc) contentRoot = mc;
+    }
+
+    if (extractor && typeof extractor.domToMarkdown === "function") {
+      return extractor.domToMarkdown(contentRoot);
+    }
+    return (contentRoot.innerText || "").trim();
+  }
+
+  function extractThoughtsFromTurn(site, turnEl) {
+    if (!turnEl) return "";
+    if (site === "chatgpt") {
+      const activityStack = turnEl.querySelector('[data-spacing="activity"]');
+      if (activityStack) {
+        const parts = [];
+        for (const child of Array.from(activityStack.children)) {
+          if (!isChatGPTUserBlock(child) && isChatGPTThoughtSummaryBlock(child)) {
+            const t = (child.innerText || "").trim();
+            if (t) parts.push(t);
+          }
+        }
+        return parts.join("\n\n");
+      }
+      return "";
+    }
+    if (site === "gemini") {
+      const th = turnEl.querySelector("model-thoughts, .thoughts-container");
+      return th ? (th.innerText || "").trim() : "";
+    }
+    return "";
+  }
+
+  function detectTurnError(site, turnEl) {
+    if (!turnEl) return null;
+    const text = (turnEl.innerText || "").trim();
+    if (text.length < 300) {
+      if (
+        /something went wrong|network error|there was an error generating a response|too many requests|usage cap|rate limit|出错了|请求过多/i.test(
+          text
+        ) &&
+        turnEl.querySelector("button[data-testid*='regenerate'], .text-red-500, [role='alert']")
+      ) {
+        return text;
+      }
+    }
+    return null;
+  }
+
+  function snapshotBaseline(site) {
+    const turns = findAssistantTurnContainers(site);
+    const last = turns.length ? turns[turns.length - 1] : null;
+    const lastMd = last ? extractMarkdownFromTurn(site, last) : "";
+    return {
+      assistantCount: turns.length,
+      lastSignature: simpleHash(lastMd),
+      url: location.href,
+    };
+  }
+
+  // ─── File Attachment (Zero-Popup, Background-Tab Safe) ───────────────────
+
+  function base64ToUint8Array(b64) {
+    const bin = atob(b64);
+    const arr = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      arr[i] = bin.charCodeAt(i);
+    }
+    return arr;
+  }
+
+  function buildDataTransfer(attachments) {
+    const dt = new DataTransfer();
+    for (const att of attachments) {
+      const bytes = base64ToUint8Array(att.contentBase64);
+      const file = new File([bytes], att.name, {
+        type: att.mimeType || "text/plain",
+        lastModified: Date.now(),
+      });
+      dt.items.add(file);
+    }
+    return dt;
+  }
+
+  function findComposerScope(site) {
+    const composer = findComposer(site);
+    if (!composer) return document.querySelector("form") || document.body;
+    const form = composer.closest("form, input-container, .input-area-container");
+    if (form) return form;
+    // Walk up 5 levels from visible composer without crossing into <main> message list
+    let cur = composer;
+    for (let i = 0; i < 5 && cur.parentElement; i++) {
+      const p = cur.parentElement;
+      if (p.tagName === "MAIN" || p.tagName === "BODY") break;
+      if (p.querySelector('button[aria-label="朗读"], button[aria-label="Read aloud"]')) break;
+      cur = p;
+    }
+    return cur;
+  }
+
+  function hasAttachmentChips(site, filenames) {
+    const composerArea = findComposerScope(site);
+    if (!composerArea) return false;
+    const txt = composerArea.innerText || "";
+    // Check if at least one filename (or basename stem) appears in composer chips
+    for (const name of filenames) {
+      const stem = name.replace(/\.[^.]+$/, "");
+      if (txt.includes(name) || (stem.length >= 4 && txt.includes(stem))) {
+        return true;
+      }
+    }
+    if (
+      composerArea.querySelector(
+        '[data-testid*="file"], [data-testid*="attachment"], uploader-file-preview, .file-preview, button[aria-label*="Remove file" i], button[aria-label*="移除"], button[aria-label*="删除"]'
+      )
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function isUploadInProgress(site) {
+    const composerArea = findComposerScope(site);
+    if (!composerArea) return false;
+    if (
+      composerArea.querySelector(
+        '[data-testid*="upload-progress"], uploader-file-preview mat-progress-spinner, .file-preview .animate-spin, [role="progressbar"]'
+      )
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  async function tryAttachFiles(site, attachments) {
+    if (!attachments || !attachments.length) {
+      return { ok: true, method: "none" };
+    }
+    const filenames = attachments.map((a) => a.name);
+
+    // Strategy 1: direct <input type="file">
+    // Prefer the general-purpose file input (e.g. aria-label="附加文件", accept=null)
+    // located nearest to the VISIBLE composer (ChatGPT mounts a hidden duplicate composer too!).
+    const composer = findComposer(site);
+    const composerContainer = findComposerScope(site);
+
+    const fileInputs = Array.from(document.querySelectorAll('input[type="file"]'));
+    const scoreFileInput = (inp) => {
+      let score = 0;
+      const inVisibleComposer = composerContainer && composerContainer.contains(inp);
+      if (inVisibleComposer) score -= 100;
+      else if (inp.closest("form, input-container, .input-area-container")) score -= 20;
+      const accept = (inp.getAttribute("accept") || "").toLowerCase();
+      const label = (inp.getAttribute("aria-label") || "").toLowerCase();
+      if (!accept) score -= 40;
+      if (/附加文件|attach|upload|file/.test(label)) score -= 30;
+      if (/^image\//.test(accept) || /拍照|照片|视频|photo|camera|video/.test(label)) score += 200;
+      return score;
+    };
+    fileInputs.sort((a, b) => scoreFileInput(a) - scoreFileInput(b));
+
+    for (const input of fileInputs) {
+      // Never dump a .md file into an image-only camera/photo input
+      const acc = (input.getAttribute("accept") || "").toLowerCase();
+      if (/^image\//.test(acc) && attachments.some((a) => !/^image\//i.test(a.mimeType || ""))) {
+        continue;
+      }
+      try {
+        const dt = buildDataTransfer(attachments);
+        input.files = dt.files;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        input.dispatchEvent(new Event("change", { bubbles: true }));
+        for (let i = 0; i < 12; i++) {
+          await sleep(250);
+          if (hasAttachmentChips(site, filenames)) {
+            await waitUploadFinish(site);
+            return { ok: true, method: "file_input" };
+          }
+        }
+      } catch (_e) {
+        // try next input
+      }
+    }
+
+    // Strategy 2 on Gemini: synthetic ClipboardEvent('paste') works natively and avoids 9s drag-drop probe
+    if (site === "gemini" && composer) {
+      try {
+        const dt = buildDataTransfer(attachments);
+        const pasteEv = new ClipboardEvent("paste", {
+          bubbles: true,
+          cancelable: true,
+          clipboardData: dt,
+        });
+        composer.dispatchEvent(pasteEv);
+        for (let i = 0; i < 12; i++) {
+          await sleep(250);
+          if (hasAttachmentChips(site, filenames)) {
+            await waitUploadFinish(site);
+            return { ok: true, method: "synthetic_paste" };
+          }
+        }
+      } catch (_e) {
+        // fall through to drag_drop
+      }
+    }
+
+    // Strategy 2 (ChatGPT) / Strategy 3 (Gemini): synthetic DragEvent drop on composer / dropzone (zero file-picker popup)
+    const dropTargets = [
+      composer && composer.closest("form"),
+      composer && composer.closest("input-container, .input-area-container, [xapfileselectortrigger]"),
+      composer,
+      document.querySelector("main"),
+    ].filter(Boolean);
+
+    for (const target of dropTargets) {
+      try {
+        const dt = buildDataTransfer(attachments);
+        target.dispatchEvent(new DragEvent("dragenter", { bubbles: true, cancelable: true, dataTransfer: dt }));
+        target.dispatchEvent(new DragEvent("dragover", { bubbles: true, cancelable: true, dataTransfer: dt }));
+        target.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
+        for (let i = 0; i < 12; i++) {
+          await sleep(250);
+          if (hasAttachmentChips(site, filenames)) {
+            await waitUploadFinish(site);
+            return { ok: true, method: "drag_drop" };
+          }
+        }
+      } catch (_e) {
+        // try next target
+      }
+    }
+
+    // Strategy 3: synthetic ClipboardEvent('paste') on composer (does NOT touch OS clipboard)
+    if (composer) {
+      try {
+        const dt = buildDataTransfer(attachments);
+        const pasteEv = new ClipboardEvent("paste", {
+          bubbles: true,
+          cancelable: true,
+          clipboardData: dt,
+        });
+        composer.dispatchEvent(pasteEv);
+        for (let i = 0; i < 10; i++) {
+          await sleep(250);
+          if (hasAttachmentChips(site, filenames)) {
+            await waitUploadFinish(site);
+            return { ok: true, method: "synthetic_paste" };
+          }
+        }
+      } catch (_e) {
+        // fall through
+      }
+    }
+
+    return { ok: false, method: "none" };
+  }
+
+  async function waitUploadFinish(site) {
+    const deadline = Date.now() + 25000;
+    while (Date.now() < deadline) {
+      if (!isUploadInProgress(site)) {
+        await sleep(400);
+        if (!isUploadInProgress(site)) return;
+      }
+      await sleep(350);
+    }
+  }
+
+  // ─── Prompt Insertion (Zero-Focus, Zero-Clipboard) ────────────────────────
+
+  function setComposerText(site, composer, text) {
+    if (!composer) throw new Error("Composer input element not found");
+    const tag = (composer.tagName || "").toUpperCase();
+
+    if (tag === "TEXTAREA" || tag === "INPUT") {
+      const proto = tag === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+      if (setter) {
+        setter.call(composer, text);
+      } else {
+        composer.value = text;
+      }
+      composer.dispatchEvent(new Event("input", { bubbles: true }));
+      composer.dispatchEvent(new Event("change", { bubbles: true }));
+      return;
+    }
+
+    // ContentEditable (ProseMirror on ChatGPT, Quill on Gemini)
+    // Build clean <p> nodes without touching window focus or clipboard
+    while (composer.firstChild) {
+      composer.removeChild(composer.firstChild);
+    }
+    const lines = (text || "").replace(/\r\n/g, "\n").split("\n");
+    for (const line of lines) {
+      const p = document.createElement("p");
+      if (line.length === 0) {
+        p.appendChild(document.createElement("br"));
+      } else {
+        p.textContent = line;
+      }
+      composer.appendChild(p);
+    }
+    // Notify React / ProseMirror / Angular Quill reactive forms
+    try {
+      composer.dispatchEvent(
+        new InputEvent("input", {
+          bubbles: true,
+          cancelable: true,
+          inputType: "insertText",
+          data: text.slice(0, 64),
+        })
+      );
+    } catch (_e) {
+      composer.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    composer.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
+  function isButtonEnabled(btn) {
+    if (!btn) return false;
+    if (btn.disabled) return false;
+    if (btn.getAttribute("aria-disabled") === "true") return false;
+    return true;
+  }
+
+  async function clickSend(site, composer) {
+    // Wait up to 8s for upload/input state to enable send button
+    for (let i = 0; i < 32; i++) {
+      const btn = findSendButton(site);
+      if (btn && isButtonEnabled(btn)) {
+        btn.click();
+        return true;
+      }
+      await sleep(250);
+    }
+    // Fallback: Enter key event directly on composer (does not steal OS focus)
+    if (composer) {
+      composer.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          code: "Enter",
+          keyCode: 13,
+          which: 13,
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+      return true;
+    }
+    return false;
+  }
+
+  function inlineBundlePrompt(prompt, attachments) {
+    const parts = [];
+    if (prompt && prompt.trim()) parts.push(prompt.trim());
+    for (const att of attachments) {
+      if (typeof att.textContent === "string") {
+        parts.push(
+          `\n\n===== BEGIN FILE: ${att.name} =====\n${att.textContent}\n===== END FILE: ${att.name} =====`
+        );
+      }
+    }
+    return parts.join("").trim();
+  }
+
+  // ─── Message Handler (called by background.js) ────────────────────────────
+
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    (async () => {
+      const site = detectSite();
+      const action = msg && msg.action;
+
+      if (action === "ping") {
+        sendResponse({ ok: true, site, url: location.href, title: document.title });
+        return;
+      }
+
+      if (action === "select_model") {
+        const selRes = await selectModelAndEffort(site, msg.model || null, msg.effort || null);
+        sendResponse(selRes);
+        return;
+      }
+
+      if (action === "dom_probe") {
+        const root = findActiveMain(site);
+        const collectAttrCounts = (attr) => {
+          const map = {};
+          for (const el of root.querySelectorAll(`[${attr}]`)) {
+            const val = (el.getAttribute(attr) || "").slice(0, 80);
+            const key = `${el.tagName.toLowerCase()}[${attr}="${val}"]`;
+            map[key] = (map[key] || 0) + 1;
+          }
+          return Object.entries(map)
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 40);
+        };
+        const mdCandidates = Array.from(
+          root.querySelectorAll(
+            '.markdown, .prose, [class*="markdown"], [class*="prose"], article, model-response, message-content, [data-turn], [data-message-id], [data-message-author-role]'
+          )
+        );
+        const tailSummary = mdCandidates.slice(-15).map((el) => ({
+          tag: el.tagName.toLowerCase(),
+          cls: (typeof el.className === "string" ? el.className : "").slice(0, 100),
+          testid: el.getAttribute("data-testid"),
+          roleAttr: el.getAttribute("data-message-author-role") || el.getAttribute("data-turn") || el.getAttribute("role"),
+          textLen: (el.innerText || "").trim().length,
+          hasCopyBtn: Boolean(el.querySelector('button[aria-label*="Copy" i], button[aria-label*="复制"], button[data-testid*="copy" i]')),
+        }));
+        const editors = Array.from(
+          document.querySelectorAll('[contenteditable="true"], textarea, input[type="file"]')
+        ).map((el) => ({
+          tag: el.tagName.toLowerCase(),
+          id: el.id || null,
+          type: el.getAttribute("type"),
+          accept: el.getAttribute("accept"),
+          role: el.getAttribute("role"),
+          ariaLabel: el.getAttribute("aria-label"),
+          cls: (typeof el.className === "string" ? el.className : "").slice(0, 80),
+          visible: isVisible(el),
+        }));
+        const buttons = Array.from(document.querySelectorAll("button"))
+          .filter((b) => isVisible(b))
+          .slice(-40)
+          .map((b) => ({
+            testid: b.getAttribute("data-testid"),
+            ariaLabel: b.getAttribute("aria-label"),
+            disabled: Boolean(b.disabled || b.getAttribute("aria-disabled") === "true"),
+            text: (b.innerText || "").trim().slice(0, 30),
+          }));
+        const shadowHosts = Array.from(root.querySelectorAll("*"))
+          .filter((el) => Boolean(el.shadowRoot))
+          .slice(0, 15)
+          .map((el) => el.tagName.toLowerCase());
+        const detectedTurns = findAssistantTurnContainers(site);
+        const composerEl = findComposer(site);
+        const lastTurn = detectedTurns.slice(-1)[0] || null;
+        const turnTree = lastTurn
+          ? {
+              tag: lastTurn.tagName.toLowerCase(),
+              cls: String(lastTurn.className || "").slice(0, 120),
+              textLen: (lastTurn.innerText || "").trim().length,
+              children: Array.from(lastTurn.children).map((ch, idx) => ({
+                idx,
+                tag: ch.tagName.toLowerCase(),
+                cls: String(ch.className || "").slice(0, 120),
+                attrs: Array.from(ch.attributes || [])
+                  .filter((a) => /^(data-|role|aria-|dir|id)/.test(a.name))
+                  .map((a) => `${a.name}=${a.value.slice(0, 40)}`),
+                childCount: ch.children.length,
+                textLen: (ch.innerText || "").trim().length,
+                hasTable: Boolean(ch.querySelector("table")),
+                hasCode: Boolean(ch.querySelector("pre, .cm-editor")),
+                hasReadAloud: Boolean(ch.querySelector('button[aria-label="朗读"], button[aria-label="Read aloud"]')),
+                hasEditBtn: Boolean(ch.querySelector('button[aria-label*="编辑"], button[aria-label*="Edit" i]')),
+                head: (ch.innerText || "").replace(/\s+/g, " ").trim().slice(0, 45),
+              })),
+            }
+          : null;
+        const limitReason = detectThreadLengthLimit(site);
+        sendResponse({
+          ok: true,
+          site,
+          url: location.href,
+          title: document.title,
+          modelLabel: detectModelLabel(site),
+          threadLimitReached: Boolean(limitReason),
+          threadLimitReason: limitReason,
+          suggestedNewThreadUrl: deriveNewChatUrl(site, location.href),
+          detectedAssistantTurns: detectedTurns.length,
+          composerFound: Boolean(composerEl),
+          composerClass: composerEl ? String(composerEl.className || "").slice(0, 60) : null,
+          turnTree,
+          mainTag: root.tagName.toLowerCase(),
+          dataTestIds: collectAttrCounts("data-testid"),
+          dataTurnAttrs: collectAttrCounts("data-turn"),
+          authorRoles: collectAttrCounts("data-message-author-role"),
+          mdCandidateCount: mdCandidates.length,
+          tailSummary,
+          editors,
+          buttons,
+          shadowHosts,
+        });
+        return;
+      }
+
+      if (action === "check_state") {
+        const limitReason = detectThreadLengthLimit(site);
+        const gate = limitReason ? null : detectHumanGate(site);
+        const composer = findComposer(site);
+        const gen = isGenerating(site);
+        const turns = findAssistantTurnContainers(site);
+        sendResponse({
+          ok: true,
+          site,
+          url: location.href,
+          title: document.title,
+          model_label: detectModelLabel(site),
+          waiting_human: gate,
+          thread_limit_reached: Boolean(limitReason),
+          thread_limit_reason: limitReason,
+          suggested_new_thread_url: deriveNewChatUrl(site, location.href),
+          composer_ready: Boolean(composer) && !limitReason,
+          generating: gen.active,
+          generating_detail: gen.detail,
+          assistant_count: turns.length,
+        });
+        return;
+      }
+
+      if (action === "silent_fetch_url") {
+        const url = msg && msg.url;
+        if (!url) {
+          sendResponse({ ok: false, error: "missing url" });
+          return;
+        }
+        try {
+          const creds = msg.credentials === "omit" ? "omit" : "include";
+          const resp = await fetch(url, { credentials: creds });
+          if (!resp.ok) {
+            sendResponse({ ok: false, error: `HTTP ${resp.status}` });
+            return;
+          }
+          const buf = await resp.arrayBuffer();
+          const bytes = new Uint8Array(buf);
+          let binary = "";
+          const chunk = 0x8000;
+          for (let i = 0; i < bytes.length; i += chunk) {
+            binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+          }
+          sendResponse({
+            ok: true,
+            contentBase64: btoa(binary),
+            sizeBytes: bytes.length,
+            mime: resp.headers.get("content-type") || "",
+            contentDisposition: resp.headers.get("content-disposition") || "",
+          });
+        } catch (err) {
+          sendResponse({ ok: false, error: String(err) });
+        }
+        return;
+      }
+
+      if (action === "trigger_downloads") {
+        const gate = detectHumanGate(site);
+        if (gate) {
+          sendResponse({ ok: false, waiting_human: gate, site, url: location.href });
+          return;
+        }
+        const turns = findAssistantTurnContainers(site);
+        if (!turns.length) {
+          sendResponse({ ok: true, clickedCount: 0, directUrls: [], hints: [], site });
+          return;
+        }
+        const lastTurn = turns[turns.length - 1];
+        const maxFiles = Math.min(Number(msg.max_files) || 25, 40);
+
+        // Restrict strictly to assistant block(s) — never re-download user-uploaded inputs!
+        const roots = [];
+        if (site === "chatgpt") {
+          const activityStack = lastTurn.querySelector('[data-spacing="activity"]');
+          if (activityStack && activityStack.children.length > 0) {
+            for (const ch of Array.from(activityStack.children)) {
+              if (!isChatGPTUserBlock(ch)) roots.push(ch);
+            }
+          }
+        }
+        if (!roots.length) roots.push(lastTurn);
+
+        // 1. Expand collapsed file card list ("另有 N 个" / "N more") if present
+        for (const r of roots) {
+          for (const btn of Array.from(r.querySelectorAll("button"))) {
+            const txt = (btn.innerText || "").trim();
+            if (/^(另有\s*\d+\s*个|\+?\d+\s*more|show\s+all\s+\d+|展开全部)/i.test(txt) && isVisible(btn)) {
+              try {
+                btn.click();
+                await sleep(500);
+              } catch (_e) {}
+            }
+          }
+        }
+
+        // 2. Collect direct URLs (no click needed!) and button targets (captured silently by MAIN hook!)
+        const directUrls = [];
+        const targets = [];
+        const seen = new Set();
+        const hints = [];
+        for (const r of roots) {
+          for (const a of Array.from(r.querySelectorAll("a[href]"))) {
+            const href = a.href || a.getAttribute("href") || "";
+            if (!href || /\/library\b/i.test(href)) continue;
+            const isDirectDl =
+              a.hasAttribute("download") ||
+              /\/backend-api\/estuary\/content|oaiusercontent\.com/i.test(href);
+            if (isDirectDl && !seen.has(href)) {
+              seen.add(href);
+              directUrls.push({
+                url: href,
+                filename: a.getAttribute("download") || (a.innerText || "").trim(),
+                source: "direct_anchor",
+              });
+            }
+          }
+          for (const btn of Array.from(r.querySelectorAll("button[aria-label]"))) {
+            const lbl = (btn.getAttribute("aria-label") || "").trim();
+            if (/^(下载文件|download file|download)$/i.test(lbl) && !seen.has(btn)) {
+              seen.add(btn);
+              targets.push(btn);
+              const card = btn.parentElement;
+              const prev = card && card.querySelector('button[aria-label*="预览"], button[aria-label*="Preview" i]');
+              hints.push(prev ? (prev.getAttribute("aria-label") || "") : lbl);
+            }
+          }
+        }
+
+        const toClick = targets.slice(0, maxFiles);
+        let clickedCount = 0;
+        for (const el of toClick) {
+          try {
+            el.click();
+            clickedCount += 1;
+            await sleep(750);
+          } catch (_e) {}
+        }
+        sendResponse({
+          ok: true,
+          site,
+          clickedCount,
+          directUrls: directUrls.slice(0, maxFiles),
+          totalFound: targets.length + directUrls.length,
+          hints: hints.slice(0, maxFiles),
+        });
+        return;
+      }
+
+      if (action === "read_last") {
+        const limitReason = detectThreadLengthLimit(site);
+        const gate = limitReason ? null : detectHumanGate(site);
+        if (gate) {
+          sendResponse({ ok: false, waiting_human: gate, site, url: location.href });
+          return;
+        }
+        const turns = findAssistantTurnContainers(site);
+        if (!turns.length) {
+          sendResponse({
+            ok: false,
+            error: "No assistant replies found in this tab yet.",
+            thread_limit_reached: Boolean(limitReason),
+            thread_limit_reason: limitReason,
+            suggested_new_thread_url: deriveNewChatUrl(site, location.href),
+            model_label: detectModelLabel(site),
+            site,
+            url: location.href,
+          });
+          return;
+        }
+        const last = turns[turns.length - 1];
+        const md = extractMarkdownFromTurn(site, last);
+        const thoughts = extractThoughtsFromTurn(site, last);
+        if (!md) {
+          sendResponse({ ok: false, error: "Latest assistant reply is empty.", site, url: location.href });
+          return;
+        }
+        sendResponse({
+          ok: true,
+          site,
+          url: location.href,
+          title: document.title,
+          model_label: detectModelLabel(site),
+          thread_limit_reached: Boolean(limitReason),
+          thread_limit_reason: limitReason,
+          suggested_new_thread_url: deriveNewChatUrl(site, location.href),
+          markdown: md,
+          thoughts,
+        });
+        return;
+      }
+
+      if (action === "submit_turn") {
+        const limitReason = detectThreadLengthLimit(site);
+        if (limitReason) {
+          sendResponse({
+            ok: false,
+            error_code: "thread_limit_reached",
+            thread_limit_reached: true,
+            error: `Conversation length limit reached: ${limitReason}`,
+            model_label: detectModelLabel(site),
+            suggested_new_thread_url: deriveNewChatUrl(site, location.href),
+            site,
+            url: location.href,
+          });
+          return;
+        }
+        const gate = detectHumanGate(site);
+        if (gate) {
+          sendResponse({ ok: false, waiting_human: gate, site, url: location.href });
+          return;
+        }
+        const composer = findComposer(site);
+        if (!composer) {
+          sendResponse({ ok: false, error: `Chat composer not found on ${site} (${location.href})`, site });
+          return;
+        }
+        const gen = isGenerating(site);
+        if (gen.active) {
+          sendResponse({ ok: false, busy: true, error: "Tab is currently generating another reply.", site });
+          return;
+        }
+
+        const baseline = snapshotBaseline(site);
+        const attachments = msg.attachments || [];
+        const mode = msg.mode || "auto";
+        let finalPrompt = msg.prompt || "";
+        let deliveryMode = attachments.length ? "attach" : "prompt_only";
+
+        if (attachments.length) {
+          const attRes = await tryAttachFiles(site, attachments);
+          if (attRes.ok) {
+            deliveryMode = `attach:${attRes.method}`;
+          } else if (mode === "auto" && attachments.every((a) => typeof a.textContent === "string")) {
+            finalPrompt = inlineBundlePrompt(finalPrompt, attachments);
+            deliveryMode = "inline_fallback";
+          } else {
+            sendResponse({
+              ok: false,
+              error: `Failed to attach files in ${site} composer (mode=${mode}). Try mode='inline' for text .md files or check tab UI.`,
+              site,
+            });
+            return;
+          }
+        }
+
+        setComposerText(site, composer, finalPrompt);
+        await sleep(350);
+        const clicked = await clickSend(site, composer);
+        if (!clicked) {
+          sendResponse({ ok: false, error: `Could not trigger Send button on ${site}`, site });
+          return;
+        }
+        // Brief wait to verify submission took effect
+        await sleep(800);
+        sendResponse({
+          ok: true,
+          site,
+          url: location.href,
+          baseline,
+          deliveryMode,
+        });
+        return;
+      }
+
+      if (action === "poll_turn") {
+        const gate = detectHumanGate(site);
+        if (gate) {
+          sendResponse({ ok: true, phase: "waiting_human", waiting_reason: gate, site, url: location.href });
+          return;
+        }
+        const baseline = msg.baseline || { assistantCount: 0, lastSignature: "" };
+        const turns = findAssistantTurnContainers(site);
+        const gen = isGenerating(site);
+        const lastTurn = turns.length ? turns[turns.length - 1] : null;
+        const lastMd = lastTurn ? extractMarkdownFromTurn(site, lastTurn) : "";
+        const lastSig = simpleHash(lastMd);
+        const hasNewTurn =
+          turns.length > baseline.assistantCount ||
+          (turns.length > 0 && lastSig !== baseline.lastSignature && lastMd.length > 0);
+
+        if (gen.active) {
+          sendResponse({
+            ok: true,
+            phase: "generating",
+            detail: gen.detail,
+            current_chars: hasNewTurn ? lastMd.length : 0,
+            site,
+            url: location.href,
+          });
+          return;
+        }
+
+        if (!hasNewTurn) {
+          // Might still be transitioning between send click and spinner appearing
+          sendResponse({
+            ok: true,
+            phase: "sending",
+            detail: "Waiting for model response turn to start",
+            current_chars: 0,
+            site,
+            url: location.href,
+          });
+          return;
+        }
+
+        const errText = detectTurnError(site, lastTurn);
+        if (errText) {
+          sendResponse({
+            ok: true,
+            phase: "error",
+            error: errText,
+            site,
+            url: location.href,
+          });
+          return;
+        }
+
+        if (!lastMd) {
+          sendResponse({
+            ok: true,
+            phase: "generating",
+            detail: "Assistant turn created, waiting for answer text",
+            current_chars: 0,
+            site,
+            url: location.href,
+          });
+          return;
+        }
+
+        const thoughts = extractThoughtsFromTurn(site, lastTurn);
+        const limitReason = detectThreadLengthLimit(site);
+        sendResponse({
+          ok: true,
+          phase: "idle_with_new_reply",
+          markdown: lastMd,
+          thoughts,
+          signature: lastSig,
+          current_chars: lastMd.length,
+          model_label: detectModelLabel(site),
+          thread_limit_reached: Boolean(limitReason),
+          thread_limit_reason: limitReason,
+          suggested_new_thread_url: deriveNewChatUrl(site, location.href),
+          site,
+          url: location.href,
+          title: document.title,
+        });
+        return;
+      }
+
+      sendResponse({ ok: false, error: `Unknown content action: ${action}` });
+    })().catch((err) => {
+      sendResponse({ ok: false, error: String(err && err.message ? err.message : err) });
+    });
+    return true; // keep async message channel open
+  });
+})();

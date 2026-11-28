@@ -1,0 +1,50 @@
+{
+  "manifest_version": 3,
+  "name": "ARIS Web MD Relay",
+  "version": "1.0.0",
+  "description": "Non-intrusive background-tab Markdown relay between local AI agents (Antigravity/Codex) and ChatGPT/Gemini web tabs.",
+  "permissions": [
+    "tabs",
+    "storage",
+    "alarms",
+    "notifications",
+    "scripting",
+    "downloads",
+    "downloads.ui"
+  ],
+  "host_permissions": [
+    "https://chatgpt.com/*",
+    "https://chat.openai.com/*",
+    "https://*.openai.com/*",
+    "https://*.oaiusercontent.com/*",
+    "https://*.blob.core.windows.net/*",
+    "https://*.azureedge.net/*",
+    "https://*.amazonaws.com/*",
+    "https://*.cloudflarestorage.com/*",
+    "https://gemini.google.com/*",
+    "https://*.googleusercontent.com/*",
+    "https://*.googleapis.com/*",
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "ARIS Web MD Relay"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://chatgpt.com/*",
+        "https://chat.openai.com/*",
+        "https://gemini.google.com/*"
+      ],
+      "js": [
+        "md_extract.js",
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

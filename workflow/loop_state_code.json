@@ -1,0 +1,173 @@
+{
+  "schema_version": 2,
+  "project_name": "Auto-claude-code-research-in-sleep",
+  "wsl_project_root": "/home/erzhu419/mine_code/Auto-claude-code-research-in-sleep",
+  "roadmap_md": "/home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/workflow/ROADMAP.md",
+  "status": "running",
+  "current_round": 1,
+  "open_issues": [],
+  "rounds": [],
+  "loop_type": "code",
+  "steps": {
+    "triage_and_plan": {
+      "channel": "antigravity",
+      "model": "Neon",
+      "effort": "xhigh",
+      "enabled": true
+    },
+    "implement_and_run": {
+      "channel": "antigravity",
+      "model": "Carbon",
+      "effort": "high",
+      "enabled": true
+    },
+    "codex_audit": {
+      "channel": "codex",
+      "model": "gpt-6.2-sol",
+      "effort": "medium",
+      "sandbox": "read-only",
+      "allow_scoped_numeric_write": false,
+      "enabled": true,
+      "account_routing": {
+        "enabled": true,
+        "mode": "auto",
+        "pinned_alias": null,
+        "voucher_mode": "manual_with_backup_auto_redeem",
+        "backup_auto_redeem": {
+          "enabled": true,
+          "min_all_natural_reset_hours": 24.0,
+          "min_candidate_natural_reset_hours": 36.0,
+          "min_expected_demand_windows": 0.25,
+          "min_used_pct_for_redeem": 95.0,
+          "rescue_imminent_voucher_hours": 2.0,
+          "cooldown_hours": 6.0
+        }
+      }
+    },
+    "handoff_and_push": {
+      "channel": "antigravity",
+      "model": "Neon",
+      "effort": "xhigh",
+      "auto_push": true,
+      "enabled": true
+    },
+    "web_audit": {
+      "channel": "web_relay",
+      "relay_mode": "auto_relay",
+      "provider": "chatgpt_web",
+      "alias": "Auto-claude-code-research-in-sleep-code-gpt",
+      "expected_model": "6 Pro",
+      "expected_effort": "max",
+      "download_attachments": true,
+      "auto_rollover": true,
+      "enabled": true
+    }
+  },
+  "termination": {
+    "max_rounds": 2,
+    "require_zero_p0_and_prev_resolved": true,
+    "require_no_new_direction": true,
+    "require_zero_disagreement": true,
+    "require_goal_achieved": true,
+    "stop_on_verdicts": [
+      "ready_for_paper",
+      "milestone_passed",
+      "code_stage_complete",
+      "pass"
+    ],
+    "pause_on_ping_pong": true,
+    "pause_on_strategic_fork": true,
+    "pause_before_large_experiment": true,
+    "pause_each_round": false
+  },
+  "principles": {
+    "pi_final_authority": true,
+    "roadmap_anchor": "workflow/ROADMAP.md",
+    "note": "Antigravity (Gemini) drives breakthroughs & owns final decisions; GPT (Codex Tier-1 + ChatGPT 6 Pro Tier-2) guards rigor against cheating, leakage, and shortcuts. Concrete P0 bugs/leaks/ledger mismatches MUST be fixed; overly conservative scope cuts may be overruled with written rationale. Every round cross-checks workflow/ROADMAP.md and may explicitly propose a ROADMAP_UPDATE if an initial framing proved too vague or flawed."
+  },
+  "updated_at": "2026-11-28T11:58:15+0800",
+  "active_batch": "03_diagnosis/batch_001_r01_e2e_audit",
+  "codex_routing_last": {
+    "selected": {
+      "alias": "zl701465",
+      "email": "zl701465@gmail.com",
+      "codex_home": "/home/erzhu419/.codex-accounts/zl701465",
+      "tier": 1,
+      "tier_label": "OPTIMAL_FREE",
+      "used_pct": 90.0,
+      "remaining_pct": 10.0,
+      "is_cold": false,
+      "bucket_type": "VOUCHER_UNLOCK",
+      "effective_deadline": 1796068064.0,
+      "effective_deadline_str": "12-01 03:47",
+      "resets_at": 1796119346,
+      "resets_at_str": "12-01 18:02",
+      "wave_index": 0,
+      "rho_natural_per_day": 0.0307,
+      "rho_voucher_chain_per_day": 0.292,
+      "score": 113.5713,
+      "available_vouchers": 4,
+      "credits_balance": 9977.4279045,
+      "alerts": [
+        "DRAIN_URGENT_VOUCHER: 2 voucher(s) expiring within 4d (earliest 12-01 03:47)"
+      ],
+      "reason": "wave 0 VOUCHER_UNLOCK (12-01 03:47), sunk=90% (rem 10% to unlock 100% reset), chain=29.2%/d, reset=12-01 18:02",
+      "error": null
+    },
+    "ranked_summary": [
+      {
+        "alias": "zl701465",
+        "email": "zl701465@gmail.com",
+        "used_pct": 90.0,
+        "remaining_pct": 10.0,
+        "tier_label": "OPTIMAL_FREE",
+        "bucket_type": "VOUCHER_UNLOCK",
+        "effective_deadline_str": "12-01 03:47"
+      },
+      {
+        "alias": "erzhu419-gmail",
+        "email": "erzhu419@gmail.com",
+        "used_pct": 25.0,
+        "remaining_pct": 75.0,
+        "tier_label": "OPTIMAL_FREE",
+        "bucket_type": "VOUCHER_UNLOCK",
+        "effective_deadline_str": "12-01 03:50"
+      },
+      {
+        "alias": "erzhu419-me",
+        "email": "erzhu419@me.com",
+        "used_pct": 6.0,
+        "remaining_pct": 94.0,
+        "tier_label": "OPTIMAL_FREE",
+        "bucket_type": "VOUCHER_UNLOCK",
+        "effective_deadline_str": "12-01 04:17"
+      }
+    ],
+    "expected_demand_windows": 0.18,
+    "backup_auto_redeem_policy": {
+      "enabled": true,
+      "min_all_natural_reset_hours": 24.0,
+      "min_candidate_natural_reset_hours": 36.0,
+      "min_expected_demand_windows": 0.25,
+      "min_used_pct_for_redeem": 95.0,
+      "rescue_imminent_voucher_hours": 2.0,
+      "cooldown_hours": 6.0
+    },
+    "backup_auto_redeem_event": null,
+    "advisory_alerts": [
+      {
+        "alias": "zl701465",
+        "alert": "DRAIN_URGENT_VOUCHER: 2 voucher(s) expiring within 4d (earliest 12-01 03:47)"
+      },
+      {
+        "alias": "erzhu419-gmail",
+        "alert": "DRAIN_URGENT_VOUCHER: 2 voucher(s) expiring within 4d (earliest 12-01 03:50)"
+      },
+      {
+        "alias": "erzhu419-me",
+        "alert": "DRAIN_URGENT_VOUCHER: 2 voucher(s) expiring within 4d (earliest 12-01 04:17)"
+      }
+    ],
+    "resolved_at": "2026-11-28T11:58:15+0800"
+  }
+}

@@ -1,0 +1,1112 @@
+"""End-to-end tests for mcp-servers/web-md-relay (daemon, MCP server, CLI, and JS Markdown extractor)."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+RELAY_DIR = REPO_ROOT / "mcp-servers" / "web-md-relay"
+sys.path.insert(0, str(RELAY_DIR))
+
+import client_lib  # noqa: E402
+import daemon  # noqa: E402
+
+
+# ─── Pure-stdlib RFC 6455 test WS client ─────────────────────────────────────
+
+async def ws_connect(host: str, port: int, path: str, origin: str = "chrome-extension://testid") -> tuple[asyncio.StreamReader, asyncio.StreamWriter, int]:
+    reader, writer = await asyncio.open_connection(host, port)
+    key = base64.b64encode(os.urandom(16)).decode("ascii")
+    headers = [
+        f"GET {path} HTTP/1.1",
+        f"Host: {host}:{port}",
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        f"Sec-WebSocket-Key: {key}",
+        "Sec-WebSocket-Version: 13",
+    ]
+    if origin:
+        headers.append(f"Origin: {origin}")
+    writer.write(("\r\n".join(headers) + "\r\n\r\n").encode("ascii"))
+    await writer.drain()
+    head = await reader.readuntil(b"\r\n\r\n")
+    first = head.decode("iso-8859-1").split("\r\n")[0]
+    status = int(first.split(" ")[1])
+    if status == 101:
+        expected = base64.b64encode(hashlib.sha1((key + daemon.WS_GUID).encode("ascii")).digest()).decode("ascii")
+        assert expected in head.decode("iso-8859-1")
+    return reader, writer, status
+
+
+async def ws_send_masked_text(writer: asyncio.StreamWriter, text: str) -> None:
+    payload = text.encode("utf-8")
+    mask = os.urandom(4)
+    header = bytearray([0x81])
+    n = len(payload)
+    if n < 126:
+        header.append(0x80 | n)
+    elif n < 65536:
+        header.append(0x80 | 126)
+        header.extend(struct.pack("!H", n))
+    else:
+        header.append(0x80 | 127)
+        header.extend(struct.pack("!Q", n))
+    masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+    writer.write(bytes(header) + mask + masked)
+    await writer.drain()
+
+
+async def ws_recv_server_text(reader: asyncio.StreamReader) -> dict[str, Any]:
+    head = await asyncio.wait_for(reader.readexactly(2), timeout=5.0)
+    length = head[1] & 0x7F
+    if length == 126:
+        length = struct.unpack("!H", await reader.readexactly(2))[0]
+    elif length == 127:
+        length = struct.unpack("!Q", await reader.readexactly(8))[0]
+    payload = await asyncio.wait_for(reader.readexactly(length), timeout=5.0)
+    return json.loads(payload.decode("utf-8"))
+
+
+# ─── Unit tests ──────────────────────────────────────────────────────────────
+
+def test_normalize_local_path_wsl_and_windows() -> None:
+    if os.name == "nt":
+        pytest.skip("WSL path conversion runs on POSIX")
+    assert str(daemon.normalize_local_path(r"\\wsl.localhost\Ubuntu-22.04\tmp\demo.md")) == "/tmp/demo.md"
+    assert str(daemon.normalize_local_path(r"\\wsl$\Ubuntu-22.04\tmp\demo.md")) == "/tmp/demo.md"
+    assert str(daemon.normalize_local_path(r"C:\Users\erzhu\report.md")) == "/mnt/c/Users/erzhu/report.md"
+    assert str(daemon.normalize_local_path("/tmp/plain.md")) == "/tmp/plain.md"
+    with pytest.raises(ValueError):
+        daemon.normalize_local_path("relative/path.md")
+
+
+def test_origin_guard() -> None:
+    assert daemon.is_allowed_ws_origin("chrome-extension://abcdefghijklmnop")
+    assert daemon.is_allowed_ws_origin("")
+    assert not daemon.is_allowed_ws_origin("https://evil.example.com")
+    assert not daemon.is_allowed_ws_origin("http://127.0.0.1:8080")
+
+
+def test_ws_security_and_end_to_end_flow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test daemon + mock Chrome extension + MCP stdio server end-to-end."""
+    monkeypatch.setattr(daemon, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(daemon, "JOBS_DIR", tmp_path / "state" / "jobs")
+    monkeypatch.setattr(daemon, "BINDINGS_FILE", tmp_path / "state" / "bindings.json")
+    monkeypatch.setattr(daemon, "PID_FILE", tmp_path / "state" / "daemon.pid")
+    daemon.ensure_state_dir()
+
+    token = "test-secret-token-123456"
+    hub = daemon.RelayHub(token=token)
+    server = daemon.RelayServer(hub=hub, host="127.0.0.1", port=0)
+
+    # Prepare a sample input Markdown report
+    in_md = tmp_path / "handoff_v1.md"
+    in_md.write_text("# Experiment Handoff\n\nLoss dropped from $1.20$ to $0.42$.\n", encoding="utf-8")
+    out_md = tmp_path / "audit_out" / "gpt6_audit_v1.md"
+    last_md = tmp_path / "audit_out" / "last_reply.md"
+
+    # Large payload (>70KB) to exercise 64-bit / 16-bit WS framing
+    big_reply = "# GPT-6 Audit\n\n" + ("Formula $\\alpha + \\beta = \\gamma$.\n" * 2800)
+
+    async def scenario() -> None:
+        await server.start()
+        port = server.port
+        base_url = f"http://127.0.0.1:{port}"
+
+        # 1. Reject bad origin and bad token on WS
+        r_bad, w_bad, st_bad = await ws_connect("127.0.0.1", port, f"/ws?token={token}", origin="https://attacker.com")
+        assert st_bad == 403
+        w_bad.close()
+
+        r_tok, w_tok, st_tok = await ws_connect("127.0.0.1", port, "/ws?token=wrong", origin="chrome-extension://ok")
+        assert st_tok == 401
+        w_tok.close()
+
+        # 2. Connect mock extension cleanly
+        ext_r, ext_w, st_ok = await ws_connect("127.0.0.1", port, f"/ws?token={token}")
+        assert st_ok == 101
+        await ws_send_masked_text(
+            ext_w,
+            json.dumps(
+                {
+                    "type": "hello",
+                    "version": "1.0.0-test",
+                    "tabs": [
+                        {
+                            "tab_id": 42,
+                            "site": "chatgpt",
+                            "url": "https://chatgpt.com/c/proj-hegel",
+                            "title": "Hegel GPT-6 Pro",
+                            "active": False,
+                        }
+                    ],
+                }
+            ),
+        )
+        ack = await ws_recv_server_text(ext_r)
+        assert ack["type"] == "hello_ack"
+
+        # Background coroutine acting as the mock Chrome extension
+        ext_received_jobs: list[dict[str, Any]] = []
+
+        async def mock_ext_loop() -> None:
+            while True:
+                try:
+                    msg = await ws_recv_server_text(ext_r)
+                except Exception:
+                    break
+                if msg.get("type") == "rpc" and msg.get("action") == "list_tabs":
+                    await ws_send_masked_text(
+                        ext_w,
+                        json.dumps(
+                            {
+                                "type": "rpc_result",
+                                "req_id": msg["req_id"],
+                                "ok": True,
+                                "tabs": [
+                                    {
+                                        "tab_id": 42,
+                                        "site": "chatgpt",
+                                        "url": "https://chatgpt.com/c/proj-hegel",
+                                        "title": "Hegel GPT-6 Pro",
+                                        "active": False,
+                                    }
+                                ],
+                            }
+                        ),
+                    )
+                elif msg.get("type") == "run_job":
+                    ext_received_jobs.append(msg)
+                    jid = msg["job_id"]
+                    if msg["kind"] == "read_last":
+                        await ws_send_masked_text(
+                            ext_w,
+                            json.dumps(
+                                {
+                                    "type": "job_event",
+                                    "job_id": jid,
+                                    "event": "completed",
+                                    "site": "chatgpt",
+                                    "tab_id": 42,
+                                    "thread_url": "https://chatgpt.com/c/proj-hegel-updated",
+                                    "delivery_mode": "read_last",
+                                    "markdown": "## Existing Reply\n\nAll checks passed.",
+                                }
+                            ),
+                        )
+                    else:
+                        # Verify alias resolved into target fields and .md attachment arrived intact
+                        assert msg["target"]["site"] == "chatgpt"
+                        assert msg["target"]["tab_id"] == 42
+                        assert msg["target"]["thread_url"] == "https://chatgpt.com/c/proj-hegel"
+                        assert len(msg["attachments"]) == 1
+                        assert msg["attachments"][0]["name"] == "handoff_v1.md"
+                        decoded = base64.b64decode(msg["attachments"][0]["contentBase64"]).decode("utf-8")
+                        assert "Loss dropped" in decoded
+
+                        # Simulate waiting_human pause, then generating, then large completion
+                        await ws_send_masked_text(
+                            ext_w,
+                            json.dumps(
+                                {
+                                    "type": "job_event",
+                                    "job_id": jid,
+                                    "event": "progress",
+                                    "state": "waiting_human",
+                                    "waiting_reason": "Please verify login in Chrome",
+                                    "site": "chatgpt",
+                                    "tab_id": 42,
+                                }
+                            ),
+                        )
+                        await asyncio.sleep(0.25)
+                        await ws_send_masked_text(
+                            ext_w,
+                            json.dumps(
+                                {
+                                    "type": "job_event",
+                                    "job_id": jid,
+                                    "event": "progress",
+                                    "state": "generating",
+                                    "detail": "ChatGPT Pro thinking",
+                                    "current_chars": 1200,
+                                    "delivery_mode": "attach:file_input",
+                                    "site": "chatgpt",
+                                    "tab_id": 42,
+                                    "thread_url": "https://chatgpt.com/c/proj-hegel-updated",
+                                }
+                            ),
+                        )
+                        await asyncio.sleep(0.15)
+                        await ws_send_masked_text(
+                            ext_w,
+                            json.dumps(
+                                {
+                                    "type": "job_event",
+                                    "job_id": jid,
+                                    "event": "completed",
+                                    "site": "chatgpt",
+                                    "tab_id": 42,
+                                    "thread_url": "https://chatgpt.com/c/proj-hegel-updated",
+                                    "delivery_mode": "attach:file_input",
+                                    "markdown": big_reply,
+                                }
+                            ),
+                        )
+
+        ext_task = asyncio.create_task(mock_ext_loop())
+
+        # 3. Drive MCP stdio server in a worker thread against our live daemon
+        def run_mcp_session() -> None:
+            env = os.environ.copy()
+            env["WEB_MD_RELAY_HOST"] = "127.0.0.1"
+            env["WEB_MD_RELAY_PORT"] = str(port)
+            env["WEB_MD_RELAY_TOKEN"] = token
+            env["WEB_MD_RELAY_NO_AUTOSTART"] = "1"
+            proc = subprocess.Popen(
+                [sys.executable, str(RELAY_DIR / "mcp_server.py")],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+            )
+            assert proc.stdin and proc.stdout
+
+            def rpc(req_id: int, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+                msg = {"jsonrpc": "2.0", "id": req_id, "method": method}
+                if params is not None:
+                    msg["params"] = params
+                proc.stdin.write(json.dumps(msg) + "\n")
+                proc.stdin.flush()
+                line = proc.stdout.readline()
+                return json.loads(line)
+
+            try:
+                init = rpc(1, "initialize", {"protocolVersion": "2024-11-05"})
+                assert init["result"]["serverInfo"]["name"] == "web-md-relay"
+
+                tools = rpc(2, "tools/list")
+                names = {t["name"] for t in tools["result"]["tools"]}
+                assert {"web_relay_status", "web_relay_send", "web_relay_poll", "web_relay_read_last", "web_relay_bind_tab"} <= names
+
+                # Bind alias 'hegel-gpt6'
+                bind_res = rpc(
+                    3,
+                    "tools/call",
+                    {"name": "web_relay_bind_tab", "arguments": {"alias": "hegel-gpt6", "tab_id": 42}},
+                )
+                assert not bind_res["result"]["isError"]
+                assert bind_res["result"]["structuredContent"]["binding"]["site"] == "chatgpt"
+
+                # Send .md file via alias
+                send_res = rpc(
+                    4,
+                    "tools/call",
+                    {
+                        "name": "web_relay_send",
+                        "arguments": {
+                            "alias": "hegel-gpt6",
+                            "md_files": [str(in_md)],
+                            "prompt": "Audit this handoff.",
+                            "output_md": str(out_md),
+                            "wait_seconds": 5,
+                        },
+                    },
+                )
+                assert not send_res["result"]["isError"]
+                st1 = send_res["result"]["structuredContent"]
+                # Should wake immediately on waiting_human (or complete if fast)
+                assert st1["state"] in {"waiting_human", "done"}
+                jid = st1["job_id"]
+
+                # Poll until done
+                cur = st1
+                for idx in range(5, 12):
+                    if cur["done"]:
+                        break
+                    poll_res = rpc(
+                        idx,
+                        "tools/call",
+                        {"name": "web_relay_poll", "arguments": {"job_id": jid, "wait_seconds": 5}},
+                    )
+                    cur = poll_res["result"]["structuredContent"]
+                    if cur["state"] == "waiting_human":
+                        time.sleep(0.15)
+                assert cur["state"] == "done"
+                assert cur["delivery_mode"] == "attach:file_input"
+                assert cur["thread_url"] == "https://chatgpt.com/c/proj-hegel-updated"
+
+                # Test read_last tool
+                rl_res = rpc(
+                    20,
+                    "tools/call",
+                    {
+                        "name": "web_relay_read_last",
+                        "arguments": {"alias": "hegel-gpt6", "output_md": str(last_md)},
+                    },
+                )
+                assert not rl_res["result"]["isError"]
+                assert rl_res["result"]["structuredContent"]["state"] == "done"
+            finally:
+                proc.stdin.close()
+                proc.wait(timeout=5)
+
+        await asyncio.to_thread(run_mcp_session)
+
+        # Verify output files & alias URL update
+        assert out_md.is_file()
+        assert out_md.read_text(encoding="utf-8").strip() == big_reply.strip()
+        meta_file = out_md.with_suffix(".md.meta.json")
+        assert meta_file.is_file()
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        assert meta["site"] == "chatgpt"
+        assert meta["response_chars"] == len(big_reply.strip())
+        assert hub.bindings["hegel-gpt6"]["thread_url"] == "https://chatgpt.com/c/proj-hegel-updated"
+        assert "All checks passed." in last_md.read_text(encoding="utf-8")
+
+        # Verify CLI status works too (run in thread so it doesn't block this event loop)
+        cli_status = await asyncio.to_thread(
+            client_lib.api_request,
+            "GET",
+            "/api/status",
+            base_url=base_url,
+            token=token,
+            auto_start=False,
+        )
+        assert cli_status["extension_connected"] is True
+
+        # Verify cancel endpoint cleanly cancels an in-flight job
+        cancel_out = tmp_path / "audit_out" / "cancelled.md"
+        cancel_job = await hub.submit_job(
+            {
+                "alias": "hegel-gpt6",
+                "prompt": "cancel me",
+                "output_md": str(cancel_out),
+            },
+            kind="send",
+        )
+        cancelled = await hub.cancel_job(cancel_job.job_id)
+        assert cancelled.state == "cancelled"
+
+        ext_task.cancel()
+        ext_w.close()
+        await server.stop()
+
+    asyncio.run(scenario())
+
+
+def test_md_extract_js_with_node() -> None:
+    """Verify DOM-to-Markdown extraction (KaTeX, Gemini data-math, code fences, tables, thought filtering)."""
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node not installed on PATH")
+
+    js_test = r"""
+const assert = require('assert');
+const { domToMarkdown } = require(process.argv[1]);
+
+// Minimal DOM tree mock implementing nodeType, tagName, className, childNodes, children, textContent, getAttribute, querySelector, querySelectorAll
+function el(tag, attrs = {}, children = []) {
+  const node = {
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    className: attrs.class || '',
+    _attrs: attrs,
+    childNodes: [],
+    get children() { return this.childNodes.filter(c => c.nodeType === 1); },
+    get textContent() { return this.childNodes.map(c => c.nodeType === 3 ? c.nodeValue : c.textContent).join(''); },
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this._attrs, k) ? this._attrs[k] : null; },
+    querySelectorAll(sel) {
+      const out = [];
+      const selectors = sel.split(',').map(s => s.trim());
+      function match(n, s) {
+        if (s === 'tr') return n.tagName === 'TR';
+        if (s === 'code') return n.tagName === 'CODE';
+        if (s === 'annotation[encoding="application/x-tex"]') {
+          return n.tagName === 'ANNOTATION' && n.getAttribute('encoding') === 'application/x-tex';
+        }
+        return false;
+      }
+      function walk(n) {
+        for (const c of n.children) {
+          if (selectors.some(s => match(c, s))) out.push(c);
+          walk(c);
+        }
+      }
+      walk(this);
+      return out;
+    },
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+  };
+  for (const ch of children) {
+    node.childNodes.push(typeof ch === 'string' ? { nodeType: 3, nodeValue: ch } : ch);
+  }
+  return node;
+}
+
+const tree = el('div', { class: 'markdown' }, [
+  el('model-thoughts', {}, [el('p', {}, ['INTERNAL THOUGHT SHOULD BE SKIPPED'])]),
+  el('h2', {}, ['Audit Verdict']),
+  el('p', {}, [
+    'The bound ',
+    el('span', { class: 'katex' }, [
+      el('math', {}, [el('annotation', { encoding: 'application/x-tex' }, ['\\epsilon \\le 0.05'])]),
+      el('span', { class: 'katex-html', 'aria-hidden': 'true' }, ['GARBAGE_RENDER']),
+    ]),
+    ' and Gemini inline ',
+    el('span', { class: 'math-inline', 'data-math': 'O(N \\log N)' }, ['IGNORED']),
+    ' hold.',
+  ]),
+  el('div', { class: 'katex-display' }, [
+    el('math', {}, [el('annotation', { encoding: 'application/x-tex' }, ['J(\\theta) = \\mathbb{E}[R]'])]),
+  ]),
+  el('pre', {}, [
+    el('div', { class: 'code-block-decoration' }, [el('span', {}, ['python']), el('button', {}, ['Copy code'])]),
+    el('code', { class: 'language-python' }, ['def f(x):\n    return x + 1\n']),
+  ]),
+  el('table', {}, [
+    el('tr', {}, [el('th', {}, ['Method']), el('th', {}, ['Score'])]),
+    el('tr', {}, [el('td', {}, ['Hegel | M9']), el('td', {}, ['0.91'])]),
+  ]),
+  el('ul', {}, [
+    el('li', {}, ['Fix reset bug', el('ul', {}, [el('li', {}, ['Check seed 42'])])]),
+    el('li', {}, [el('strong', {}, ['Verify']), ' ledger']),
+  ]),
+]);
+
+const md = domToMarkdown(tree);
+assert(!md.includes('INTERNAL THOUGHT'), 'thoughts leaked: ' + md);
+assert(!md.includes('GARBAGE_RENDER'), 'katex html leaked: ' + md);
+assert(!md.includes('Copy code'), 'copy button leaked: ' + md);
+assert(md.includes('## Audit Verdict'), md);
+assert(md.includes('$\\epsilon \\le 0.05$'), md);
+assert(md.includes('$O(N \\log N)$'), md);
+assert(md.includes('$$\nJ(\\theta) = \\mathbb{E}[R]\n$$'), md);
+assert(md.includes('```python\ndef f(x):\n    return x + 1\n```'), md);
+assert(md.includes('| Hegel \\| M9 | 0.91 |'), md);
+assert(md.includes('- Fix reset bug\n  - Check seed 42'), md);
+assert(md.includes('- **Verify** ledger'), md);
+console.log('JS_MD_EXTRACT_OK');
+"""
+    res = subprocess.run(
+        [node_bin, "-e", js_test, str(RELAY_DIR / "chrome-extension" / "md_extract.js")],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "JS_MD_EXTRACT_OK" in res.stdout
+
+
+def test_attachment_download_collection_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify daemon moves downloaded staging files into batch attachments_dir and cleans up staging dir."""
+    monkeypatch.setattr(daemon, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(daemon, "JOBS_DIR", tmp_path / "state" / "jobs")
+    monkeypatch.setattr(daemon, "BINDINGS_FILE", tmp_path / "state" / "bindings.json")
+    daemon.ensure_state_dir()
+
+    hub = daemon.RelayHub(token="tok")
+    staging = tmp_path / "Downloads" / "aris-relay" / "job123"
+    staging.mkdir(parents=True)
+    dl_file = staging / "00_FULL_AUDIT_ZH.md"
+    dl_file.write_text("# Downloaded Audit\n\nAll numbers verified.\n", encoding="utf-8")
+
+    out_md = tmp_path / "project" / "workflow" / "03_diagnosis" / "batch_001_m9" / "03_web_diagnosis.md"
+    att_dir = out_md.parent / "attachments"
+    job = daemon.RelayJob(
+        job_id="job123",
+        kind="send",
+        state="generating",
+        created_at=time.time(),
+        updated_at=time.time(),
+        target={"alias": "hegel"},
+        prompt="",
+        mode="attach",
+        attachment_paths=[],
+        output_md=str(out_md),
+        timeout_sec=300,
+        stable_sec=5,
+        download_attachments=True,
+        attachments_dir=str(att_dir),
+        site="chatgpt",
+    )
+    hub._write_output_files(
+        job,
+        "Main reply text",
+        None,
+        [
+            {"filename": "00_FULL_AUDIT_ZH.md", "fullPath": str(dl_file), "fileSize": 42, "mime": "text/markdown"},
+            {
+                "filename": "silent_mem.md",
+                "contentBase64": base64.b64encode(b"# Silent In-Memory OK\n").decode("ascii"),
+                "fileSize": 22,
+                "mime": "text/markdown",
+            },
+        ],
+    )
+    moved = att_dir / "00_FULL_AUDIT_ZH.md"
+    silent_mem = att_dir / "silent_mem.md"
+    assert moved.is_file()
+    assert silent_mem.is_file()
+    assert "All numbers verified." in moved.read_text(encoding="utf-8")
+    assert "Silent In-Memory OK" in silent_mem.read_text(encoding="utf-8")
+    assert not staging.exists()
+    assert not staging.parent.exists()
+    assert len(job.downloaded_attachments) == 2
+    meta = json.loads(out_md.with_suffix(".md.meta.json").read_text(encoding="utf-8"))
+    assert {x["name"] for x in meta["downloaded_attachments"]} == {"00_FULL_AUDIT_ZH.md", "silent_mem.md"}
+
+
+def test_codex_wsl_bridge_rewrite_and_workflow_init(tmp_path: Path) -> None:
+    """Verify UNC cwd rewriting in codex_wsl_bridge and batch auto-increment in workflow_init."""
+    import codex_wsl_bridge
+    import workflow_init
+
+    raw = '\ufeff{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"codex","arguments":{"prompt":"hi","cwd":"\\\\\\\\wsl.localhost\\\\Ubuntu-22.04\\\\home\\\\erzhu419\\\\mine_code\\\\Demo"}}}'
+    rewritten = json.loads(codex_wsl_bridge.rewrite_request(raw))
+    assert rewritten["params"]["arguments"]["cwd"] == "/home/erzhu419/mine_code/Demo"
+
+    proj = tmp_path / "demo_project"
+    proj.mkdir()
+    assert workflow_init.main(
+        ["init", str(proj), "--web-alias", "demo-gpt6", "--paper-alias", "demo-gemini", "--web-model", "6 Pro"]
+    ) == 0
+    assert (proj / "workflow" / "01_brainstorm").is_dir()
+    assert (proj / "workflow" / "03_diagnosis").is_dir()
+    assert (proj / "workflow" / "04_revise").is_dir()
+    assert (proj / "workflow" / "PROJECT_STATE.md").is_file()
+
+    assert workflow_init.main(["new-batch", str(proj), "diagnosis", "m1_check"]) == 0
+    assert workflow_init.main(["new-batch", str(proj), "diagnosis", "m2_fix"]) == 0
+    assert workflow_init.main(["new-batch", str(proj), "rollover", "m2_carryover"]) == 0
+    assert (proj / "workflow" / "03_diagnosis" / "batch_001_m1_check" / "attachments").is_dir()
+    assert (proj / "workflow" / "03_diagnosis" / "batch_002_m2_fix" / "attachments").is_dir()
+    assert (proj / "workflow" / "05_handoff" / "batch_001_m2_carryover" / "attachments").is_dir()
+
+    assert workflow_init.main(
+        ["record-thread", str(proj), "--codex-thread", "thr-abc-123", "--web-url", "https://chatgpt.com/c/old1"]
+    ) == 0
+    assert workflow_init.main(
+        ["record-thread", str(proj), "--web-url", "https://chatgpt.com/c/new2", "--rollover-reason", "thread_limit_reached"]
+    ) == 0
+    cfg = json.loads((proj / "workflow" / "relay_config.json").read_text(encoding="utf-8"))
+    assert cfg["codex_thread_id"] == "thr-abc-123"
+    assert cfg["web_alias"] == "demo-gpt6"
+    assert cfg["web_aliases"]["diagnosis"] == "demo-gpt6"
+    assert cfg["web_aliases"]["revise_paper"] == "demo-gemini"
+    assert cfg["model_routing"]["antigravity"]["code_and_experiments"] == "Carbon"
+    assert cfg["model_routing"]["antigravity"]["analysis_writing_push"] == "Neon"
+    assert cfg["web_url"] == "https://chatgpt.com/c/new2"
+    assert cfg["web_thread_history"][0]["url"] == "https://chatgpt.com/c/old1"
+
+
+def test_thread_limit_detection_and_rollover_flow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Project URL derivation, thread_limit_reached propagation, and model-checked rollover."""
+    assert (
+        daemon.derive_new_thread_url(
+            "https://chatgpt.com/g/g-p-6a181ff4-assumption-agent/c/6afe9742-old", "chatgpt"
+        )
+        == "https://chatgpt.com/g/g-p-6a181ff4-assumption-agent/project"
+    )
+    assert daemon.derive_new_thread_url("https://chatgpt.com/c/abc123", "chatgpt") == "https://chatgpt.com/"
+    assert (
+        daemon.derive_new_thread_url("https://gemini.google.com/u/1/app/xyz789", "gemini")
+        == "https://gemini.google.com/u/1/app"
+    )
+
+    monkeypatch.setattr(daemon, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(daemon, "JOBS_DIR", tmp_path / "state" / "jobs")
+    monkeypatch.setattr(daemon, "BINDINGS_FILE", tmp_path / "state" / "bindings.json")
+    monkeypatch.setattr(daemon, "PID_FILE", tmp_path / "state" / "daemon.pid")
+    daemon.ensure_state_dir()
+
+    token = "rollover-test-token"
+    hub = daemon.RelayHub(token=token)
+    server = daemon.RelayServer(hub=hub, host="127.0.0.1", port=0)
+
+    old_url = "https://chatgpt.com/g/g-p-6a181ff4-assumption-agent/c/6afe9742-old"
+    proj_url = "https://chatgpt.com/g/g-p-6a181ff4-assumption-agent/project"
+    hub._upsert_binding(
+        "hegel",
+        site="chatgpt",
+        tab_id=101,
+        thread_url=old_url,
+        title="分析M2问题",
+        model_label="6 Pro",
+    )
+
+    async def scenario() -> None:
+        await server.start()
+        ext_r, ext_w, st = await ws_connect("127.0.0.1", server.port, f"/ws?token={token}")
+        assert st == 101
+        await ws_send_masked_text(ext_w, json.dumps({"type": "hello", "version": "1.0.0", "tabs": []}))
+        ack = await ws_recv_server_text(ext_r)
+        assert ack["type"] == "hello_ack"
+
+        rpc_calls = {"count": 0}
+
+        async def mock_ext() -> None:
+            while True:
+                try:
+                    msg = await ws_recv_server_text(ext_r)
+                except Exception:
+                    break
+                if msg.get("type") == "run_job":
+                    await ws_send_masked_text(
+                        ext_w,
+                        json.dumps(
+                            {
+                                "type": "job_event",
+                                "job_id": msg["job_id"],
+                                "event": "failed",
+                                "error_code": "thread_limit_reached",
+                                "thread_limit_reached": True,
+                                "error": "Conversation length limit reached: 你已达到此对话的长度上限",
+                                "model_label": "6 Pro",
+                                "suggested_new_thread_url": proj_url,
+                                "tab_id": 101,
+                                "site": "chatgpt",
+                                "thread_url": old_url,
+                            }
+                        ),
+                    )
+                elif msg.get("type") == "rpc" and msg.get("action") == "open_new_thread":
+                    rpc_calls["count"] += 1
+                    assert msg["params"]["url"] == proj_url
+                    if rpc_calls["count"] == 1:
+                        # First call simulates wrong default model -> must NOT auto-rebind
+                        await ws_send_masked_text(
+                            ext_w,
+                            json.dumps(
+                                {
+                                    "type": "rpc_result",
+                                    "req_id": msg["req_id"],
+                                    "ok": True,
+                                    "tab_id": 202,
+                                    "site": "chatgpt",
+                                    "url": proj_url,
+                                    "title": "Assumption Agent",
+                                    "model_label": "6.2 中",
+                                    "expected_model": "6 Pro",
+                                    "model_matches": False,
+                                    "composer_ready": True,
+                                    "waiting_human": None,
+                                }
+                            ),
+                        )
+                    else:
+                        # Second call simulates matching model -> MUST auto-rebind & archive old thread
+                        await ws_send_masked_text(
+                            ext_w,
+                            json.dumps(
+                                {
+                                    "type": "rpc_result",
+                                    "req_id": msg["req_id"],
+                                    "ok": True,
+                                    "tab_id": 203,
+                                    "site": "chatgpt",
+                                    "url": proj_url,
+                                    "title": "Assumption Agent",
+                                    "model_label": "6 Pro",
+                                    "expected_model": "6 Pro",
+                                    "model_matches": True,
+                                    "composer_ready": True,
+                                    "waiting_human": None,
+                                }
+                            ),
+                        )
+
+        t = asyncio.create_task(mock_ext())
+
+        # 1. Sending to maxed-out thread surfaces structured thread_limit_reached
+        job = await hub.submit_job(
+            {"alias": "hegel", "prompt": "next check", "output_md": str(tmp_path / "out.md")},
+            kind="send",
+        )
+        done_job = await hub.wait_job(job.job_id, wait_seconds=5)
+        assert done_job.state == "error"
+        assert done_job.error_code == "thread_limit_reached"
+        assert done_job.thread_limit_reached is True
+        assert done_job.suggested_new_thread_url == proj_url
+
+        # 2. First rollover sees wrong model ("6.2 中" vs "6 Pro") -> refuses to overwrite alias
+        r1 = await hub.rollover_alias("hegel")
+        assert r1["rebound"] is False
+        assert r1["needs_model_switch"] is True
+        assert hub.bindings["hegel"]["thread_url"] == old_url
+
+        # 3. Second rollover sees matching "6 Pro" -> rebinds alias and archives old_url
+        r2 = await hub.rollover_alias("hegel")
+        assert r2["rebound"] is True
+        assert r2["needs_model_switch"] is False
+        assert hub.bindings["hegel"]["tab_id"] == 203
+        assert hub.bindings["hegel"]["thread_url"] == proj_url
+        assert hub.bindings["hegel"]["previous_threads"][0]["thread_url"] == old_url
+
+        t.cancel()
+        ext_w.close()
+        await server.stop()
+
+    asyncio.run(scenario())
+
+
+def test_loop_controller_code_and_paper_modes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Verify configurable Code Loop (previous-issue prompt injection + Codex) vs Paper Loop (NO Codex)."""
+    import loop_controller
+
+    # ── 1. Code Loop ──
+    code_proj = tmp_path / "code_proj"
+    code_proj.mkdir()
+    assert (
+        loop_controller.main(
+            [
+                "configure",
+                str(code_proj),
+                "--loop-type",
+                "code",
+                "--code-model",
+                "Carbon",
+                "--analysis-model",
+                "Neon",
+                "--codex-model",
+                "gpt-6.2-sol",
+                "--codex-effort",
+                "ultra",
+                "--web-alias",
+                "hegel",
+                "--web-model",
+                "6 Pro",
+                "--max-rounds",
+                "4",
+                "--initial-issue",
+                "Private grader missed return coefficient check",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    assert loop_controller.main(["next-round", str(code_proj), "--slug", "m941_fix"]) == 0
+    r1_out = json.loads(capsys.readouterr().out)
+    assert r1_out["round"] == 1
+    assert r1_out["steps"]["codex_audit"]["enabled"] is True
+    p1_text = Path(r1_out["prompt_injection_md"]).read_text(encoding="utf-8")
+    assert "Private grader missed return coefficient check" in p1_text
+    assert "Codex Audit Enabled**: `True`" in p1_text
+
+    # Round 1 resolves INIT-1 but discovers a new P0 -> loop MUST continue
+    assert (
+        loop_controller.main(
+            [
+                "record-round",
+                str(code_proj),
+                "--verdict",
+                "needs_targeted_fix",
+                "--resolved-id",
+                "INIT-1",
+                "--new-issue",
+                "Attribution ablation still missing frozen-source baseline",
+            ]
+        )
+        == 0
+    )
+    rec1 = json.loads(capsys.readouterr().out)
+    assert rec1["should_continue"] is True
+    assert rec1["round_record"]["p0_count"] == 1
+
+    # Round 2 prompt injection must automatically carry Round 1's new issue
+    assert loop_controller.main(["next-round", str(code_proj), "--slug", "m941_ablation"]) == 0
+    r2_out = json.loads(capsys.readouterr().out)
+    p2_text = Path(r2_out["prompt_injection_md"]).read_text(encoding="utf-8")
+    assert "Attribution ablation still missing frozen-source baseline" in p2_text
+    assert "Private grader missed return coefficient check" not in p2_text
+
+    # Round 2 resolves R1-1 with verdict milestone_passed, BUT a new direction is proposed -> MUST continue!
+    assert (
+        loop_controller.main(
+            [
+                "record-round",
+                str(code_proj),
+                "--loop-type",
+                "code",
+                "--verdict",
+                "milestone_passed",
+                "--resolved-id",
+                "R1-1",
+                "--p0-count",
+                "0",
+                "--new-direction-proposed",
+                "--disagreement",
+                "aligned",
+            ]
+        )
+        == 0
+    )
+    rec2_newdir = json.loads(capsys.readouterr().out)
+    assert rec2_newdir["should_continue"] is True
+
+    # Ping-pong disagreement between Gemini & GPT MUST pause for human tie-break
+    assert loop_controller.main(["next-round", str(code_proj), "--loop-type", "code", "--slug", "m941_disagree"]) == 0
+    r3_out = json.loads(capsys.readouterr().out)
+    assert "ROADMAP.md" in Path(r3_out["prompt_injection_md"]).read_text(encoding="utf-8")
+    assert (
+        loop_controller.main(
+            [
+                "record-round",
+                str(code_proj),
+                "--loop-type",
+                "code",
+                "--verdict",
+                "needs_targeted_fix",
+                "--p0-count",
+                "0",
+                "--disagreement",
+                "ping_pong",
+            ]
+        )
+        == 0
+    )
+    rec3_pp = json.loads(capsys.readouterr().out)
+    assert rec3_pp["should_continue"] is False
+    assert rec3_pp["status"] == "paused"
+
+    # Round 4 satisfies all 4 convergence criteria -> MUST complete!
+    assert loop_controller.main(["next-round", str(code_proj), "--loop-type", "code", "--slug", "m941_done"]) == 0
+    capsys.readouterr()
+    assert (
+        loop_controller.main(
+            [
+                "record-round",
+                str(code_proj),
+                "--loop-type",
+                "code",
+                "--verdict",
+                "code_stage_complete",
+                "--p0-count",
+                "0",
+                "--disagreement",
+                "aligned",
+                "--goal-achieved",
+            ]
+        )
+        == 0
+    )
+    rec4 = json.loads(capsys.readouterr().out)
+    assert rec4["should_continue"] is False
+    assert rec4["status"] == "completed"
+
+    # ── 2. Paper Loop on SAME project (separate state file, MUST disable Codex audit) ──
+    assert (
+        loop_controller.main(
+            [
+                "configure",
+                str(code_proj),
+                "--loop-type",
+                "paper",
+                "--analysis-model",
+                "Neon",
+                "--target-venue",
+                "Operations Research",
+                "--anchor",
+                "/docs/ref_anchor_1.pdf",
+                "--max-rounds",
+                "3",
+            ]
+        )
+        == 0
+    )
+    cfg_out = json.loads(capsys.readouterr().out)
+    assert cfg_out["state"]["steps"]["codex_audit"]["enabled"] is False
+    assert cfg_out["state"]["steps"]["web_review"]["alias"] == "code_proj-paper-gemini"
+    assert (code_proj / "workflow" / "loop_state_code.json").is_file()
+    assert (code_proj / "workflow" / "loop_state_paper.json").is_file()
+    assert (code_proj / "workflow" / "ROADMAP.md").is_file()
+
+    assert loop_controller.main(["next-round", str(code_proj), "--loop-type", "paper", "--slug", "or_rev1"]) == 0
+    pr1 = json.loads(capsys.readouterr().out)
+    assert pr1["batch"]["stage"] == "04_revise"
+    ptxt = Path(pr1["prompt_injection_md"]).read_text(encoding="utf-8")
+    assert "DISABLED" in ptxt
+    assert "Operations Research" in ptxt
+    assert "/docs/ref_anchor_1.pdf" in ptxt
+    assert "ROADMAP.md" in ptxt
+
+    # Strategic fork pauses the paper loop for user decision
+    assert (
+        loop_controller.main(
+            [
+                "record-round",
+                str(code_proj),
+                "--loop-type",
+                "paper",
+                "--verdict",
+                "strategic_fork",
+                "--p0-count",
+                "1",
+                "--strategic-fork",
+            ]
+        )
+        == 0
+    )
+    prec = json.loads(capsys.readouterr().out)
+    assert prec["should_continue"] is False
+    assert prec["status"] == "paused"
+
+
+def test_build_project_alias_and_new_thread_auto_bind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify standardized <project>-<code|paper>-<gpt|gemini> alias naming and auto-bind defaults."""
+    assert daemon.build_project_alias("/home/erzhu419/mine_code/Asumption Agent", "chatgpt", "code") == "Asumption-Agent-code-gpt"
+    assert daemon.build_project_alias("/home/erzhu419/mine_code/Asumption Agent", "gemini", "paper") == "Asumption-Agent-paper-gemini"
+    assert (
+        daemon.build_project_alias("Auto-claude-code-research-in-sleep", "gemini", "paper")
+        == "Auto-claude-code-research-in-sleep-paper-gemini"
+    )
+    assert daemon.build_project_alias("Thesis-paper-gemini", "gemini", "paper") == "Thesis-paper-gemini"
+
+    monkeypatch.setattr(daemon, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(daemon, "JOBS_DIR", tmp_path / "state" / "jobs")
+    monkeypatch.setattr(daemon, "BINDINGS_FILE", tmp_path / "state" / "bindings.json")
+    monkeypatch.setattr(daemon, "PID_FILE", tmp_path / "state" / "daemon.pid")
+    daemon.ensure_state_dir()
+
+    token = "new-thread-tok"
+    hub = daemon.RelayHub(token=token)
+    server = daemon.RelayServer(hub=hub, host="127.0.0.1", port=0)
+
+    async def scenario() -> None:
+        await server.start()
+        ext_r, ext_w, st = await ws_connect("127.0.0.1", server.port, f"/ws?token={token}")
+        assert st == 101
+        await ws_send_masked_text(ext_w, json.dumps({"type": "hello", "version": "1.0.0", "tabs": []}))
+        await ws_recv_server_text(ext_r)
+
+        async def mock_ext() -> None:
+            while True:
+                try:
+                    msg = await ws_recv_server_text(ext_r)
+                except Exception:
+                    break
+                if msg.get("type") == "rpc" and msg.get("action") == "open_new_thread":
+                    p = msg["params"]
+                    assert p["select_model"] == "Neon"
+                    assert p["select_effort"] == "max"
+                    await ws_send_masked_text(
+                        ext_w,
+                        json.dumps(
+                            {
+                                "type": "rpc_result",
+                                "req_id": msg["req_id"],
+                                "ok": True,
+                                "tab_id": 777,
+                                "site": "gemini",
+                                "url": "https://gemini.google.com/app",
+                                "title": "Google Gemini",
+                                "model_label": "Neon 极高",
+                                "expected_model": "Neon",
+                                "model_matches": True,
+                                "composer_ready": True,
+                                "waiting_human": None,
+                            }
+                        ),
+                    )
+
+        t = asyncio.create_task(mock_ext())
+        res = await hub.create_and_bind_thread(
+            site="gemini",
+            project_name="/home/erzhu419/mine_code/Auto-claude-code-research-in-sleep",
+            task_type="paper",
+        )
+        assert res["ok"] is True
+        assert res["bound"] is True
+        assert res["alias"] == "Auto-claude-code-research-in-sleep-paper-gemini"
+        assert res["requested_model"] == "Neon"
+        assert res["requested_effort"] == "max"
+        assert hub.bindings["Auto-claude-code-research-in-sleep-paper-gemini"]["tab_id"] == 777
+        assert hub.bindings["Auto-claude-code-research-in-sleep-paper-gemini"]["model_label"] == "Neon 极高"
+
+        t.cancel()
+        ext_w.close()
+        await server.stop()
+
+    asyncio.run(scenario())
+
+
+def test_multi_profile_routing_no_disconnect_wars(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify two Chrome profiles (ChatGPT Pro + Gemini Ultra) stay connected simultaneously and route by site/tab."""
+    monkeypatch.setattr(daemon, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(daemon, "JOBS_DIR", tmp_path / "state" / "jobs")
+    monkeypatch.setattr(daemon, "BINDINGS_FILE", tmp_path / "state" / "bindings.json")
+    monkeypatch.setattr(daemon, "PID_FILE", tmp_path / "state" / "daemon.pid")
+    daemon.ensure_state_dir()
+
+    token = "multi-prof-tok"
+    hub = daemon.RelayHub(token=token)
+    server = daemon.RelayServer(hub=hub, host="127.0.0.1", port=0)
+
+    async def scenario() -> None:
+        await server.start()
+        r1, w1, s1 = await ws_connect("127.0.0.1", server.port, f"/ws?token={token}")
+        r2, w2, s2 = await ws_connect("127.0.0.1", server.port, f"/ws?token={token}")
+        assert s1 == 101 and s2 == 101
+
+        await ws_send_masked_text(
+            w1,
+            json.dumps(
+                {
+                    "type": "hello",
+                    "profile_id": "prof-gpt",
+                    "version": "1.0.0",
+                    "tabs": [{"tab_id": 10, "window_id": 1, "site": "chatgpt", "url": "https://chatgpt.com/c/gpt1"}],
+                }
+            ),
+        )
+        ack1 = await ws_recv_server_text(r1)
+        assert ack1["type"] == "hello_ack"
+
+        await ws_send_masked_text(
+            w2,
+            json.dumps(
+                {
+                    "type": "hello",
+                    "profile_id": "prof-gemini",
+                    "version": "1.0.0",
+                    "tabs": [{"tab_id": 20, "window_id": 2, "site": "gemini", "url": "https://gemini.google.com/app/gem1"}],
+                }
+            ),
+        )
+        ack2 = await ws_recv_server_text(r2)
+        assert ack2["type"] == "hello_ack"
+
+        # BOTH profiles remain connected simultaneously!
+        assert len(hub._active_clients()) == 2
+        assert len(hub.tabs) == 2
+
+        # Site affinity picks prof-gemini for gemini, prof-gpt for chatgpt
+        assert hub._pick_client(site="gemini").client_id == "prof-gemini"
+        assert hub._pick_client(site="chatgpt").client_id == "prof-gpt"
+        assert hub._pick_client(target={"tab_id": 20}).client_id == "prof-gemini"
+        assert hub._pick_client(target={"tab_id": 10}).client_id == "prof-gpt"
+
+        w1.close()
+        w2.close()
+        await server.stop()
+
+    asyncio.run(scenario())
+
+
+
+

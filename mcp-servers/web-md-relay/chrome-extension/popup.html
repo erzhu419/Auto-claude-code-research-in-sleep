@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>ARIS Web MD Relay</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      width: 340px;
+      margin: 0;
+      padding: 12px;
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      font-size: 13px;
+      background: #14171c;
+      color: #e6edf3;
+    }
+    h1 { font-size: 14px; margin: 0 0 8px 0; display: flex; justify-content: space-between; align-items: center; }
+    .pill {
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-weight: 600;
+    }
+    .ok { background: #1b4332; color: #74c69d; }
+    .off { background: #4a1c1c; color: #f28b82; }
+    .card {
+      background: #1c2128;
+      border: 1px solid #30363d;
+      border-radius: 8px;
+      padding: 10px;
+      margin-bottom: 10px;
+    }
+    .label { font-size: 11px; color: #8b949e; margin-bottom: 4px; }
+    .row { display: flex; gap: 6px; margin-top: 6px; }
+    input {
+      width: 100%;
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid #30363d;
+      background: #0d1117;
+      color: #e6edf3;
+      font-size: 12px;
+    }
+    button {
+      padding: 6px 10px;
+      border: none;
+      border-radius: 6px;
+      background: #238636;
+      color: #fff;
+      font-size: 12px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    button.secondary { background: #30363d; color: #e6edf3; }
+    button.danger { background: #8b2635; padding: 3px 7px; font-size: 11px; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .binding-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 5px 0;
+      border-bottom: 1px solid #262c36;
+      gap: 6px;
+    }
+    .binding-item:last-child { border-bottom: none; }
+    .mono { font-family: ui-monospace, Consolas, monospace; font-size: 11px; }
+    .muted { color: #8b949e; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 210px; }
+    pre {
+      background: #0d1117;
+      border: 1px solid #30363d;
+      border-radius: 6px;
+      padding: 6px;
+      max-height: 110px;
+      overflow: auto;
+      font-size: 11px;
+      white-space: pre-wrap;
+      margin: 6px 0 0 0;
+    }
+    details summary { cursor: pointer; color: #8b949e; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <h1>
+    <span>ARIS Web MD Relay</span>
+    <span id="connPill" class="pill off">OFF</span>
+  </h1>
+
+  <div class="card">
+    <div class="label">当前标签页绑定别名（供 Antigravity / Codex 指定续聊）</div>
+    <div id="activeTabInfo" class="muted">检测中...</div>
+    <div class="row">
+      <input id="aliasInput" placeholder="例如 hegel-gpt6 或 thesis-gemini" />
+      <button id="bindBtn">绑定</button>
+    </div>
+    <div class="row">
+      <button id="testExtractBtn" class="secondary" style="width:100%">测试提取当前页最新 Markdown 回复</button>
+    </div>
+    <pre id="extractPreview" style="display:none"></pre>
+  </div>
+
+  <div class="card">
+    <div class="label">已绑定的项目会话 (<span id="bindCount">0</span>)</div>
+    <div id="bindingsList" class="muted">暂无绑定</div>
+  </div>
+
+  <details class="card">
+    <summary>本地 Daemon 连接设置</summary>
+    <div class="label" style="margin-top:8px">端口 (127.0.0.1)</div>
+    <input id="portInput" type="number" value="18765" />
+    <div class="label" style="margin-top:6px">Token（留空保留当前已保存）</div>
+    <input id="tokenInput" type="password" placeholder="自动读取 local_config.json 或手动粘贴" />
+    <div class="row">
+      <button id="saveCfgBtn" style="width:100%">保存并重连</button>
+    </div>
+  </details>
+
+  <script src="popup.js"></script>
+</body>
+</html>
