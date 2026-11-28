@@ -1262,20 +1262,30 @@ class RelayHub:
 
         preserve_model = job.expected_model if (job.model_downgrade_suspected and job.expected_model) else job.model_label
         if msg.get("thread_url"):
-            job.thread_url = msg["thread_url"]
-            # Keep bound alias URL/title/model fresh (e.g. when a rollover tab transitions /project -> /c/<new-id>)
+            incoming_url = str(msg["thread_url"])
+            job.thread_url = incoming_url
+            # Keep bound alias URL/title/model fresh ONLY when transitioning from a non-specific/temporary URL
+            # (e.g. / or /project or /c/local-chatgpt...) -> NEVER hijack an already-permanent /c/<idA> binding
+            # if the user manually clicked a different chat /c/<idB> in that same Chrome tab!
             alias = job.target.get("alias")
             if alias and alias in self.bindings:
-                self._upsert_binding(
-                    alias,
-                    site=msg.get("site") or job.site,
-                    tab_id=job.tab_id,
-                    thread_url=job.thread_url,
-                    title=str(msg.get("title") or ""),
-                    model_label=preserve_model,
-                    client_id=client.client_id if client else None,
-                    rollover_reason="auto_nav",
-                )
+                old_url = str(self.bindings[alias].get("thread_url") or "")
+                old_norm = old_url.split("?")[0].split("#")[0].rstrip("/").lower()
+                new_norm = incoming_url.split("?")[0].split("#")[0].rstrip("/").lower()
+                old_is_perm = is_specific_conversation_url(old_norm) and "/c/local-chatgpt" not in old_norm
+                same_conv = old_norm and (new_norm == old_norm or new_norm.startswith(old_norm + "/"))
+                is_completed = msg.get("event") == "completed"
+                if is_completed or (not old_is_perm) or same_conv:
+                    self._upsert_binding(
+                        alias,
+                        site=msg.get("site") or job.site,
+                        tab_id=job.tab_id,
+                        thread_url=incoming_url,
+                        title=str(msg.get("title") or ""),
+                        model_label=preserve_model,
+                        client_id=client.client_id if client else None,
+                        rollover_reason="auto_nav",
+                    )
         elif preserve_model:
             alias = job.target.get("alias")
             if alias and alias in self.bindings and self.bindings[alias].get("model_label") != preserve_model:

@@ -971,6 +971,17 @@ async function runRelayJob(msg) {
 
     const baseline = sub.baseline;
     const deliveryMode = sub.deliveryMode || "attach";
+    const isPermanentConvUrl = (u) =>
+      isSpecificConversationUrl(u) && !/\/c\/local-chatgpt/i.test(String(u || ""));
+    let expectedConvUrl = null;
+    if (isPermanentConvUrl(msg.target && msg.target.thread_url)) {
+      expectedConvUrl = normalizeThreadUrl(msg.target.thread_url);
+    } else if (isPermanentConvUrl(sub.url)) {
+      expectedConvUrl = normalizeThreadUrl(sub.url);
+    } else if (isPermanentConvUrl(tab.url)) {
+      expectedConvUrl = normalizeThreadUrl(tab.url);
+    }
+
     emit({
       event: "progress",
       state: "generating",
@@ -978,18 +989,65 @@ async function runRelayJob(msg) {
       delivery_mode: deliveryMode,
       tab_id: tab.tab_id,
       site: sub.site || tab.site,
-      thread_url: sub.url || tab.url,
+      thread_url: expectedConvUrl || sub.url || tab.url,
     });
 
     // Poll loop driven from Service Worker (unaffected by background-tab timer throttling)
     let lastStableSig = null;
     let stableSince = null;
-    let sendGraceStart = Date.now();
+    let sendingSince = Date.now();
+    let sawGenerating = false;
     let humanNotifiedDuringRun = false;
+    let detachedRecoveryCount = 0;
 
     while (!ctx.cancelled && Date.now() < deadline) {
       await sleep(3000);
       if (ctx.cancelled) return;
+
+      // Guard: if the user clicked a DIFFERENT chat in this same tab while Pro was thinking,
+      // silently detach polling to an existing or fresh background tab holding expectedConvUrl
+      // so we NEVER kill the job, NEVER read the wrong chat, and NEVER disturb the user's tab!
+      if (expectedConvUrl) {
+        let curTabUrl = null;
+        try {
+          const liveTab = await chrome.tabs.get(tab.tab_id);
+          curTabUrl = normalizeThreadUrl(liveTab && liveTab.url);
+        } catch (_e) {
+          curTabUrl = null;
+        }
+        const onExpected =
+          curTabUrl && (curTabUrl === expectedConvUrl || curTabUrl.startsWith(expectedConvUrl + "/"));
+        if (!onExpected) {
+          const allTabs = await listSupportedTabs();
+          const matchTab = allTabs.find((t) => {
+            const u = normalizeThreadUrl(t.url);
+            return u === expectedConvUrl || u.startsWith(expectedConvUrl + "/");
+          });
+          if (matchTab) {
+            tab.tab_id = matchTab.tab_id;
+            tab.url = matchTab.url;
+            ctx.tabId = matchTab.tab_id;
+            await chrome.tabs.update(tab.tab_id, { autoDiscardable: false }).catch(() => {});
+            await ensureContentScript(tab.tab_id);
+          } else if (detachedRecoveryCount < 3) {
+            detachedRecoveryCount += 1;
+            const createOpts = { url: expectedConvUrl, active: false };
+            const sameSite = allTabs.find((t) => t.site === (tab.site || "chatgpt"));
+            if (sameSite && sameSite.window_id != null) createOpts.windowId = sameSite.window_id;
+            const created = await chrome.tabs.create(createOpts);
+            await chrome.tabs.update(created.id, { autoDiscardable: false }).catch(() => {});
+            const ready = await waitTabComplete(created.id, 30000);
+            tab.tab_id = ready.id;
+            tab.url = ready.url || expectedConvUrl;
+            ctx.tabId = ready.id;
+            await ensureContentScript(tab.tab_id);
+          }
+          lastStableSig = null;
+          stableSince = null;
+          sendingSince = Date.now();
+          continue;
+        }
+      }
 
       let poll;
       try {
@@ -1004,6 +1062,10 @@ async function runRelayJob(msg) {
           await ensureContentScript(tab.tab_id);
           continue;
         } catch (err2) {
+          if (expectedConvUrl && detachedRecoveryCount < 3) {
+            // Tab was closed by user — re-open expectedConvUrl silently in background
+            continue;
+          }
           emit({
             event: "failed",
             error: `Lost target Chrome tab during generation: ${err2.message || err2}`,
@@ -1015,6 +1077,16 @@ async function runRelayJob(msg) {
       }
 
       if (!poll || !poll.ok) continue;
+
+      if (!expectedConvUrl && isPermanentConvUrl(poll.url)) {
+        expectedConvUrl = normalizeThreadUrl(poll.url);
+      } else if (expectedConvUrl && poll.url) {
+        const pNorm = normalizeThreadUrl(poll.url);
+        if (pNorm !== expectedConvUrl && !pNorm.startsWith(expectedConvUrl + "/")) {
+          // User navigated mid-poll; next loop iteration will silently detach to expectedConvUrl
+          continue;
+        }
+      }
 
       if (poll.phase === "waiting_human") {
         ctx.waitingHuman = true;
@@ -1038,6 +1110,7 @@ async function runRelayJob(msg) {
         }
         lastStableSig = null;
         stableSince = null;
+        sendingSince = Date.now();
         continue;
       }
 
@@ -1056,6 +1129,8 @@ async function runRelayJob(msg) {
       }
 
       if (poll.phase === "generating") {
+        sawGenerating = true;
+        sendingSince = Date.now();
         lastStableSig = null;
         stableSince = null;
         emit({
@@ -1074,11 +1149,15 @@ async function runRelayJob(msg) {
       if (poll.phase === "sending") {
         lastStableSig = null;
         stableSince = null;
-        // If >90s passed after submit and still no turn or spinner, surface clearly
-        if (Date.now() - sendGraceStart > 90000) {
+        // Before generation ever starts: 90s grace. After Pro already started thinking:
+        // allow up to 180s continuous flicker/transition between deep-thinking tool calls!
+        const graceMs = sawGenerating ? 180000 : 90000;
+        if (Date.now() - sendingSince > graceMs) {
           emit({
             event: "failed",
-            error: "No response started within 90s after clicking Send. Check if the tab requires input or hit a limit.",
+            error: sawGenerating
+              ? "Generation spinner disappeared for >180s without producing a new reply. Check the Chrome tab."
+              : "No response started within 90s after clicking Send. Check if the tab requires input or hit a limit.",
             tab_id: tab.tab_id,
             site: poll.site || tab.site,
             thread_url: poll.url,
@@ -1087,8 +1166,10 @@ async function runRelayJob(msg) {
         }
         emit({
           event: "progress",
-          state: "sending",
-          detail: poll.detail || "Waiting for generation to begin",
+          state: sawGenerating ? "generating" : "sending",
+          detail: sawGenerating
+            ? "Waiting across thinking-step UI transition"
+            : (poll.detail || "Waiting for generation to begin"),
           tab_id: tab.tab_id,
           site: poll.site || tab.site,
           thread_url: poll.url,

@@ -1537,6 +1537,57 @@ def test_parallel_multi_workflow_chatgpt_load_balancing_and_per_conversation_loc
     asyncio.run(scenario())
 
 
+def test_auto_nav_never_hijacks_permanent_conversation_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If the user manually clicks another chat inside a bound tab mid-job, auto_nav must NEVER overwrite the permanent /c/<idA> binding."""
+    monkeypatch.setattr(daemon, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(daemon, "JOBS_DIR", tmp_path / "state" / "jobs")
+    monkeypatch.setattr(daemon, "BINDINGS_FILE", tmp_path / "state" / "bindings.json")
+    daemon.ensure_state_dir()
+
+    hub = daemon.RelayHub(token="tok-nav")
+    kg_url = "https://chatgpt.com/c/6b0aeb89-6474-83e8-8cb3-9c68d4c79c1f"
+    hegel_url = "https://chatgpt.com/g/g-p-6a181ff4711481919edaaf9d9983a369/c/6b09517c-a834-83ec-b8c2-69310c2930b3"
+
+    # 1. Permanent binding must NOT be hijacked by another chat URL
+    hub._upsert_binding("KG_op-bmp-review-gpt", site="chatgpt", tab_id=10, thread_url=kg_url, model_label="6 Pro")
+    job = daemon.RelayJob(
+        job_id="nav1", kind="send", state="generating",
+        created_at=time.time(), updated_at=time.time(),
+        target={"alias": "KG_op-bmp-review-gpt", "site": "chatgpt", "tab_id": 10},
+        prompt="p", mode="auto", attachment_paths=[], output_md=str(tmp_path / "out.md"),
+        timeout_sec=1800.0, stable_sec=6.0, site="chatgpt", tab_id=10, thread_url=kg_url,
+    )
+    hub.jobs["nav1"] = job
+    asyncio.run(hub._on_job_event({
+        "type": "job_event", "job_id": "nav1", "event": "progress", "state": "generating",
+        "site": "chatgpt", "tab_id": 10, "thread_url": hegel_url, "title": "Hegel",
+    }))
+    assert hub.bindings["KG_op-bmp-review-gpt"]["thread_url"] == kg_url
+
+    # 2. Temporary local-chatgpt URL MUST still upgrade cleanly to permanent server URL
+    hub._upsert_binding(
+        "new-proj", site="chatgpt", tab_id=20,
+        thread_url="https://chatgpt.com/c/local-chatgpt%3A025a546f-c970-4523-b37e-62eebc9d5b79",
+        model_label="6 Pro",
+    )
+    job2 = daemon.RelayJob(
+        job_id="nav2", kind="send", state="generating",
+        created_at=time.time(), updated_at=time.time(),
+        target={"alias": "new-proj", "site": "chatgpt", "tab_id": 20},
+        prompt="p", mode="auto", attachment_paths=[], output_md=str(tmp_path / "out2.md"),
+        timeout_sec=1800.0, stable_sec=6.0, site="chatgpt", tab_id=20,
+    )
+    hub.jobs["nav2"] = job2
+    asyncio.run(hub._on_job_event({
+        "type": "job_event", "job_id": "nav2", "event": "progress", "state": "generating",
+        "site": "chatgpt", "tab_id": 20, "thread_url": kg_url, "title": "Real Chat",
+    }))
+    assert hub.bindings["new-proj"]["thread_url"] == kg_url
+
+
+
 
 
 
