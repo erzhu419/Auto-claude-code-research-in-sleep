@@ -1,0 +1,112 @@
+---
+name: gpt-web-review
+description: >-
+  Lightweight single-shot web document review via web-md-relay (NO Codex, NO 3-tier
+  research loop, NO loop_controller, NO workflow/ROADMAP.md). Use whenever the user asks
+  to send a local document, draft, plan, paper section, or just-discussed idea to
+  ChatGPT Web (GPT-6 Pro max effort by default, or Gemini Web Neon max if requested) for
+  a single review, automatically drafting the web review prompt from conversation
+  context, silently uploading the file(s), saving the full Markdown reply, silently
+  downloading and auto-extracting any attachments (including .zip), and reading
+  everything back to summarize and advise the user.
+---
+
+# Lightweight Single-Shot Web Document Review (`gpt-web-review`)
+
+Use this skill for **fast, single-shot web review** of a local document or just-discussed plan via `web-md-relay`.
+
+## Hard Scope Guard (Do NOT Over-Escalate)
+
+- **NEVER** invoke Codex (`codex` MCP / CLI).
+- **NEVER** initialize `research-relay-workflow`, `loop_controller.py`, or `workflow/ROADMAP.md`.
+- **NEVER** use the generic `browser` subagent — always use `web-md-relay` MCP tools (or the WSL `relay_cli.py` fallback below in older conversations where MCP tools are not loaded).
+- **NEVER** block the user with a multi-question setup wizard. Execute immediately unless the target file is genuinely ambiguous.
+
+## Workflow (4 Automatic Steps)
+
+### Step 1 — Locate Input Document(s) & Auto-Draft Web Review Prompt
+
+1. **Input files (`md_files`)**:
+   - Use the local file path(s) the user named, or the document just drafted/edited in this conversation.
+   - If the user discussed a plan in chat without saving a file yet, save a clean Markdown summary of the plan to `<workspace>/reviews/<YYYYMMDD_HHMM>_draft_for_review.md` first and use that file.
+   - `web_relay_send` natively attaches `.md`, `.txt`, `.json`, `.pdf` (and falls back cleanly under `mode: "auto"`).
+2. **Auto-draft the web review prompt (save the user from writing it)**:
+   - Synthesize the background, goal, constraints, and any specific focus areas the user mentioned in the current conversation.
+   - Ask the web reviewer for a sharp, structured critique:
+     1. **Fatal / High-Priority Blockers** (logic gaps, mathematical/methodological flaws, hidden assumptions, experimental or reviewer-fatal risks);
+     2. **Medium Issues & Concrete Edits** (specific actionable changes, not vague hand-waving);
+     3. **What Already Holds Up** (avoid unnecessary scope cuts);
+     4. **Attachment Guidance**: Put the full structured verdict directly in the main Markdown response, and if generating a revised draft, detailed patch, or multi-file bundle, provide it as downloadable file attachment(s) (`.md` / `.zip`).
+
+### Step 2 — Check Relay & Select / Open Background Web Tab
+
+1. Call `web_relay_status` first.
+   - If `ext_connected` is `false` (or daemon unreachable), ask the user to open their Chrome window with the `web-md-relay` extension signed into ChatGPT (no need to keep Chrome in the foreground) and pause.
+2. **Target model & thread**:
+   - Default: `site="chatgpt"`, `model="6 Pro"`, `effort="max"`. (If the user explicitly asks for Gemini Web, use `site="gemini"`, `model="Neon"`, `effort="max"`.)
+   - **New clean thread (default)**: Call `web_relay_new_thread` with:
+     - `site`: `"chatgpt"` (or `"gemini"`)
+     - `model`: `"6 Pro"` (or `"Neon"`)
+     - `effort`: `"max"`
+     - `alias`: `"<project>-review-gpt"` (or `"<project>-review-gemini"` — distinct from `<project>-code-gpt` / `<project>-paper-gemini` so it never disturbs any active research loop!)
+     - `force_bind`: `true`
+   - **Reuse existing thread** (only when the user explicitly asks to continue/reuse an existing project thread): inspect `web_relay_status` bindings or `web_relay_list_tabs` and reuse the requested alias.
+
+### Step 3 — Silently Send, Poll Until Complete, Save Reply & Auto-Download/Unzip Attachments
+
+1. Build unique timestamped output paths so repeated reviews never overwrite each other:
+   - Base dir: `<doc_parent>/reviews` (or `<workspace>/reviews` when sending multiple files from different folders).
+   - `output_md`: `<base_dir>/<YYYYMMDD_HHMM>_<doc_stem>_gpt6pro_review.md` (or `_gemini_neon_review.md`).
+   - `attachments_dir`: `<base_dir>/<YYYYMMDD_HHMM>_<doc_stem>_attachments`.
+2. Call `web_relay_send`:
+   - `alias`: chosen alias
+   - `md_files`: `[<absolute_input_paths>...]`
+   - `mode`: `"auto"`
+   - `prompt`: auto-drafted review prompt
+   - `output_md`: `<output_md>`
+   - `download_attachments`: `true`
+   - `attachments_dir`: `<attachments_dir>`
+   - `timeout_sec`: `1800` (ChatGPT 6 Pro deep thinking commonly runs 5–25 minutes)
+3. Poll `web_relay_poll(job_id=..., wait_seconds=20)` repeatedly until `done == true`:
+   - Keep `update_focus` updated while waiting (e.g., `"Waiting for ChatGPT 6 Pro web review"`).
+   - If `state == "waiting_human"`, pause and tell the user what Chrome needs (login / verification), then resume polling after they confirm.
+   - If `length_limit_detected == true` on a reused thread, call `web_relay_rollover` with a brief carryover summary and resend.
+   - Note: the daemon automatically downloads all attachment cards into `attachments_dir` and safely auto-extracts any `.zip` files (Zip-Slip / symlink / zip-bomb guarded), returning `extracted_dir` and `extracted_files` in the job result.
+
+### Step 4 — Read Everything Back & Present Actionable Synthesis
+
+1. Verify `output_md` exists and is non-empty, then read:
+   - The full saved `output_md`, AND
+   - Every downloaded attachment and every file inside `extracted_files` (for extracted `.zip` archives).
+2. Report back concisely to the user with:
+   - Clickable `file://` links to the saved Markdown reply and all downloaded/extracted attachment files;
+   - **Balanced Gemini Triage** (do not blindly obey overly conservative GPT cuts):
+     - **Recommended to Adopt** (concrete bugs, real logic/math/method flaws);
+     - **Debatable / Hold Back** (points where GPT is overly conservative or misreads project intent);
+     - **Ready Next Step** (concrete edit plan ready to apply once the user approves).
+
+## CLI Fallback (Old Conversations Without `web-md-relay` MCP Loaded)
+
+If `web_relay_*` MCP tools are unavailable in the current conversation, run the 100%-equivalent WSL CLI via `run_command`:
+
+```bash
+RELAY_DIR="/home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/mcp-servers/web-md-relay"
+
+# 1. Check Chrome extension connection
+wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/relay_cli.py" status
+
+# 2. Silently open & bind a clean GPT-6 Pro (max) tab
+wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/relay_cli.py" new-thread \
+  --site chatgpt --alias "<project>-review-gpt" --model "6 Pro" --effort max --force-bind
+
+# 3. Upload local file(s), wait for completion, save reply .md, and auto-download/unzip attachments
+wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/relay_cli.py" send \
+  -a "<project>-review-gpt" \
+  -f "<wsl_input_file_path>" \
+  --prompt-file "<wsl_prompt_file_path>" \
+  -o "<wsl_output_md>" \
+  --download-attachments \
+  --attachments-dir "<wsl_attachments_dir>" \
+  --timeout-sec 1800 \
+  --wait
+```
