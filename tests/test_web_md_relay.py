@@ -1188,5 +1188,116 @@ def test_multi_profile_routing_no_disconnect_wars(tmp_path: Path, monkeypatch: p
     asyncio.run(scenario())
 
 
+def test_model_downgrade_detection_confirmed_and_fast_reply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify silent ChatGPT 6 Pro quota downgrade detection (banner, slug/label drift, fast ~2m reply) & binding preservation."""
+    # 1. Explicit banner -> confirmed
+    s1, sev1, r1 = daemon.assess_model_downgrade(
+        site="chatgpt", expected_model="6 Pro", actual_model_label="6 Pro",
+        turn_model_slug="gpt-6-pro", downgrade_notice="You've reached your Pro limit. Responses will use another model.",
+        elapsed_sec=120.0, thinking_sec=90,
+    )
+    assert s1 is True and sev1 == "confirmed" and "banner" in (r1 or "")
+
+    # 2. Turn model slug drifted off Pro -> confirmed
+    s2, sev2, _ = daemon.assess_model_downgrade(
+        site="chatgpt", expected_model="6 Pro", actual_model_label="6 Pro",
+        turn_model_slug="gpt-6-2-instant", downgrade_notice=None,
+        elapsed_sec=500.0, thinking_sec=400,
+    )
+    assert s2 is True and sev2 == "confirmed"
+
+    # 3. Header model_label drifted off Pro -> confirmed
+    s3, sev3, _ = daemon.assess_model_downgrade(
+        site="chatgpt", expected_model="6 Pro", actual_model_label="6.2 Instant",
+        turn_model_slug=None, downgrade_notice=None,
+        elapsed_sec=500.0, thinking_sec=400,
+    )
+    assert s3 is True and sev3 == "confirmed"
+
+    # 4. Fast ~2m thinking time (< 180s) on expected 6 Pro -> suspected_fast_reply
+    s4, sev4, _ = daemon.assess_model_downgrade(
+        site="chatgpt", expected_model="6 Pro", actual_model_label="6 Pro",
+        turn_model_slug=None, downgrade_notice=None,
+        elapsed_sec=130.0, thinking_sec=115, had_attachments=True, prompt_chars=500,
+    )
+    assert s4 is True and sev4 == "suspected_fast_reply"
+
+    # 5. Fast ~2m wall clock without thinking_sec on substantive review -> suspected_fast_reply
+    s5, sev5, _ = daemon.assess_model_downgrade(
+        site="chatgpt", expected_model="6 Pro", actual_model_label="6 Pro",
+        turn_model_slug=None, downgrade_notice=None,
+        elapsed_sec=120.0, thinking_sec=None, had_attachments=True, prompt_chars=400,
+    )
+    assert s5 is True and sev5 == "suspected_fast_reply"
+
+    # 6. Genuine 6 Pro run (~21m thinking) -> NOT flagged
+    s6, sev6, r6 = daemon.assess_model_downgrade(
+        site="chatgpt", expected_model="6 Pro", actual_model_label="6 Pro",
+        turn_model_slug="gpt-6-pro", downgrade_notice=None,
+        elapsed_sec=1310.0, thinking_sec=1280, had_attachments=True, prompt_chars=600,
+    )
+    assert s6 is False and sev6 is None and r6 is None
+
+    # 7. Gemini Neon fast reply -> NOT false-flagged
+    s7, sev7, _ = daemon.assess_model_downgrade(
+        site="gemini", expected_model="Neon", actual_model_label="Neon",
+        turn_model_slug=None, downgrade_notice=None,
+        elapsed_sec=45.0, thinking_sec=30, had_attachments=True, prompt_chars=500,
+    )
+    assert s7 is False and sev7 is None
+
+    # 8. End-to-end RelayHub._on_job_event preserves binding's expected "6 Pro" and records meta flags
+    monkeypatch.setattr(daemon, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(daemon, "JOBS_DIR", tmp_path / "state" / "jobs")
+    monkeypatch.setattr(daemon, "BINDINGS_FILE", tmp_path / "state" / "bindings.json")
+    daemon.ensure_state_dir()
+
+    hub = daemon.RelayHub(token="tok-dg")
+    hub._upsert_binding(
+        "proj-review-gpt", site="chatgpt", tab_id=101,
+        thread_url="https://chatgpt.com/c/abc", model_label="6 Pro",
+    )
+    out_md = tmp_path / "review.md"
+    job = daemon.RelayJob(
+        job_id="dg1", kind="send", state="generating",
+        created_at=time.time() - 110.0, updated_at=time.time(),
+        target={"alias": "proj-review-gpt", "site": "chatgpt", "tab_id": 101},
+        prompt="x" * 300, mode="auto", attachment_paths=[str(tmp_path / "plan.md")],
+        output_md=str(out_md), timeout_sec=1800.0, stable_sec=6.0,
+        site="chatgpt", tab_id=101, thread_url="https://chatgpt.com/c/abc",
+        expected_model="6 Pro",
+    )
+    hub.jobs["dg1"] = job
+    asyncio.run(
+        hub._on_job_event(
+            {
+                "type": "job_event",
+                "job_id": "dg1",
+                "event": "completed",
+                "site": "chatgpt",
+                "tab_id": 101,
+                "thread_url": "https://chatgpt.com/c/abc",
+                "model_label": "6.2 Instant",
+                "turn_model_slug": "gpt-6-2-instant",
+                "thinking_sec": 95,
+                "markdown": "## Quick Reply\nLooks fine.",
+            }
+        )
+    )
+    pub = job.to_public()
+    assert pub["state"] == "done"
+    assert pub["model_downgrade_suspected"] is True
+    assert pub["model_downgrade_severity"] == "confirmed"
+    assert "WARNING: possible model downgrade" in pub["phase_detail"]
+    # Binding must still remember expected "6 Pro" (NOT overwritten by downgraded "6.2 Instant")
+    assert hub.bindings["proj-review-gpt"]["model_label"] == "6 Pro"
+    meta = json.loads(Path(pub["meta_path"]).read_text(encoding="utf-8"))
+    assert meta["model_downgrade_suspected"] is True
+    assert meta["expected_model"] == "6 Pro"
+    assert meta["turn_model_slug"] == "gpt-6-2-instant"
+    assert meta["thinking_sec"] == 95
+
+
+
 
 

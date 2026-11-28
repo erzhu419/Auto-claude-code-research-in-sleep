@@ -346,6 +346,77 @@ def is_specific_conversation_url(url: str | None) -> bool:
     return False
 
 
+def assess_model_downgrade(
+    *,
+    site: str | None,
+    expected_model: str | None,
+    actual_model_label: str | None,
+    turn_model_slug: str | None,
+    downgrade_notice: str | None,
+    elapsed_sec: float,
+    thinking_sec: int | None,
+    kind: str = "send",
+    had_attachments: bool = False,
+    prompt_chars: int = 0,
+    min_pro_thinking_sec: int = 180,
+    min_pro_elapsed_sec: float = 210.0,
+) -> tuple[bool, str | None, str | None]:
+    """Detect silent ChatGPT Pro quota cap downgrade (banner, model drift, or suspiciously fast reply).
+
+    Returns (suspected, severity, reason) where severity in {'confirmed', 'suspected_fast_reply', None}.
+    """
+    if downgrade_notice and str(downgrade_notice).strip():
+        return (
+            True,
+            "confirmed",
+            f"rate-limit/downgrade banner visible on page: {str(downgrade_notice).strip()[:180]}",
+        )
+
+    if (site or "").lower() != "chatgpt":
+        return False, None, None
+
+    exp = (expected_model or "").strip()
+    expects_pro = bool(re.search(r"\bpro\b", exp, re.I))
+    if not expects_pro:
+        return False, None, None
+
+    slug = (turn_model_slug or "").strip()
+    if slug and not re.search(r"pro", slug, re.I):
+        return (
+            True,
+            "confirmed",
+            f"turn_model_slug '{slug}' does not match expected '{exp}' (silent model downgrade)",
+        )
+
+    actual = (actual_model_label or "").strip()
+    if actual and not re.search(r"\bpro\b", actual, re.I):
+        return (
+            True,
+            "confirmed",
+            f"active model_label '{actual}' drifted away from expected '{exp}' (silent model downgrade)",
+        )
+
+    if kind == "send":
+        if thinking_sec is not None and int(thinking_sec) < int(min_pro_thinking_sec):
+            return (
+                True,
+                "suspected_fast_reply",
+                f"expected '{exp}' but model only thought for {int(thinking_sec)}s (< {int(min_pro_thinking_sec)}s); "
+                "possible silent quota downgrade to cheaper model — verify reply depth or switch ChatGPT account and retry",
+            )
+        substantive = had_attachments or (prompt_chars >= 200)
+        if thinking_sec is None and substantive and float(elapsed_sec) < float(min_pro_elapsed_sec):
+            return (
+                True,
+                "suspected_fast_reply",
+                f"expected '{exp}' on substantive review but completed in only {float(elapsed_sec):.1f}s "
+                f"(< {float(min_pro_elapsed_sec):.0f}s) without Pro thinking time; "
+                "possible silent quota downgrade — consider switching ChatGPT account and retrying",
+            )
+
+    return False, None, None
+
+
 # ─── Relay State & Job Manager ───────────────────────────────────────────────
 
 @dataclass
@@ -368,7 +439,14 @@ class RelayJob:
     tab_id: int | None = None
     thread_url: str | None = None
     site: str | None = None
+    expected_model: str | None = None
     model_label: str | None = None
+    turn_model_slug: str | None = None
+    thinking_sec: int | None = None
+    downgrade_notice: str | None = None
+    model_downgrade_suspected: bool = False
+    model_downgrade_severity: str | None = None  # "confirmed" | "suspected_fast_reply" | None
+    model_downgrade_reason: str | None = None
     delivery_mode: str | None = None
     phase_detail: str = ""
     waiting_reason: str | None = None
@@ -396,7 +474,14 @@ class RelayJob:
             "site": self.site,
             "tab_id": self.tab_id,
             "thread_url": self.thread_url,
+            "expected_model": self.expected_model,
             "model_label": self.model_label,
+            "turn_model_slug": self.turn_model_slug,
+            "thinking_sec": self.thinking_sec,
+            "downgrade_notice": self.downgrade_notice,
+            "model_downgrade_suspected": self.model_downgrade_suspected,
+            "model_downgrade_severity": self.model_downgrade_severity,
+            "model_downgrade_reason": self.model_downgrade_reason,
             "target": self.target,
             "mode": self.mode,
             "delivery_mode": self.delivery_mode,
@@ -952,10 +1037,39 @@ class RelayHub:
             job.tab_id = msg["tab_id"]
         if msg.get("model_label"):
             job.model_label = str(msg["model_label"])
+        if msg.get("turn_model_slug"):
+            job.turn_model_slug = str(msg["turn_model_slug"])
+        if msg.get("thinking_sec") is not None:
+            try:
+                job.thinking_sec = int(msg["thinking_sec"])
+            except (TypeError, ValueError):
+                pass
+        if msg.get("downgrade_notice"):
+            job.downgrade_notice = str(msg["downgrade_notice"])
         if msg.get("thread_limit_reached"):
             job.thread_limit_reached = True
         if msg.get("suggested_new_thread_url"):
             job.suggested_new_thread_url = str(msg["suggested_new_thread_url"])
+
+        # Evaluate downgrade BEFORE mutating alias binding so a downgraded reply never clobbers expected "6 Pro"
+        if msg.get("event") == "completed":
+            suspected, sev, reason = assess_model_downgrade(
+                site=msg.get("site") or job.site,
+                expected_model=job.expected_model,
+                actual_model_label=job.model_label,
+                turn_model_slug=job.turn_model_slug,
+                downgrade_notice=job.downgrade_notice,
+                elapsed_sec=max(0.0, time.time() - job.created_at),
+                thinking_sec=job.thinking_sec,
+                kind=job.kind,
+                had_attachments=bool(job.attachment_paths),
+                prompt_chars=len(job.prompt or ""),
+            )
+            job.model_downgrade_suspected = suspected
+            job.model_downgrade_severity = sev
+            job.model_downgrade_reason = reason
+
+        preserve_model = job.expected_model if (job.model_downgrade_suspected and job.expected_model) else job.model_label
         if msg.get("thread_url"):
             job.thread_url = msg["thread_url"]
             # Keep bound alias URL/title/model fresh (e.g. when a rollover tab transitions /project -> /c/<new-id>)
@@ -967,14 +1081,14 @@ class RelayHub:
                     tab_id=job.tab_id,
                     thread_url=job.thread_url,
                     title=str(msg.get("title") or ""),
-                    model_label=job.model_label,
+                    model_label=preserve_model,
                     client_id=client.client_id if client else None,
                     rollover_reason="auto_nav",
                 )
-        elif job.model_label:
+        elif preserve_model:
             alias = job.target.get("alias")
-            if alias and alias in self.bindings and self.bindings[alias].get("model_label") != job.model_label:
-                self.bindings[alias]["model_label"] = job.model_label
+            if alias and alias in self.bindings and self.bindings[alias].get("model_label") != preserve_model:
+                self.bindings[alias]["model_label"] = preserve_model
                 self.bindings[alias]["updated_at"] = time.time()
                 self._save_bindings()
         if msg.get("site"):
@@ -1011,11 +1125,17 @@ class RelayHub:
                 job.state = "done"
                 job.response_chars = len(markdown)
                 job.response_preview = markdown[:400]
-                job.phase_detail = (
-                    "saved markdown output (thread length limit reached; rollover recommended before next send)"
-                    if job.thread_limit_reached
-                    else "saved markdown output"
-                )
+                if job.model_downgrade_suspected:
+                    job.phase_detail = (
+                        f"saved markdown output — WARNING: possible model downgrade ({job.model_downgrade_severity}): "
+                        f"{job.model_downgrade_reason}"
+                    )
+                elif job.thread_limit_reached:
+                    job.phase_detail = (
+                        "saved markdown output (thread length limit reached; rollover recommended before next send)"
+                    )
+                else:
+                    job.phase_detail = "saved markdown output"
                 job.waiting_reason = None
                 job.finished_at = time.time()
             except Exception as exc:
@@ -1269,7 +1389,14 @@ class RelayHub:
             "site": job.site,
             "tab_id": job.tab_id,
             "thread_url": job.thread_url,
+            "expected_model": job.expected_model,
             "model_label": job.model_label,
+            "turn_model_slug": job.turn_model_slug,
+            "thinking_sec": job.thinking_sec,
+            "downgrade_notice": job.downgrade_notice,
+            "model_downgrade_suspected": job.model_downgrade_suspected,
+            "model_downgrade_severity": job.model_downgrade_severity,
+            "model_downgrade_reason": job.model_downgrade_reason,
             "thread_limit_reached": job.thread_limit_reached,
             "suggested_new_thread_url": job.suggested_new_thread_url,
             "target": job.target,
@@ -1400,6 +1527,14 @@ class RelayHub:
         raw_att_dir = req.get("attachments_dir")
         resolved_att_dir = str(normalize_local_path(raw_att_dir)) if raw_att_dir else None
 
+        bound_model = None
+        alias_name = target.get("alias")
+        if alias_name and alias_name in self.bindings:
+            bound_model = self.bindings[alias_name].get("model_label")
+        expected_model = (str(req.get("expected_model")).strip() if req.get("expected_model") else None) or (
+            str(bound_model).strip() if bound_model else None
+        )
+
         job_id = uuid.uuid4().hex[:16]
         now = time.time()
         job = RelayJob(
@@ -1421,6 +1556,7 @@ class RelayHub:
             site=target.get("site"),
             tab_id=target.get("tab_id"),
             thread_url=target.get("thread_url"),
+            expected_model=expected_model,
             _payload_attachments=attachments,
         )
         self.jobs[job_id] = job

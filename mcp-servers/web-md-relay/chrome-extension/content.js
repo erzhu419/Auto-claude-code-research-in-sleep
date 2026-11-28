@@ -1072,6 +1072,107 @@
     return null;
   }
 
+  function extractTurnModelSlug(site, turnEl) {
+    if (!turnEl || site !== "chatgpt") return null;
+    const attrNodes = [
+      turnEl,
+      ...Array.from(turnEl.querySelectorAll("[data-message-model-slug], [data-model-slug]")),
+    ];
+    for (const n of attrNodes) {
+      if (!n || typeof n.getAttribute !== "function") continue;
+      const slug =
+        (n.getAttribute("data-message-model-slug") || n.getAttribute("data-model-slug") || "").trim();
+      if (slug) return slug;
+    }
+    return null;
+  }
+
+  function extractThinkingDurationSec(site, turnEl, thoughtsText) {
+    const candidates = [];
+    if (thoughtsText) candidates.push(String(thoughtsText).slice(0, 400));
+    if (turnEl && site === "chatgpt") {
+      const activityStack = turnEl.querySelector('[data-spacing="activity"]');
+      if (activityStack) {
+        for (const child of Array.from(activityStack.children)) {
+          if (!isChatGPTUserBlock(child) && isChatGPTThoughtSummaryBlock(child)) {
+            candidates.push((child.innerText || "").slice(0, 400));
+          }
+        }
+      }
+      for (const btn of Array.from(turnEl.querySelectorAll("button, summary"))) {
+        const t = (btn.innerText || "").trim();
+        if (t && t.length <= 120 && /(thought for|reasoned for|思考|推理)/i.test(t)) {
+          candidates.push(t);
+        }
+      }
+    }
+    for (const raw of candidates) {
+      const s = String(raw || "").replace(/\s+/g, " ");
+      // English: "Thought for 21m 14s", "Thought for 2m", "Thought for 48 seconds", "Reasoned for 1h 2m"
+      const mEn = s.match(
+        /(?:thought|reasoned)\s+for\s+(?:(\d+)\s*h(?:ours?|rs?)?\s*)?(?:(\d+)\s*m(?:in(?:ute)?s?)?\s*)?(?:(\d+)\s*s(?:ec(?:ond)?s?)?)?/i
+      );
+      if (mEn && (mEn[1] || mEn[2] || mEn[3])) {
+        const total =
+          (Number(mEn[1] || 0) * 3600) +
+          (Number(mEn[2] || 0) * 60) +
+          Number(mEn[3] || 0);
+        if (total > 0) return total;
+      }
+      // Chinese: "已思考 21 分 14 秒", "思考了 2 分钟", "思考了 45 秒", "已思考 1 小时 3 分"
+      const mZh = s.match(
+        /(?:已思考|思考了?|已推理|推理了?)\s*(?:(\d+)\s*(?:小时|时)\s*)?(?:(\d+)\s*(?:分钟|分)\s*)?(?:(\d+)\s*秒)?/
+      );
+      if (mZh && (mZh[1] || mZh[2] || mZh[3])) {
+        const total =
+          (Number(mZh[1] || 0) * 3600) +
+          (Number(mZh[2] || 0) * 60) +
+          Number(mZh[3] || 0);
+        if (total > 0) return total;
+      }
+    }
+    return null;
+  }
+
+  function detectRateLimitOrDowngradeNotice(site) {
+    if (site !== "chatgpt") return null;
+    const patterns = [
+      /you(?:'ve| have)\s+(?:reached|hit)\s+(?:your|the)\s+[^\n.]{0,80}(?:limit|cap)/i,
+      /responses?\s+will\s+use\s+another\s+model/i,
+      /(?:switched|switching|falling back)\s+to\s+(?:another|a\s+different|gpt-|mini|instant)/i,
+      /temporarily\s+using\s+another\s+model/i,
+      /pro\s+(?:plan\s+)?(?:usage\s+)?(?:limit|cap)\s+reached/i,
+      /已达到[^\n。]{0,40}(?:上限|限制|额度)/,
+      /将使用另一个模型|暂时使用[^\n。]{0,20}模型|已切换(?:至|为)[^\n。]{0,30}模型|模型已降级/,
+    ];
+    // Strictly inspect UI alerts/toasts/banners/composer-adjacent notices (NEVER assistant markdown prose!)
+    const selectors = [
+      '[role="alert"]',
+      '[role="status"]',
+      '[data-testid*="limit" i]',
+      '[data-testid*="banner" i]',
+      '[data-testid*="toast" i]',
+      '[class*="toast" i]',
+      "form > div",
+    ];
+    const seen = new Set();
+    for (const sel of selectors) {
+      for (const el of Array.from(document.querySelectorAll(sel))) {
+        if (seen.has(el) || !isVisible(el)) continue;
+        seen.add(el);
+        if (el.closest(".markdown, .prose")) continue;
+        const txt = (el.innerText || "").replace(/\s+/g, " ").trim();
+        if (!txt || txt.length > 400) continue;
+        for (const pat of patterns) {
+          if (pat.test(txt)) {
+            return txt.slice(0, 220);
+          }
+        }
+      }
+    }
+    return null;
+  }
+
   function snapshotBaseline(site) {
     const turns = findAssistantTurnContainers(site);
     const last = turns.length ? turns[turns.length - 1] : null;
@@ -1692,6 +1793,9 @@
           url: location.href,
           title: document.title,
           model_label: detectModelLabel(site),
+          turn_model_slug: extractTurnModelSlug(site, last),
+          thinking_sec: extractThinkingDurationSec(site, last, thoughts),
+          downgrade_notice: detectRateLimitOrDowngradeNotice(site),
           thread_limit_reached: Boolean(limitReason),
           thread_limit_reason: limitReason,
           suggested_new_thread_url: deriveNewChatUrl(site, location.href),
@@ -1849,6 +1953,9 @@
           signature: lastSig,
           current_chars: lastMd.length,
           model_label: detectModelLabel(site),
+          turn_model_slug: extractTurnModelSlug(site, lastTurn),
+          thinking_sec: extractThinkingDurationSec(site, lastTurn, thoughts),
+          downgrade_notice: detectRateLimitOrDowngradeNotice(site),
           thread_limit_reached: Boolean(limitReason),
           thread_limit_reason: limitReason,
           suggested_new_thread_url: deriveNewChatUrl(site, location.href),

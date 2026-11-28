@@ -79,6 +79,12 @@ Use this skill for **fast, single-shot web review** of a local document or just-
    - If `state == "waiting_human"`, pause and tell the user what Chrome needs (login / verification), then resume polling after they confirm.
    - If `length_limit_detected == true` on a reused thread, call `web_relay_rollover` with a brief carryover summary and resend.
    - Note: the daemon automatically downloads all attachment cards into `attachments_dir` and safely auto-extracts any `.zip` files (Zip-Slip / symlink / zip-bomb guarded), returning `extracted_dir` and `extracted_files` in the job result.
+4. **Silent `6 Pro` Downgrade Guard (Quota Cap Detection — CRITICAL)**:
+   - ChatGPT Web can silently hit its `6 Pro` quota cap and fall back to a cheaper/faster model while keeping the conversation alive (true `6 Pro` deep reviews typically think for many minutes, often 10–25+ min, whereas a downgraded cheaper model finishes in ~1–3 min).
+   - On completion, ALWAYS check `model_downgrade_suspected`, `model_downgrade_severity`, `model_downgrade_reason`, `model_label`, `turn_model_slug`, `thinking_sec`, and `elapsed_sec`:
+     - If `model_downgrade_suspected == true` (rate-limit banner, model label/slug drifted away from `6 Pro`, OR suspiciously fast `< 3–3.5 min` reply on a heavy document review):
+       - **DO NOT** treat it as a valid `6 Pro` audit!
+       - Clearly report the exact telemetry (`model_label`, `turn_model_slug`, `thinking_sec`, `elapsed_sec`, `downgrade_notice`) to the user, flag the saved reply as likely downgraded, and **recommend switching to another ChatGPT Pro account in Chrome** (or another connected Chrome profile) so you can resend the exact same package on a fresh `6 Pro` thread.
 
 ### Step 4 — Read Everything Back & Present Actionable Synthesis
 
