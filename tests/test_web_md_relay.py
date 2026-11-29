@@ -1657,6 +1657,7 @@ def test_paper_loop_dual_track_config_and_read_only_truth_audit_guard(
     assert "DISABLED" in ptxt
     assert "ENABLED (read-only numeric/citation/repro only)" in ptxt
     assert "experts=2" in ptxt and "offline_data=4" in ptxt
+    assert "ORIGIN_GENESIS.md" in ptxt
     assert "OOD-forbidden" in ptxt
     assert "True While-Loop Stop Rule" in ptxt
     assert "Anchor Coverage Reminder" not in ptxt
@@ -1725,6 +1726,7 @@ def test_paper_writing_relay_skill_assets_present_and_well_formed() -> None:
     assert "read-only" in text
     assert "牵一发动全身" in text
     assert "DATA_NEEDED" in text
+    assert "ORIGIN_GENESIS.md" in text
     assert "DISTRIBUTION_PROFILE.md" in text
     assert "Dual-Source" in text
     assert "3–4 concrete sub-categories" in text

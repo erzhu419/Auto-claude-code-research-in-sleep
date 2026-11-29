@@ -22,7 +22,7 @@ description: >-
 Users may invoke this skill at **any point** in an ongoing project or conversation (after brainstorming a plan, right after a big code refactor + experiment run finishes, right after a web review comes back, or from scratch). **NEVER stop to interrogate the user with a multi-question setup wizard when the context already tells you what to do!**
 
 ### Step 0A — Silent Context & Binding Scan (Do This First, Zero Questions)
-Before taking action, Neon inspects (1) the current conversation history, (2) workspace files / recent `git status` & `git log` / experiment logs, and (3) `web_relay_status` existing bindings:
+Before taking action, Neon inspects (1) the current conversation history, (2) workspace files — including **early origin/thought docs** (`initial thought/`, `markdown/`, `md/`, `*roadmap*`, `*answer*`, `Gemini.md`, `Claude.md`, even if oldest by timestamp, so original first-principles insights are preserved in `workflow/ROADMAP.md`!) — plus recent `git status` & `git log` / experiment logs, and (3) `web_relay_status` existing bindings:
 - **Auto-infer defaults silently**:
   - Stage: `paper` only if the task is manuscript writing/revision; otherwise `code`.
   - Existing web thread: If `web_relay_status` already has a bound ChatGPT `6 Pro` thread matching this project/conversation (e.g., `hegel`, `KG_op-bmp-review-gpt`, `<project>-code-gpt`), **reuse that alias automatically** rather than creating a stray duplicate (with automatic rollover / cross-profile failover if needed).

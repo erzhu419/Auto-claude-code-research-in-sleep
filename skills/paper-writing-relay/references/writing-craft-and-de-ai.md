@@ -24,6 +24,14 @@ A paper is a **launch of one coherent technical story**, NOT a lab notebook or p
    - Replace vague words (`performance`, `large`, `fast`, `good results`) with concrete metrics (`return`, `latency`, `12.4% reduction`).
    - One paragraph = one job (topic sentence → support → takeaway/transition).
 
+### 1.5 Excavating & Weaving `ORIGIN_GENESIS.md` (第一性原理思想溯源 — 绝不做无灵魂范文仿制品)
+Late-stage engineering audits (`M10.x`, bug-fix logs, strict errata) easily bury a project's sharpest intellectual insight under dry patch bookkeeping. Meanwhile, imitating `1–2 Expert + 4–8 Offline Data` alone produces polished but generic prose.
+- **Where to dig**: Explicitly read the project's **earliest** thought documents — even if their timestamps are months older than the latest code — including `initial thought/`, `markdown/`, `md/`, `*roadmap*`, `*answer*`, `*idea*`, `*thought*`, `Gemini.md`, `Claude.md`.
+- **What to distill**: Extract the author's first-principles conceptual leaps and unifying analogies (e.g., how worst-case robustness generalizes to epistemic-vs-aleatoric uncertainty identification; how proofs decompose complex statements recursively into assumption chains; how coupled alternating optimization like $\pi^* = \arg\max Q^*$ illuminates co-evolving hypotheses and verifiers).
+- **Where & how to weave it cleanly**:
+  - **Introduction & Method Rationale**: Use the first-principles chain to explain *why* this paradigm exists and *why* naive alternatives fail structurally — this gives referees an unforgettable conceptual hook.
+  - **Honest Boundary Separation**: Explicitly separate *guiding conceptual motivation / intellectual intuition* from *empirically verified claims* grounded in sealed result ledgers. Keep the soul bold and original; keep every quantitative claim 100% calibrated and verifiable.
+
 ---
 
 ## 2. Anti-拧巴 & Cross-Chapter Ripple Checklist ("保持脉络一致，牵一发动全身")

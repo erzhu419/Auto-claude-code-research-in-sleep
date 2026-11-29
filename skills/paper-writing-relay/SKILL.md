@@ -42,9 +42,10 @@ Users invoke this skill at ANY stage (right after `code_stage_complete` in `rese
 
 ### Step 0A — Silent Context Scan
 Before asking anything, inspect:
-1. `workflow/ROADMAP.md`, `workflow/loop_state_code.json`, `workflow/loop_state_paper.json`, and the latest `workflow/03_diagnosis/batch_*/` sign-off reports (e.g., `code_stage_complete` scope boundaries like "revised Option B").
-2. Existing manuscript assets: `paper/`, `*.tex`, `*.bib`, `*.docx`, compiled `*.pdf`, `figures/`, raw result ledgers (`results/`, `outputs/`, `docs/evidence/`, `*.json`, `*.csv`), and any reference/exemplar folders (`reference/`, `reference thesis/`, advisor-annotated `.docx`).
-3. Existing web bindings via `web_relay_status` (reuse `<project>-paper-gemini` if already bound; also note any bound `chatgpt` alias for optional Tier-S Kill-Argument).
+1. **Origin Genesis / First-Principles Idea Docs (EVEN IF OLDEST DATES IN REPO!)**: Scan `initial thought/`, `markdown/`, `md/`, `docs/`, and root files matching `*initial*`, `*thought*`, `*roadmap*`, `*answer*`, `*idea*`, `*vision*`, `*构想*`, `Gemini.md`, `Claude.md` to excavate the author's original philosophical/mathematical motivation before late-stage bug-fix logs obscured it.
+2. `workflow/ROADMAP.md`, `workflow/loop_state_code.json`, `workflow/loop_state_paper.json`, and the latest `workflow/03_diagnosis/batch_*/` sign-off reports (e.g., `code_stage_complete` scope boundaries like "revised Option B").
+3. Existing manuscript assets: `paper/`, `*.tex`, `*.bib`, `*.docx`, compiled `*.pdf`, `figures/`, raw result ledgers (`results/`, `outputs/`, `docs/evidence/`, `*.json`, `*.csv`), and any reference/exemplar folders (`reference/`, `reference thesis/`, advisor-annotated `.docx`).
+4. Existing web bindings via `web_relay_status` (reuse `<project>-paper-gemini` if already bound; also note any bound `chatgpt` alias for optional Tier-S Kill-Argument).
 
 ### Step 0B — Auto-Detect Entry Point & Ask ONLY Truly Missing Essentials
 Only if **target venue/tier** or **style/format anchors** cannot be inferred from chat/files, ask at most **1–2 crisp numbered questions** (e.g. venue tier + exemplar/house-style anchor). Otherwise announce the detected state in 1–2 lines and start immediately:
@@ -110,19 +111,25 @@ Before writing OR doing a major structural audit of ANY paper or thesis, build a
 
 ## 2. End-to-End Writing & Revision Pipeline
 
-### Stage 1: Distribution Profile, Narrative Blueprint, Acceptance Contract & Terminology Lock
+### Stage 1: Origin Genesis, Distribution Profile, Narrative Blueprint & Terminology Lock
+> **Three-Pillar Synthesis Law**: A landmark paper combines **`ORIGIN_GENESIS.md` (Soul — first-principles intellectual origin)** × **`DISTRIBUTION_PROFILE.md` (Form — 1–2 Expert + 4–8 Offline Data community norms & OOD bounds)** × **Sealed Raw Ledgers (Truth — honest empirical boundaries)**. NEVER merely imitate the 10 anchor papers like a soulless template!
+
 Before writing substantial prose (or before editing an existing draft/thesis):
-1. **Build `paper/DISTRIBUTION_PROFILE.md`** from the `1–2 Expert + 4–8 Offline Data` anchor set (backbone skeleton, OOD forbidden list, common-support gap checklist, and canonical Wikipedia/domain terminology distribution).
+1. **Excavate `paper/ORIGIN_GENESIS.md` (第一性原理思想溯源 — MANDATORY)**:
+   - Mine the project's **earliest conceptual docs** (`initial thought/`, `markdown/`, `md/`, `*roadmap*`, `*answer*`, `Gemini.md`, `Claude.md` — ignore recency bias; early files often hold the deepest insights!).
+   - Distill the core intellectual chain: original problem intuition, unifying conceptual analogies (e.g., worst-case robustness → generalizing uncertainty sets from aleatoric to epistemic identifiability → recursive decomposition of complex hypotheses into assumption chains → alternating optimization analogy like $\pi^* = \arg\max Q^*$), and why the core mechanism was conceived.
+   - **Soul-vs-Claim Honesty Boundary**: Weave these insights into the Introduction hook, Method design rationale, and Discussion so the paper carries unmistakable originality — while explicitly separating *guiding conceptual motivation* from *empirically verified claims* (zero overclaiming!).
+2. **Build `paper/DISTRIBUTION_PROFILE.md`** from the `1–2 Expert + 4–8 Offline Data` anchor set (3–4 sub-category web search + history mining: backbone skeleton, OOD forbidden list, common-support gap checklist, and canonical Wikipedia/domain terminology distribution).
    - **Audit-First Rule (for existing drafts / theses)**: When auditing an existing manuscript against the anchor distribution, **FIRST generate a pure systemic issue & gap report (`01_distribution_gap_audit.md`) WITHOUT modifying or rewriting any manuscript chapter yet**; apply edits only after triage/alignment!
-2. **Distill Truth Boundaries**: Extract exact verified results, scope qualifiers (e.g. "revised Option B", forward-only fixes that do not retroactively alter legacy experiments), and negative-result attributions (theoretical limitation vs engineering artifact).
-3. **Write `paper/PAPER_PLAN.md`**:
+3. **Distill Truth Boundaries**: Extract exact verified results, scope qualifiers (e.g. "revised Option B", forward-only fixes that do not retroactively alter legacy experiments), and negative-result attributions (theoretical limitation vs engineering artifact).
+4. **Write `paper/PAPER_PLAN.md`**:
    - **One-Sentence Contribution Test**: If the core contribution cannot be stated in one falsifiable sentence, align framing with the user before drafting.
    - **Claims-Evidence Matrix**: Every headline claim maps to exact raw result files/tables/theorems; every experiment has an explicit argumentative duty.
    - **Section & Page Budget** calibrated to venue tier and `DISTRIBUTION_PROFILE.md`.
    - **Figure & Table Plan**: Categorized into `data_plot` / `architecture_vector` / `concept_intuition` / `comparison_table`.
    - **Gap Inventory**: Missing experiments/numbers recorded explicitly (in `GAP_REPORT` or inline `<!-- DATA_NEEDED: GAP_ID — description -->`) — NEVER fabricate.
-4. **Write Lightweight `paper/PAPER_ACCEPTANCE_CONTRACT.md`** (10–15 checkable yes/no assertions — NO bloated SHA-hashing bureaucracy): every headline number traces to a raw file, required scope qualifiers appear in Abstract/Intro, zero OOD artifacts, page limit & anonymization rules hold, every figure is legible at print scale.
-5. **Initialize `paper/TERMINOLOGY_AND_SYMBOLS.md`**: Canonical mapping of every concept calibrated against `DISTRIBUTION_PROFILE.md` + Wikipedia/domain conventions (one English term -> one Chinese term; e.g., `contraction mapping` -> `压缩映射`, never mixing `简易仿真/快速仿真/自建仿真`) and every math symbol (domain, meaning, first-defined section).
+5. **Write Lightweight `paper/PAPER_ACCEPTANCE_CONTRACT.md`** (10–15 checkable yes/no assertions — NO bloated SHA-hashing bureaucracy): every headline number traces to a raw file, required scope qualifiers appear in Abstract/Intro, zero OOD artifacts, page limit & anonymization rules hold, every figure is legible at print scale.
+6. **Initialize `paper/TERMINOLOGY_AND_SYMBOLS.md`**: Canonical mapping of every concept calibrated against `DISTRIBUTION_PROFILE.md` + Wikipedia/domain conventions (one English term -> one Chinese term; e.g., `contraction mapping` -> `压缩映射`, never mixing `简易仿真/快速仿真/自建仿真`) and every math symbol (domain, meaning, first-defined section).
 
 ### Stage 2: Three-Channel Figure & Table Generation (Read `references/audit-and-figure-protocols.md`)
 0. **Reuse-First Asset Audit**: Before generating from scratch, scan the repo & prior conversation artifacts for already-praised diagrams/specs (e.g., an approved wormhole architecture sketch or SVG/Mermaid diagram) to polish/vectorize rather than discarding winning visuals.
