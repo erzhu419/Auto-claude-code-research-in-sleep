@@ -1711,6 +1711,8 @@ def test_paper_loop_dual_track_config_and_read_only_truth_audit_guard(
 
 def test_paper_writing_relay_skill_assets_present_and_well_formed() -> None:
     """Verify paper-writing-relay skill and its 3 modular references exist and preserve core invariants."""
+    import re
+
     repo_root = Path(__file__).resolve().parents[1]
     skill_dir = repo_root / "skills" / "paper-writing-relay"
     skill_md = skill_dir / "SKILL.md"
@@ -1721,6 +1723,9 @@ def test_paper_writing_relay_skill_assets_present_and_well_formed() -> None:
     assert "牵一发动全身" in text
     assert "DATA_NEEDED" in text
     assert "DISTRIBUTION_PROFILE.md" in text
+    assert "Dual-Source" in text
+    assert "gpt-image-2.6" in text
+    assert not re.search(r"\bsk-[A-Za-z0-9]{16,}\b", text)
     assert "scheduler.py wait-for" in text
     for ref_name in (
         "writing-craft-and-de-ai.md",
@@ -1729,7 +1734,9 @@ def test_paper_writing_relay_skill_assets_present_and_well_formed() -> None:
     ):
         ref_path = skill_dir / "references" / ref_name
         assert ref_path.is_file(), f"missing reference: {ref_path}"
-        assert ref_path.stat().st_size > 1000
+        ref_text = ref_path.read_text(encoding="utf-8")
+        assert len(ref_text) > 1000
+        assert not re.search(r"\bsk-[A-Za-z0-9]{16,}\b", ref_text)
     audit_ref = (skill_dir / "references" / "audit-and-figure-protocols.md").read_text(encoding="utf-8")
     assert "queue_dump" in audit_ref and "submit-jsonl" in audit_ref
     research_md = (repo_root / "skills" / "research-relay-workflow" / "SKILL.md").read_text(encoding="utf-8")

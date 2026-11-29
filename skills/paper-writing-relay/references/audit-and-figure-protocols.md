@@ -81,7 +81,34 @@ Run once on a stable near-final `tier_s` draft (push scoped branch commit first 
 | :--- | :--- | :--- | :--- |
 | **A. Data Plots & Tables** | Training curves, ablations, scatter/bar/box/heatmaps, LaTeX comparison tables | Standalone Python (`matplotlib`/`seaborn`, 300 dpi vector PDF/PNG) reading directly from raw JSON/CSV/logs | Exact numbers match raw logs; excluded rows never silently enter averages; print-size font legible (≥8–10pt); colorblind/grayscale distinguishable; no clipped labels or legend covering curves. |
 | **B. Architecture / Workflow Diagrams** | System pipelines, multi-layer frameworks, causal/algorithmic topologies | Deterministic **JSON→SVG (`figure-spec`)**, clean **TikZ**, or vector SVG→PDF | Concise labels (no walls of text); minimal clean palette (no loud fills if journal/advisor prefers minimalist style); **do NOT duplicate** what an adjacent pseudocode block already says verbatim. |
-| **C. Concept / Intuition Figures** | Visual abstracts, intuitive metaphors (e.g., stalactite pruning, phase transitions, conceptual mechanisms) | **Dual-Prompt A/B**: Neon writes a deeply paper-grounded prompt + write a clean aesthetics-first alternate prompt → render both via Antigravity `image-generator` (or `gpt-image-2` if API configured) → show side-by-side for user pick | Inspect rendered image for gibberish text, wrong arrows, or misleading visual proportions; clean or re-label text crisply if needed before embedding. |
+| **C. Concept / Intuition Figures** | Visual abstracts, intuitive metaphors (e.g., causal wormhole graphs, stalactite pruning, phase transitions, conceptual mechanisms) | **Reuse-First + Dual-Prompt A/B**: first check if a strong sketch/SVG/diagram already exists in repo/chat artifacts to polish; otherwise run Neon's grounded prompt + an alternate clean-metaphor prompt through **`gpt-image-2.6`** (reading `GPT_IMAGE_BASE_URL` / `GPT_IMAGE_API_KEY` / `GPT_IMAGE_MODEL` from `~/.aris/image_api.env` — NEVER commit keys to git!) and/or Antigravity `image-generator` → show side-by-side for user pick | Inspect rendered image for gibberish text, wrong arrows, or misleading visual proportions; overlay crisp vector/LaTeX labels if needed before embedding. |
+
+#### Local `gpt-image-2.6` Invocation Snippet (Reads `~/.aris/image_api.env` Safely)
+```bash
+# Credentials live ONLY in ~/.aris/image_api.env (chmod 600, outside git):
+#   GPT_IMAGE_BASE_URL=https://ruoli.dev/v1
+#   GPT_IMAGE_API_KEY=sk-...
+#   GPT_IMAGE_MODEL=gpt-image-2.6
+wsl -d Ubuntu-22.04 -- bash -lc '
+  set -a && source ~/.aris/image_api.env && set +a
+  python3 -c "
+import base64, json, os, urllib.request
+req = urllib.request.Request(
+    os.environ[\"GPT_IMAGE_BASE_URL\"].rstrip(\"/\") + \"/images/generations\",
+    data=json.dumps({\"model\": os.environ.get(\"GPT_IMAGE_MODEL\", \"gpt-image-2.6\"), \"prompt\": \"<PROMPT>\", \"size\": \"1536x1024\", \"n\": 1}).encode(),
+    headers={\"Authorization\": \"Bearer \" + os.environ[\"GPT_IMAGE_API_KEY\"], \"Content-Type\": \"application/json\"},
+)
+resp = json.loads(urllib.request.urlopen(req, timeout=180).read())
+item = resp[\"data\"][0]
+out = \"figures/concept_gpt_image_2_6.png\"
+if item.get(\"b64_json\"):
+    open(out, \"wb\").write(base64.b64decode(item[\"b64_json\"]))
+else:
+    urllib.request.urlretrieve(item[\"url\"], out)
+print(\"SAVED:\", out)
+"
+'
+```
 
 ---
 
