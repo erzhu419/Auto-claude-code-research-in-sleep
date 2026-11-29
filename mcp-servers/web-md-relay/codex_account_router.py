@@ -409,7 +409,7 @@ class BackupAutoRedeemPolicy:
     min_all_natural_reset_hours: float = 24.0
     min_candidate_natural_reset_hours: float = 36.0
     min_expected_demand_windows: float = 0.25
-    min_used_pct_for_redeem: float = 97.0
+    min_used_pct_for_redeem: float = 100.0
     rescue_imminent_voucher_hours: float = 120.0
     cooldown_hours: float = 6.0
 
@@ -422,7 +422,7 @@ class BackupAutoRedeemPolicy:
             min_all_natural_reset_hours=float(data.get("min_all_natural_reset_hours", 24.0)),
             min_candidate_natural_reset_hours=float(data.get("min_candidate_natural_reset_hours", 36.0)),
             min_expected_demand_windows=float(data.get("min_expected_demand_windows", 0.25)),
-            min_used_pct_for_redeem=float(data.get("min_used_pct_for_redeem", 97.0)),
+            min_used_pct_for_redeem=float(data.get("min_used_pct_for_redeem", 100.0)),
             rescue_imminent_voucher_hours=float(data.get("rescue_imminent_voucher_hours", 120.0)),
             cooldown_hours=float(data.get("cooldown_hours", 6.0)),
         )
@@ -1531,7 +1531,7 @@ def set_pool_auto_redeem_policy(
     *,
     enabled: bool = True,
     rescue_imminent_voucher_hours: float = 120.0,
-    min_used_pct_for_redeem: float = 97.0,
+    min_used_pct_for_redeem: float = 100.0,
     min_candidate_natural_reset_hours: float = 36.0,
     min_all_natural_reset_hours: float = 24.0,
     min_expected_demand_windows: float = 0.25,
@@ -2107,6 +2107,7 @@ def score_accounts(
     now: Optional[float] = None,
     job_size: str = "medium",
     credits_guard_pct: float = CREDITS_GUARD_USED_PCT,
+    voucher_tail_limit_pct: float = 100.0,
     wave_tie_hours: float = WAVE_TIE_HOURS,
     voucher_horizon_days: float = VOUCHER_HORIZON_DAYS,
     reserved_by_alias: Optional[Dict[str, float]] = None,
@@ -2188,15 +2189,16 @@ def score_accounts(
         has_voucher_unlock = next_v_exp is not None and next_v_exp < t_reset
         # Single-flight voucher tail-finish: when an account holds an expiring reset voucher
         # (d0 = next_v_exp < t_reset), has already burned >= 50% primary quota, still sits
-        # strictly below credits_guard_pct (< 97%, i.e. > 3% free left), and has ZERO concurrent
-        # in-flight reservations (res_pct <= 0), admit ONE serial task to finish the last few %
-        # across the job_cost buffer so it reaches >= 97% and unlocks the 100% voucher reset
-        # instead of stranding 4%-14% unused in Tier 2. Concurrent 2nd calls see res_pct > 0
-        # and are strictly refused / spilled over (preserves R1-11 anti-oversubscription).
+        # strictly below tail_limit (100% by default when min_used_pct_for_redeem=100%), and
+        # has ZERO concurrent in-flight reservations (res_pct <= 0), admit ONE serial task to
+        # finish the final remaining % all the way to 100% so it never stalls in [97%, 99%]
+        # and immediately unlocks the 100% voucher reset once fully consumed. Concurrent 2nd
+        # calls see res_pct > 0 and are strictly refused / spilled over (preserves R1-11).
+        tail_limit = max(credits_guard_pct, voucher_tail_limit_pct)
         is_single_flight_voucher_tail = (
             ordinary_ok
-            and effective_used_max < credits_guard_pct
-            and r_eff > 0.01
+            and effective_used_max < tail_limit
+            and r_eff > 0.0
             and res_pct <= 0.0
             and has_voucher_unlock
             and raw_used_p >= MANUAL_REDEEM_MIN_USED_PCT
@@ -2403,12 +2405,14 @@ def pick_best_account(
     force_alias: Optional[str] = None,
     reserved_by_alias: Optional[Dict[str, float]] = None,
     strict_headroom: bool = False,
+    voucher_tail_limit_pct: float = 100.0,
 ) -> Tuple[Optional[ScoredAccount], List[ScoredAccount]]:
     ranked = score_accounts(
         snapshots,
         now=now,
         job_size=job_size,
         reserved_by_alias=reserved_by_alias,
+        voucher_tail_limit_pct=voucher_tail_limit_pct,
     )
     if not ranked:
         return None, []
@@ -2807,6 +2811,11 @@ def pick_with_backup_auto_redeem(
 
         now = time.time()
         reserved_map = _active_reserved_by_alias_unlocked(root, now)
+        tail_limit_pct = (
+            max(CREDITS_GUARD_USED_PCT, float(backup_policy.min_used_pct_for_redeem))
+            if (backup_policy and backup_policy.enabled)
+            else 100.0
+        )
         best, ranked = pick_best_account(
             snaps,
             now=now,
@@ -2814,6 +2823,7 @@ def pick_with_backup_auto_redeem(
             force_alias=force_alias,
             reserved_by_alias=reserved_map,
             strict_headroom=reserve,  # Enforce Tier-1 headroom strictly when admitting live reservations (R1-11)
+            voucher_tail_limit_pct=tail_limit_pct,
         )
         # Quiet-Window Account Stickiness: never switch away from the currently active account mid-burst
         # (e.g. between two consecutive benchmark questions or while another Codex CLI task is in flight)
@@ -3288,7 +3298,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_pp.add_argument("action", choices=["enable", "disable", "status", "clear-workspace"])
     p_pp.add_argument("--workspace", default=None, help="Workspace path to clear when action=clear-workspace (defaults to cwd)")
     p_pp.add_argument("--rescue-hours", type=float, default=120.0, help="Auto-redeem earliest voucher expiring within N hours when account reaches 0%% free (default 120h = 5 days)")
-    p_pp.add_argument("--min-used-pct", type=float, default=97.0, help="Minimum usedPercent before auto-redeem (default 97%% = 0%% free-guard remaining)")
+    p_pp.add_argument("--min-used-pct", type=float, default=100.0, help="Minimum usedPercent before auto-redeem (default 100%% = fully consumed)")
     p_pp.add_argument("--min-candidate-reset-hours", type=float, default=36.0)
     p_pp.add_argument("--min-all-reset-hours", type=float, default=24.0)
     p_pp.add_argument("--cooldown-hours", type=float, default=6.0)

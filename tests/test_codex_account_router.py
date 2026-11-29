@@ -133,7 +133,7 @@ def _mp_concurrent_redeem_worker(
 
     def fake_probe(alias: str, home: Path, timeout: float = 20.0) -> router.AccountSnapshot:
         cnt = int(counter_path.read_text(encoding="utf-8").strip() or "0") if counter_path.exists() else 0
-        used = 0.0 if (alias == "a1" and cnt >= 1) else 99.0
+        used = 0.0 if (alias == "a1" and cnt >= 1) else 100.0
         return _snap(
             alias,
             used_pct=used,
@@ -212,7 +212,7 @@ def _mp_revoke_before_sent_consumer(
     counter = Path(rpc_counter_str)
     now = time.time()
     router.probe_account = lambda alias, home, timeout=20.0: _snap(  # type: ignore[assignment]
-        alias, used_pct=99.0, resets_in_hours=120.0, voucher_exp_hours=[48.0], base_time=now, home_root=accounts_root_str
+        alias, used_pct=100.0, resets_in_hours=120.0, voucher_exp_hours=[48.0], base_time=now, home_root=accounts_root_str
     )
 
     def fake_rpc(home: Path, reqs: Any, timeout: float = 20.0):
@@ -387,7 +387,7 @@ def test_r1_02_r1_07_dual_window_recovery_unknown_voucher_and_independent_b(tmp_
     dec_b, _ = router.evaluate_backup_auto_redeem(
         [
             _snap("peer_soon", used_pct=100, resets_in_hours=8.0, voucher_exp_hours=[60.0]),
-            _snap("cand_imminent", used_pct=99, resets_in_hours=48.0, voucher_exp_hours=[1.0]),
+            _snap("cand_imminent", used_pct=100, resets_in_hours=48.0, voucher_exp_hours=[1.0]),
         ],
         policy=policy, expected_demand_windows=1.0, now=T0, accounts_root=tmp_path,
     )
@@ -444,7 +444,7 @@ def test_r1_16_durable_cooldown_corrupt_freeze_unknown_retention_and_manual_bloc
         router,
         "probe_account",
         lambda alias, home, timeout=20.0: _snap(
-            alias, used_pct=99.0, resets_in_hours=120.0, voucher_exp_hours=[48.0], base_time=now, home_root=str(pool)
+            alias, used_pct=100.0, resets_in_hours=120.0, voucher_exp_hours=[48.0], base_time=now, home_root=str(pool)
         ),
     )
 
@@ -522,7 +522,7 @@ def test_r1_01_voucher_binding_and_manual_vs_auto_barrier_race(tmp_path: Path, m
         # Initial probe + in-lock full probe see v_old_0; final candidate re-probe inside _execute_redeem_tx sees v_new_0!
         prefix = "v_old" if calls["probe"] <= 2 else "v_new"
         return _snap(
-            alias, used_pct=99.0, resets_in_hours=120.0, voucher_exp_hours=[48.0],
+            alias, used_pct=100.0, resets_in_hours=120.0, voucher_exp_hours=[48.0],
             base_time=now, home_root=str(pool_chg), voucher_prefix=prefix,
         )
 
@@ -571,7 +571,7 @@ def test_r1_17_unbound_rejected_and_real_cross_process_revoke_before_sent(tmp_pa
         router,
         "probe_account",
         lambda alias, home, timeout=20.0: _snap(
-            alias, used_pct=99.0, resets_in_hours=120.0, voucher_exp_hours=[48.0], base_time=now, home_root=str(pool)
+            alias, used_pct=100.0, resets_in_hours=120.0, voucher_exp_hours=[48.0], base_time=now, home_root=str(pool)
         ),
     )
     monkeypatch.setattr(router, "_app_server_rpc", lambda *a, **kw: (rpc_calls.append(a) or {}, ""))
@@ -1331,13 +1331,13 @@ def test_pool_wide_5day_zero_pct_auto_redeem_and_workspace_revoke_precedence(
     """5-day (120h) expiring voucher auto-redeems earliest voucher at 0% remaining across unified pool, while explicit workspace revokes stay blocked."""
     pool = tmp_path / "pool"
     _make_fake_pool(pool, ["a1", "a2"])
-    policy = router.BackupAutoRedeemPolicy(enabled=True)  # default rescue_imminent_voucher_hours=120.0, min_used=97.0
+    policy = router.BackupAutoRedeemPolicy(enabled=True)  # default rescue_imminent_voucher_hours=120.0, min_used=100.0
 
-    # 1. a1 at 99% (0% usable left) with vouchers expiring in 72h (<=5d) & 200h, natural reset 120h >= 36h,
+    # 1. a1 at 100% (0% remaining) with vouchers expiring in 72h (<=5d) & 200h, natural reset 120h >= 36h,
     #    even while a2 still has 80% free -> MUST pick a1's EARLIEST expiring voucher (72h)!
     dec, _ = router.evaluate_backup_auto_redeem(
         [
-            _snap("a1", used_pct=99.0, resets_in_hours=120.0, voucher_exp_hours=[72.0, 200.0]),
+            _snap("a1", used_pct=100.0, resets_in_hours=120.0, voucher_exp_hours=[72.0, 200.0]),
             _snap("a2", used_pct=20.0, resets_in_hours=150.0, voucher_exp_hours=[200.0]),
         ],
         policy=policy, expected_demand_windows=1.0, now=T0, accounts_root=pool,
@@ -1347,7 +1347,7 @@ def test_pool_wide_5day_zero_pct_auto_redeem_and_workspace_revoke_precedence(
     assert dec.alias == "a1"
     assert dec.voucher.id == "v_a1_0"
 
-    # 1b. ordinary_usage_allowed=False at 95% (< 97% nominal floor, >= 50% hard floor) must pass BOTH evaluator and tx floor
+    # 1b. ordinary_usage_allowed=False at 95% (< 100% nominal floor, >= 50% hard floor) must pass BOTH evaluator and tx floor
     snap_hard_blocked = _snap(
         "a1", used_pct=95.0, resets_in_hours=120.0, voucher_exp_hours=[48.0], ordinary_allowed=False,
     )
@@ -1360,15 +1360,17 @@ def test_pool_wide_5day_zero_pct_auto_redeem_and_workspace_revoke_precedence(
     with router.pool_lock(pool):
         tx_dry = router._execute_redeem_tx_unlocked(
             pool, alias="a1", home=pool / "a1", credit_id=dec_hb.voucher.id,
-            min_used_pct=97.0, dry_run=True, force=False, source="manual",
+            min_used_pct=100.0, dry_run=True, force=False, source="manual",
         )
     assert tx_dry["ok"] is True and tx_dry["tx_state"] == "DRY_RUN"
 
-    # 2. Not drained (90% used), or voucher >5d (150h), or natural reset <36h (20h) -> MUST NOT trigger B!
+    # 2. Not fully consumed (90% / 97% / 99% used with ordinary_usage_allowed=True), or voucher >5d (150h), or natural reset <36h (20h) -> MUST NOT trigger B!
     for snaps_no in (
         [_snap("a1", used_pct=90.0, resets_in_hours=120.0, voucher_exp_hours=[72.0]), _snap("a2", used_pct=20.0, resets_in_hours=150.0)],
-        [_snap("a1", used_pct=99.0, resets_in_hours=120.0, voucher_exp_hours=[150.0]), _snap("a2", used_pct=20.0, resets_in_hours=150.0)],
-        [_snap("a1", used_pct=99.0, resets_in_hours=20.0, voucher_exp_hours=[72.0]), _snap("a2", used_pct=20.0, resets_in_hours=150.0)],
+        [_snap("a1", used_pct=97.0, resets_in_hours=120.0, voucher_exp_hours=[72.0]), _snap("a2", used_pct=20.0, resets_in_hours=150.0)],
+        [_snap("a1", used_pct=99.0, resets_in_hours=120.0, voucher_exp_hours=[72.0]), _snap("a2", used_pct=20.0, resets_in_hours=150.0)],
+        [_snap("a1", used_pct=100.0, resets_in_hours=120.0, voucher_exp_hours=[150.0]), _snap("a2", used_pct=20.0, resets_in_hours=150.0)],
+        [_snap("a1", used_pct=100.0, resets_in_hours=20.0, voucher_exp_hours=[72.0]), _snap("a2", used_pct=20.0, resets_in_hours=150.0)],
     ):
         d_no, _ = router.evaluate_backup_auto_redeem(
             snaps_no, policy=policy, expected_demand_windows=1.0, now=T0, accounts_root=pool,
@@ -1542,8 +1544,18 @@ def test_single_flight_voucher_tail_finish_and_e2e_me_then_gmail_sequence(
     router.release_reservation(pool, rid_spill)
     router.release_reservation(pool, rid1)
 
-    # Call A pushed me to 98% -> Call C (still in-burst) auto-redeems me's 12-01 voucher and STAYS on me!
+    # At 98% (not yet 100%), MUST NOT redeem yet AND MUST stay admitted on me via VOUCHER_TAIL_FINISH!
     state["me_used"] = 98.0
+    b_98, _, ev_98, rid_98 = router.pick_with_backup_auto_redeem(
+        pool, job_size="heavy", reserve=True, backup_policy=policy,
+        expected_demand_windows=1.0, workspace_cwd=ws, expected_auth_epoch=auth_epoch,
+    )
+    assert ev_98 is None and state["redeemed"] == []
+    assert b_98 is not None and b_98.snapshot.alias == "me" and b_98.tier_label == "VOUCHER_TAIL_FINISH"
+    router.release_reservation(pool, rid_98)
+
+    # Once me reaches 100% -> Call C (still in-burst) auto-redeems me's 12-01 voucher and STAYS on me!
+    state["me_used"] = 100.0
     b2, _, ev2, rid2 = router.pick_with_backup_auto_redeem(
         pool, job_size="heavy", reserve=True, backup_policy=policy,
         expected_demand_windows=1.0, workspace_cwd=ws, expected_auth_epoch=auth_epoch,
@@ -1564,8 +1576,17 @@ def test_single_flight_voucher_tail_finish_and_e2e_me_then_gmail_sequence(
     assert b3 is not None and b3.snapshot.alias == "gmail" and b3.tier_label == "VOUCHER_TAIL_FINISH"
     router.release_reservation(pool, rid3)
 
-    # That call pushes gmail from 92% -> 98% -> next call auto-redeems gmail's 12-01 voucher in-place!
-    state["gmail_used"] = 98.0
+    # At 99% gmail still finishes single-flight without redeeming early; at 100% it auto-redeems gmail's 12-01 voucher!
+    state["gmail_used"] = 99.0
+    b3b, _, ev3b, rid3b = router.pick_with_backup_auto_redeem(
+        pool, job_size="heavy", reserve=True, backup_policy=policy,
+        expected_demand_windows=1.0, workspace_cwd=ws, expected_auth_epoch=auth_epoch,
+    )
+    assert ev3b is None and state["redeemed"] == ["me"]
+    assert b3b is not None and b3b.snapshot.alias == "gmail" and b3b.tier_label == "VOUCHER_TAIL_FINISH"
+    router.release_reservation(pool, rid3b)
+
+    state["gmail_used"] = 100.0
     b4, _, ev4, rid4 = router.pick_with_backup_auto_redeem(
         pool, job_size="heavy", reserve=True, backup_policy=policy,
         expected_demand_windows=1.0, workspace_cwd=ws, expected_auth_epoch=auth_epoch,
