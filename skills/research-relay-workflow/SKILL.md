@@ -93,6 +93,22 @@ When Neon dispatches bold implementation, deep exploration, or parallel experime
 4. Because workers start fresh with zero parent chat history, every `brief` MUST pass exact absolute paths (`workflow/ROADMAP.md`, `04_triage_decision.md`, saved web review `.md`, downloaded/extracted attachment files, Codex audit `.md`), owned scope, and verifiable definition of done.
 5. Wait reactively for Carbon worker reports (never poll in a loop), verify diffs/tests, and then apply Decision 2A (Review Router).
 
+### 2C. Large-Scale Experiment Execution Router (Remote `scheduler` vs Local Multi-Worker)
+
+Distinguish compute topology explicitly before launching any large experiment or multi-seed sweep:
+
+| Experiment Workload | Execution Route | Key Guardrails |
+| :--- | :--- | :--- |
+| **Local Multi-Agent / CLI Sweeps** (special cases like `Asumption Agent` running 32 local Codex CLI workers, or `libsumo` / strictly local-only dependencies) | **Local WSL Execution** (respecting 25% WSL RAM headroom + `~/.codex-accounts/*` 3-account pool & 180s quiet-window stickiness) | Bound concurrency to local RAM/CPU budget; log progress & frozen raw ledgers; never bypass the isolated Codex pool. |
+| **All Standard GPU / CPU Server Experiments** (training, multi-seed ablations, large sweeps, checkpoint evals across `jtl110gpu`, `jtl110gpu2`, `jtl311linux`, `node001–node006`, local 4060) | **`scheduler` (`scheduleurm`)**: use **`scheduler` MCP tools** in fresh conversations (`submit_task`, `cpu_plan`, `submit_cpu_batch`, `dispatch`, `status`, `doctor`, `show_task`, `cancel_task`, `cancel_tasks`, `history`, `task_log`) + **WSL `scheduler.py` CLI** for older chats & MCP-uncovered subcommands (`wait-for`, `submit-jsonl`, `why`, `results`, `profile-local`, `edit`, `priority`, `release-node`) | **1. POSIX paths ONLY**: convert `\\wsl.localhost\Ubuntu-22.04\home\...` -> `/home/...` for `cwd`, `ckpt_dir`, `result_dir`, `local_result_dir`, `wait_for_files`, `test_log`.<br>**2. Pre-flight**: check `~/.claude/scheduler/HEAL_NEEDS_CLAUDE.md`, `HEAL_NEEDS_USER.md`, pending `escalations.jsonl`, and run `doctor` (`doctor --fix` if safe queued-only fixes exist) before write-side submits.<br>**3. Checkpoint + Progress + Pullback**: wire full-state resume (`--ckpt-dir` + `--resume-flag`, never bypass real training with `--allow-no-resume`), ensure `tqdm` or `SCHEDULEURM_PROGRESS` logging, pass `--test-log` / `--test-peak-*` when preflighted, and set `--result-dir` (opt `--local-result-dir`) for automatic rsync pullback.<br>**4. Placement & Safety**: default `--preferred-node` (soft pin) over `--require-node`; NEVER target Windows nodes (`jtl110cpu*` are monitoring-only); NEVER `--force cancel` a running resumable task without explicit user approval; use `cpu_plan` + `submit_cpu_batch` (`item_multiplier`) for Linux CPU sweeps (`node001–node006`) and `submit-jsonl` for 20+ task sweeps under one lock.<br>**5. Huge `queue.json` Guard**: NEVER call unfiltered `queue_dump()` (can exceed 250 MB and blow context); use `status`, `show_task`, `why`, `results`, `task_log`, or `history(signature=...)` instead (run `scheduler.py compact` periodically if `queue.json` grows huge). |
+
+**Zero-Turn-Burn Background Wait for `scheduler` Batches**:
+Right after submitting a batch (`submit_task` / `submit_cpu_batch` / `submit-jsonl`) + calling `dispatch`, launch **ONE** background `run_command` (`WaitMsBeforeAsync=5000`, `NotificationTimeoutSeconds=14400`) and **END THE TURN (call no more tools)**:
+```bash
+wsl -d Ubuntu-22.04 -- python3 /home/erzhu419/.claude/skills/scheduler/scheduler.py wait-for --signature '<batch_glob>' --poll 30 --timeout 14400
+```
+Antigravity sleeps at **ZERO LLM turns** and wakes automatically when all tasks finish (`exit 0` = all terminal, `1` = timeout, `2` = no match), verifies auto-pulled `--result-dir` artifacts, and continues straight to Decision 2A (Review Router)!
+
 ## 3. True `while`-Loop Orchestration, Zero-Turn Web Wait & Anti-Interrupt Rules
 
 A research campaign is a self-propelled **`while should_continue:` loop**, NOT a fixed linear todo list:
@@ -125,6 +141,16 @@ wsl -d Ubuntu-22.04 -- codex exec -C "<wsl_project_root>" --sandbox workspace-wr
 # Inspect 3-account quota / voucher status & 7-day MILP plan anytime:
 wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/codex_account_router.py" status
 wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/codex_account_router.py" plan --daily-load 1.0 --days 7
+# Remote cluster scheduler (100% equivalent when `scheduler` MCP is unavailable, plus MCP-uncovered subcommands):
+SCHED_PY="/home/erzhu419/.claude/skills/scheduler/scheduler.py"
+wsl -d Ubuntu-22.04 -- python3 "$SCHED_PY" doctor --json
+wsl -d Ubuntu-22.04 -- python3 "$SCHED_PY" status
+wsl -d Ubuntu-22.04 -- python3 "$SCHED_PY" submit --description "..." --cwd "/home/..." --signature "Proj/exp" --cmd "..." --ckpt-dir "/home/..." --resume-flag "--resume_from" --result-dir "/home/..."
+wsl -d Ubuntu-22.04 -- python3 "$SCHED_PY" submit-cpu-batch --items 100 --item-multiplier 1 --nodes node001,node002,node003,node004,node005,node006 --cmd-template "..." --cwd "/home/..." --signature "Proj/eval/{node}" --description "..."
+wsl -d Ubuntu-22.04 -- python3 "$SCHED_PY" dispatch
+wsl -d Ubuntu-22.04 -- python3 "$SCHED_PY" wait-for --signature "Proj/*" --poll 30 --timeout 14400
+wsl -d Ubuntu-22.04 -- python3 "$SCHED_PY" why <task_id>
+wsl -d Ubuntu-22.04 -- python3 "$SCHED_PY" results --signature "Proj/*"
 ```
 
 ## 5. Smart-Default Auto-Configuration (Zero Questionnaire Unless Greenfield)

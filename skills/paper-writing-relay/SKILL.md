@@ -106,6 +106,21 @@ Before writing substantial prose (skip only if revising an already-frozen draft)
 2. **Channel B — Architecture / Pipeline / Workflow Diagrams**: Keep clean, concise, and non-redundant (if pseudocode already details exact steps, keep the diagram high-level or drop redundant boxes; remove cluttered fills/colors when advisor or journal style prefers minimalist vector graphics). Prefer deterministic **SVG/PDF (`figure-spec` JSON→SVG or clean TikZ/matplotlib vector)** over noisy raster drawings.
 3. **Channel C — Concept / Intuition Figures (Optional A/B Dual-Prompt)**: When an intuition figure or visual abstract would elevate the paper, draft two contrasting prompts (one context-deep from Neon, one clean visual-metaphor from an alternate perspective), render via Antigravity `image-generator` (or `gpt-image-2` if configured), and let the user pick per figure.
 
+### Stage 2.5: Paper-Driven Supplementary Experiment Bridge (成文补实验闭环 — `scheduler` / Local Multi-Worker)
+When `PAPER_PLAN.md` (`<!-- DATA_NEEDED: GAP_ID -->`), a 3-referee simulation, or a Kill-Argument audit legitimately requires new paper-scale ablations, multi-seed confirmations, or scaling curves:
+1. **Confirm Only When Needed**: If the supplementary sweep is large or expands scope (and not already pre-authorized), briefly confirm the exact experiment grid & cost with the user (`1–2` lines); never stall for small already-approved runs.
+2. **Route by Compute Topology** (full protocol in `references/audit-and-figure-protocols.md` §4):
+   - **Local Multi-Agent / CLI Special Cases** (e.g., `Asumption Agent` running 32 local Codex CLI workers via `~/.codex-accounts/*` + quiet-window stickiness, or `libsumo` local-only envs): run locally with bounded concurrency, writing frozen raw ledgers.
+   - **All Standard Large-Scale GPU / CPU Server Experiments** (training, multi-seed runs, ablations, checkpoint evals across `jtl110gpu` / `jtl110gpu2` / `jtl311linux` / `node001–node006`): dispatch via **`scheduler` MCP** (`submit_task`, `cpu_plan`, `submit_cpu_batch`, `dispatch`, `status`, `doctor`, `task_log`) + **WSL `scheduler.py` CLI** (`submit-jsonl`, `profile-local`, `why`, `results`, `wait-for`).
+     - Always pass **WSL POSIX paths** (`/home/erzhu419/...`), run pre-flight `doctor` / heal-inbox check, wire `--ckpt-dir` + `--resume-flag` + `tqdm`/`SCHEDULEURM_PROGRESS` + `--result-dir` (auto rsync pullback), prefer `--preferred-node` over `--require-node`, NEVER target Windows nodes (`jtl110cpu*`), and NEVER call unfiltered `queue_dump()` (267MB `queue.json` risk).
+3. **Zero-Turn Background Wait & Automatic Paper Flowback**:
+   - After `submit` + `dispatch`, launch **ONE** background `run_command` (`WaitMsBeforeAsync=5000`, `NotificationTimeoutSeconds=14400`) and END THE TURN:
+     ```bash
+     wsl -d Ubuntu-22.04 -- python3 /home/erzhu419/.claude/skills/scheduler/scheduler.py wait-for --signature '<batch_glob>' --poll 30 --timeout 14400
+     ```
+   - While remote jobs run (if user requests parallel progress), Neon may continue drafting method/related-work sections using `<!-- DATA_NEEDED -->` slots.
+   - Once `wait-for` wakes Neon (`exit 0`), verify auto-pulled `--result-dir` raw logs, re-run Stage 2 figure/table scripts directly on raw outputs, replace `<!-- DATA_NEEDED -->` placeholders, recompile (Stage 4), and trigger Track B Codex read-only numeric audit!
+
 ### Stage 3: Neon Section-by-Section Drafting & Cohesive Assembly (Read `references/writing-craft-and-de-ai.md`)
 Neon writes and edits ALL manuscript prose directly (chunked cleanly by section to avoid 2-hour stalled subagent runs):
 - **Launch Mindset**: Lead with the strongest supported contribution; organize as one coherent technical story (What / Why / So What), NOT a chronological progress report ("we first tried A, then B"). Keep unfavorable numbers honestly in tables and explain tradeoffs only where evidence supports it.

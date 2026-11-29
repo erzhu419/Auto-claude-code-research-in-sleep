@@ -1705,6 +1705,7 @@ def test_paper_writing_relay_skill_assets_present_and_well_formed() -> None:
     assert "read-only" in text
     assert "牵一发动全身" in text
     assert "DATA_NEEDED" in text
+    assert "scheduler.py wait-for" in text
     for ref_name in (
         "writing-craft-and-de-ai.md",
         "venue-tiers-and-formats.md",
@@ -1713,4 +1714,10 @@ def test_paper_writing_relay_skill_assets_present_and_well_formed() -> None:
         ref_path = skill_dir / "references" / ref_name
         assert ref_path.is_file(), f"missing reference: {ref_path}"
         assert ref_path.stat().st_size > 1000
+    audit_ref = (skill_dir / "references" / "audit-and-figure-protocols.md").read_text(encoding="utf-8")
+    assert "queue_dump" in audit_ref and "submit-jsonl" in audit_ref
+    research_md = (repo_root / "skills" / "research-relay-workflow" / "SKILL.md").read_text(encoding="utf-8")
+    assert "scheduler.py wait-for" in research_md
+    assert "submit_cpu_batch" in research_md
+    assert "paper-writing-relay" in research_md
 

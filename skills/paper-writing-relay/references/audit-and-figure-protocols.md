@@ -82,3 +82,54 @@ Run once on a stable near-final `tier_s` draft (push scoped branch commit first 
 | **A. Data Plots & Tables** | Training curves, ablations, scatter/bar/box/heatmaps, LaTeX comparison tables | Standalone Python (`matplotlib`/`seaborn`, 300 dpi vector PDF/PNG) reading directly from raw JSON/CSV/logs | Exact numbers match raw logs; excluded rows never silently enter averages; print-size font legible (≥8–10pt); colorblind/grayscale distinguishable; no clipped labels or legend covering curves. |
 | **B. Architecture / Workflow Diagrams** | System pipelines, multi-layer frameworks, causal/algorithmic topologies | Deterministic **JSON→SVG (`figure-spec`)**, clean **TikZ**, or vector SVG→PDF | Concise labels (no walls of text); minimal clean palette (no loud fills if journal/advisor prefers minimalist style); **do NOT duplicate** what an adjacent pseudocode block already says verbatim. |
 | **C. Concept / Intuition Figures** | Visual abstracts, intuitive metaphors (e.g., stalactite pruning, phase transitions, conceptual mechanisms) | **Dual-Prompt A/B**: Neon writes a deeply paper-grounded prompt + write a clean aesthetics-first alternate prompt → render both via Antigravity `image-generator` (or `gpt-image-2` if API configured) → show side-by-side for user pick | Inspect rendered image for gibberish text, wrong arrows, or misleading visual proportions; clean or re-label text crisply if needed before embedding. |
+
+---
+
+## 4. Large-Scale Experiment Dispatch Playbook (`scheduler` MCP + CLI & Local Multi-Worker)
+
+Use this playbook in **Stage 2.5** (supplementary experiments for paper completeness or rebuttal) and whenever experiments run in parallel with drafting.
+
+### A. Compute Topology Routing
+1. **Special Local Multi-Agent / CLI Workloads** (e.g., `Asumption Agent` launching 32 local Codex CLI workers):
+   - Execute locally in WSL via the unified `~/.local/bin/codex` shim (routed automatically across `~/.codex-accounts/*` with 180s quiet-window stickiness; never touches `~/.codex/`).
+   - Respect WSL RAM headroom (keep ≥25% RAM free so Windows host never OOM-freezes).
+2. **Standard GPU / CPU Server Experiments** (training, multi-seed sweeps, ablations, checkpoint evaluation):
+   - Route through **`scheduler`** (`jtl110gpu` 2×3080Ti, `jtl110gpu2` 2×3080Ti, `jtl311linux` 2×2080, `node001–node006` Linux CPU nodes, `local` 4060 fallback). **All Windows nodes (`jtl110cpu*`) are monitoring-only — never dispatch there.**
+
+### B. Pre-Flight Checklist (Mandatory Before Submitting Jobs)
+```bash
+SCHED_PY="/home/erzhu419/.claude/skills/scheduler/scheduler.py"
+# 1. Check heal inboxes & pending escalations first
+wsl -d Ubuntu-22.04 -- bash -lc '
+  test -s ~/.claude/scheduler/HEAL_NEEDS_CLAUDE.md && cat ~/.claude/scheduler/HEAL_NEEDS_CLAUDE.md
+  test -s ~/.claude/scheduler/HEAL_NEEDS_USER.md && cat ~/.claude/scheduler/HEAL_NEEDS_USER.md
+  true
+'
+# 2. Run queue invariant doctor (or call MCP `scheduler.doctor(fix=False)`)
+wsl -d Ubuntu-22.04 -- python3 "$SCHED_PY" doctor --json
+# If queued-only safe fixes are reported, apply before submitting:
+wsl -d Ubuntu-22.04 -- python3 "$SCHED_PY" doctor --fix --json
+```
+
+### C. MCP Tools vs. CLI Subcommands (Antigravity Hybrid Contract)
+- **Available via `scheduler` MCP** (fresh Antigravity chats after registering in `C:\Users\erzhu\.gemini\config\mcp_config.json`):
+  `submit_task`, `cpu_plan`, `submit_cpu_batch`, `dispatch`, `status`, `doctor`, `show_task`, `cancel_task`, `cancel_tasks`, `history`, `task_log` (and `queue_dump` — **AVOID calling `queue_dump()` unfiltered** because `queue.json` can exceed 250 MB and overflow context!).
+- **Use WSL `scheduler.py` CLI directly** in older chats OR whenever you need MCP-uncovered capabilities:
+  - **Zero-turn completion wakeup**: `wait-for --signature '<glob>' --poll 30 --timeout 14400`
+  - **Large sweep bulk submit (20+ jobs under 1 lock)**: `submit-jsonl <specs.jsonl>`
+  - **Node/campaign reservations & anti-eviction**: `submit ... --reserve-node <node> --reserve-signature-prefix '<prefix>' --reserve-until-file <path> --protect-from-auto-eviction` + `release-node --owner-task <tid>`
+  - **Diagnostics & artifact lookup**: `why <tid>`, `results --signature '<glob>'`, `profile-local ...`, `edit <tid> ...`, `priority <tid> high`, `compact` (when `queue.json` grows huge).
+
+### D. Mandatory Submission Rules & Zero-Turn Wakeup Pattern
+1. **Convert Paths**: Always pass WSL POSIX paths (`/home/erzhu419/mine_code/...`), NEVER Windows UNC paths (`\\wsl.localhost\...`).
+2. **Checkpoint & Progress**: Real training runs MUST save full-state checkpoints (`--ckpt-dir` + `--resume-flag`, never bypass with `--allow-no-resume`) and emit `tqdm` or `SCHEDULEURM_PROGRESS` JSON lines; pass `--test-log` / `--test-peak-*` when locally preflighted.
+3. **Auto Result Pullback**: Always set `--result-dir` (and optional `--local-result-dir`) on remote jobs so `scheduler.service` automatically rsyncs final logs/metrics back to local on `status=done`.
+4. **Soft Pin Default**: Use `--preferred-node` unless a true node-local dependency requires `--require-node`. Never `--force cancel` a running resumable task without explicit user confirmation.
+5. **Submit → Dispatch → Zero-Turn `wait-for`**:
+   ```bash
+   # Launch ONE background run_command (WaitMsBeforeAsync=5000, NotificationTimeoutSeconds=14400) and END TURN:
+   wsl -d Ubuntu-22.04 -- python3 /home/erzhu419/.claude/skills/scheduler/scheduler.py wait-for \
+     --signature '<Project>/<paper_sweep>/*' --poll 30 --timeout 14400
+   ```
+   When `wait-for` exits `0`, ingest auto-pulled `--result-dir` logs, regenerate Stage 2 plots/tables, replace `<!-- DATA_NEEDED -->` slots, recompile, and run Track B read-only numeric verification!
+
