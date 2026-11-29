@@ -1658,9 +1658,12 @@ def test_paper_loop_dual_track_config_and_read_only_truth_audit_guard(
     assert "ENABLED (read-only numeric/citation/repro only)" in ptxt
     assert "experts=2" in ptxt and "offline_data=4" in ptxt
     assert "OOD-forbidden" in ptxt
+    assert "True While-Loop Stop Rule" in ptxt
     assert "Anchor Coverage Reminder" not in ptxt
     assert "牵一发动全身" in ptxt
     assert "TRUE_DEFECT" in ptxt
+    assert loop_controller.PAPER_LOOP_DEFAULTS["termination"]["max_rounds"] == 16
+    assert loop_controller.CODE_LOOP_DEFAULTS["termination"]["max_rounds"] == 8
 
     # 3. Hard guard: run-codex --loop-type paper MUST refuse workspace-write!
     rc_write = loop_controller.main(
@@ -1724,6 +1727,8 @@ def test_paper_writing_relay_skill_assets_present_and_well_formed() -> None:
     assert "DATA_NEEDED" in text
     assert "DISTRIBUTION_PROFILE.md" in text
     assert "Dual-Source" in text
+    assert "3–4 concrete sub-categories" in text
+    assert "while should_continue" in text
     assert "gpt-image-2.6" in text
     assert not re.search(r"\bsk-[A-Za-z0-9]{16,}\b", text)
     assert "scheduler.py wait-for" in text

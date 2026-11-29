@@ -64,7 +64,7 @@ wsl -d Ubuntu-22.04 -- python3 "$LOOP_CLI" configure "<wsl_project_root>" \
   [--offline-anchor "<strong_related_paper_1>" ...] \
   [--anchor "<house_style_or_advisor_chapter>" ...] \
   [--enable-kill-argument] [--no-truth-audit] \
-  --max-rounds 8 --remind-after-rounds 4
+  --max-rounds 16 --remind-after-rounds 4
 ```
 > **Note**: In `paper` loop, `steps.codex_audit.enabled` stays `False` (Codex prose review is strictly disabled), while `steps.truth_audit` controls read-only local numeric/citation/repro verification.
 
@@ -84,9 +84,11 @@ NEVER apply one rigid bar to every manuscript. Calibrate rigor, page/chapter bud
 ### Mandatory Anchor Set: **1–2 Experts + 4–8 Strong Offline Data** (Minimum ≥5 Papers, Quality Over Quantity)
 Before writing OR doing a major structural audit of ANY paper or thesis, build a **distribution anchor set of at least 5 high-signal papers** (`references/venue-tiers-and-formats.md` §3):
 1. **1–2 `Expert` Anchors** (`--expert-anchor`): Top published exemplars in the exact target venue/sub-field (or top group/university dissertations like `马金洺.pdf`, `刘鹏杰`). Defines the gold-standard backbone, cadence, and visual polish.
-2. **4–8 `Offline Data` Anchors** (`--offline-anchor`, **宁缺毋滥 — never pad with weak papers**) — **MANDATORY Dual-Source Discovery (BOTH sources MUST run; having local/GPT-6 Pro papers NEVER exempts Neon from running fresh full-web search!)**:
+2. **4–8 `Offline Data` Anchors** (`--offline-anchor`, **宁缺毋滥 — never pad with weak papers**) — **MANDATORY Dual-Source + Fine-Grained Sub-Category Discovery (BOTH sources MUST run; having local/GPT-6 Pro papers NEVER exempts Neon from running fresh full-web search!)**:
    - **Source 1 (Project & GPT-6 Pro / Gemini History Mining)**: Harvest existing `reference/` / `reference thesis/` / group papers AND mine all core strongly-related papers cited/compared in prior ChatGPT `6 Pro` / Gemini diagnosis docs & chat logs (`workflow/03_diagnosis/`, `markdown/`, `ROADMAP.md`).
-   - **Source 2 (Neon Independent Full-Web Search — ALWAYS REQUIRED)**: Independently search arXiv / ICLR / NeurIPS / ICML / OR / JMLR / DBLP / Semantic Scholar (`search_web`) for the latest strongly-related papers (especially fresh 2025–2026 competitors that did not exist or were missed during earlier code chats).
+   - **Source 2 (Neon Fine-Grained Sub-Category Latest Web Search — ALWAYS REQUIRED)**:
+     1. **First decompose into 3–4 concrete sub-categories (细分小类)** that pinpoint THIS project's exact mechanisms — **NEVER stop at one broad umbrella category** (e.g., do NOT just search "RSI" or "RL"; for Hegel Machine decompose into: (i) tree-search / archive-tree RSI, (ii) hierarchical skill/cognitive tree → DAG self-evolution, (iii) executable world-model falsification & counterexample withdrawal, (iv) test-time memory utility problem / selective gating).
+     2. **Search latest 2025–2026 papers for EVERY ONE of those 3–4 sub-categories** across arXiv / ICLR / NeurIPS / ICML / OR / JMLR / DBLP / Semantic Scholar (`search_web`) so fresh direct competitors missed in earlier chats are guaranteed to surface.
    - **Merge & Curate (`宁缺毋滥`)**: Deduplicate the union of Source 1 + Source 2, rank by topical proximity and venue authority, download real PDFs/LaTeX into `paper/anchors/`, and lock the strongest `1–2 Expert + 4–8 Offline Data`.
 3. **Optional Overlays (`--anchor`)**: Personal **House-Style Anchor** (prior accepted paper like `RE-SAC/paper/paper.tex`) and **Advisor-Approved Anchor** (once the advisor marks up Chapter 1, promote it to highest-priority style & granularity anchor).
 
@@ -147,8 +149,11 @@ Neon writes and edits ALL manuscript prose directly (chunked cleanly by section 
 - **LaTeX (`pdflatex` / `xelatex` via `latexmk`)**: Compile cleanly (`0` undefined refs/citations, check page budget vs venue limit, fix main-body overfull hboxes). Preserve per-round snapshots (`main_round0.pdf`, `main_round1.pdf`, ...).
 - **Word (`.docx`)**: Always keep clean section `.md` sources alongside `.docx` builds so edits are diffable and fast; update TOC/figure/table numbering cleanly; **NEVER let a slow LibreOffice/Word PDF conversion hang for >5 minutes** — if local export stalls, save the clean `.docx` + `.md` and ask the user to export PDF locally if needed.
 
-### Stage 5: Dual-Track Review Loop (True `while`-Loop via `loop_controller.py`)
-Open each review round via:
+### Stage 5: True `while`-Loop Dual-Track Review Engine (`loop_controller.py`)
+Real publication-grade papers and dissertations routinely take **6–14+ revision rounds** — NEVER use a hardcoded 2-round checklist (`Round 1 -> Round 2 -> Done`)! Drive polishing as a **self-propelled `while should_continue:` loop** (`max_rounds=16`, `remind_after_rounds=4`) that stops **ONLY** when **(A) Submittable Convergence is achieved** OR **(B) a genuine Human Decision Gate fires**:
+
+- **NEVER** create a fixed-round `update_steps` todo list during the active polish loop; use `update_focus` to display the live round and active review/edit step.
+- Open each review round via:
 ```bash
 wsl -d Ubuntu-22.04 -- python3 "$LOOP_CLI" next-round "<wsl_project_root>" --loop-type paper --slug "<slug>"
 ```
@@ -193,8 +198,12 @@ Run on first complete draft, after major numerical/structural changes, and manda
      [--tier1-verdict <truth_verdict>] [--tier2-verdict <web_verdict>] \
      [--summary "<concise round closure>"]
    ```
-4. **Anti-Polite-Stop Rule**: While `should_continue == true` and no genuine human gate triggered (`strategic_fork`, `ping_pong`, `remind_after_rounds > 4`, `waiting_human`, missing real experiments, or final submission sign-off), immediately compile and launch the next audit/polish round without stopping to ask "Shall I continue?".
-5. **Final Submission / Defense Delivery**: Once both tracks converge (`P0=0`, truth audit clean, de-AI magnifying glass clean, rendered PDF visual scan clean), output a crisp deliverable summary listing final PDF/LaTeX/`.docx`, round-by-round PDF snapshots, verified citation/claim status, and any remaining manual submission steps.
+4. **True `while`-Loop Termination & Anti-Polite-Stop Rule**:
+   - **ONLY TWO Valid Stop Conditions**:
+     1. **Submittable Convergence (`status == "completed"`)**: Venue-tier bar satisfied (`P0=0`, prior issues closed, `new_direction_proposed=no`, `disagreement=aligned`, `goal_achieved=yes`, Track B Codex read-only numeric & 3-layer citation audits clean, De-AI/OOD magnifying glass clean, and Rendered PDF page-by-page visual scan clean).
+     2. **Genuine Human Decision Gate (`status == "paused"` or `"budget_exhausted"`)**: Strategic fork (venue change, major story pivot, or launching a large supplementary experiment sweep), dual-model `ping_pong` disagreement, non-trivial `REPLACE`/`REMOVE` citation claim change, `waiting_human` on web login/captcha, `>4` continuous rounds reminder (`remind_after_rounds=4`, after which user replies `resume` or `stop`), or `max_rounds` cap (`16`).
+   - **Anti-Polite-Stop Rule**: While `should_continue == true` and NO genuine human decision gate triggered, **NEVER stop to politely summarize and ask "Shall I run another polish round?"** Immediately call `next-round --loop-type paper`, recompile, and dispatch the next review/audit in the SAME turn!
+5. **Final Submission / Defense Delivery**: Once converged (`status == "completed"`), output a crisp deliverable summary listing final PDF/LaTeX/`.docx`, round-by-round PDF snapshots, verified citation/claim status, and any remaining manual submission steps.
 
 ---
 

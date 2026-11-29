@@ -196,7 +196,7 @@ PAPER_LOOP_DEFAULTS: dict[str, Any] = {
         },
     },
     "termination": {
-        "max_rounds": 8,
+        "max_rounds": 16,
         "min_rounds_for_completion": 1,
         "remind_after_rounds": 4,
         "require_zero_p0_and_prev_resolved": True,
@@ -751,8 +751,11 @@ def build_round_prompt_injection(
                 lines.append(f"  - `{a}`")
         if total_dist_anchors < 5:
             lines.append(
-                "- **Anchor Coverage Reminder**: Fewer than 5 distribution anchors are configured; before major drafting/restructuring, mine prior GPT-6 Pro / Gemini discussions + arXiv/DBLP to build `paper/DISTRIBUTION_PROFILE.md` (1–2 Experts + 4–8 strong Offline Data, quality over quantity)."
+                "- **Anchor Coverage Reminder**: Fewer than 5 distribution anchors are configured; before major drafting/restructuring, first decompose the project into **3–4 specific sub-categories** (never just 1 broad umbrella), mine prior GPT-6 Pro / Gemini discussions **AND** run fresh web searches for every sub-category to build `paper/DISTRIBUTION_PROFILE.md` (1–2 Experts + 4–8 strong Offline Data, quality over quantity)."
             )
+        lines.append(
+            "- **True While-Loop Stop Rule**: Keep rolling continuously until EITHER (1) venue-tier submittable convergence (`P0=0`, truth/citation/De-AI/PDF-visual clean, `goal_achieved=yes`) OR (2) a genuine human decision gate (`strategic_fork`, `ping_pong`, `remind_after_rounds > 4`, large experiment confirmation). Never stop early just to politely ask."
+        )
         lines.append(
             "- **Distribution Support Rule**: Innovate freely *within* the anchor distribution; anything NONE of the anchors do (e.g., `.py` filenames, internal version/hash dumps, defensive audit disclaimers) is **OOD-forbidden**; anything most anchors include that we lack must be flagged explicitly as a structural gap (`<!-- DATA_NEEDED -->`)."
         )
