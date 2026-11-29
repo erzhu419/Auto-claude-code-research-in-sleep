@@ -15,11 +15,19 @@ description: >-
 
 # Adaptive Paper Writing Relay (`paper-writing-relay`)
 
-> **Core Constitution — Prose vs. Truth Division of Labor (文理分离双轨铁律)**
-> 1. **Gemini Neon (Antigravity Main Brain)** is the SOLE author, narrative owner, and triage judge. **NEVER let Codex or GPT directly rewrite manuscript prose.**
-> 2. **Gemini Web `Neon` Max** (`<project>-paper-gemini` via `web-md-relay`) is the **Prose, Structure, Exemplar, De-AI & Rendered-PDF Visual Reviewer** (simulated top-venue 3-referee panel, multi-anchor alignment, AI/code-agent scar magnifying glass, page-by-page rendered PDF layout scan).
-> 3. **Codex Local (`read-only` ONLY)** (`gpt-6.2-sol` / `astra`, routed via isolated `~/.codex-accounts/*`) is the **Zero-Context Ground-Truth Auditor** — strictly restricted to raw-ledger numerical reconciliation, anonymous reproducibility package checks, formal proof checks, and 3-layer DBLP/arXiv/CrossRef citation verification. **Codex prose review is permanently DISABLED.**
-> 4. **ChatGPT Web `6 Pro` Max** (optional, Tier-S pre-submission gate only) runs hostile **Kill-Argument** (200-word strongest rejection paragraph) or deep theorem/proof audits. Neon ALWAYS triages its output to filter over-conservatism and code-unseen misjudgments.
+> **Core Constitution — Empirical Model Strengths, Blind Spots & Prose-vs-Truth Division of Labor (各模型实战优势、局限与文理分离铁律)**
+> 1. **Gemini Neon (Antigravity Main Brain — SOLE Author & Triage Judge)**:
+>    - *Strengths*: Ultra-long context keeps the full `ROADMAP.md` & narrative spine intact; excels at coherent drafting, cross-section harmony ("不拧巴/牵一发动全身"), multi-anchor synthesis, and balancing conflicting critiques.
+>    - *Blind spots*: Optimism and big-picture sweeps can **prematurely declare issues closed** or overlook subtle raw-ledger / seed-pairing / timing-mixup discrepancies -> MUST verify numbers & citations via Track B before sign-off.
+> 2. **Gemini Web `Neon` Max (`<project>-paper-gemini` — Prose, Structure, De-AI & PDF Visual Reviewer)**:
+>    - *Strengths*: Reads full drafts + **rendered PDFs** cleanly; top-tier at simulated 3-referee panels, exemplar distribution alignment, de-AI / code-agent-scar magnifying glass sweeps, and page-by-page PDF visual/layout defect hunting.
+>    - *Blind spots*: Lacks direct local code/raw-data access, so it can **misjudge results when reading only the manuscript** (and occasionally miss raw-ledger mismatches) -> Neon ALWAYS cross-checks its critiques against local code/data before editing.
+> 3. **Codex Local (`read-only` ONLY — Zero-Context Ground-Truth Auditor)**:
+>    - *Strengths*: Direct WSL access to raw JSON/CSV/logs, Lean proofs, anonymous reproducibility packages, and DBLP/arXiv metadata; cold, meticulous verifier of numbers, CIs, seed pairing, and 3-layer citations.
+>    - *Blind spots*: Easily trapped in local pedantry/nitpicking, drifts off main story, and produces stiff/choppy prose patches ("拧巴") if allowed to edit text -> **Codex prose review & `workspace-write` are strictly DISABLED in Paper Loop.**
+> 4. **ChatGPT Web `6 Pro` Max (Same Project Session by Default — Optional Tier-S Kill-Argument & Deep Soundness Gate)**:
+>    - *Strengths*: Deepest theoretical/methodological soundness and hostile Kill-Argument pressure-testing; reusing the project's existing ChatGPT session retains full historical evolution and catches contradictions against sealed findings.
+>    - *Blind spots*: Slow (5–25 min), **strongly tends to be overly conservative** (pushes scope cuts / worst-case warnings), produces stiff prose & unattractive figures if asked to draft or draw, and lacks full local files -> acts strictly as worst-case advisor while Neon keeps final triage authority.
 
 Load supporting protocols on demand (do NOT dump them blindly into context):
 - Venue tiers, page limits, LaTeX & `.docx` thesis rules: `references/venue-tiers-and-formats.md`
@@ -188,7 +196,7 @@ Run on first complete draft, after major numerical/structural changes, and manda
    - **Zero-Context Claim-to-Evidence Audit**: Pass ONLY manuscript files + raw result JSON/CSV/logs (NO executor summaries, NO `PAPER_PLAN.md`). Verify every number, delta, seed count, CI, pairing seed, and caption matches raw evidence verbatim.
    - **3-Layer Citation Authenticity Audit**: For every cited entry, verify via web/DBLP/arXiv/CrossRef: (1) Existence, (2) Canonical metadata (authors/title/year/venue), (3) **Context appropriateness** (cited work actually supports the sentence's claim). Output `KEEP / FIX / REPLACE / REMOVE`.
    - **Reproducibility & Proof Audit** (when code/anonymous package/theorems/Lean exist): Verify anonymous scripts reproduce headline claims and theorems/appendix proofs have no circular assumptions or missing hypotheses.
-2. **Optional ChatGPT Web `6 Pro` Max — Kill-Argument & Deep Theory Gate** (`tier_s` pre-submission only, reusing existing project `chatgpt` thread or fresh thread):
+2. **Optional ChatGPT Web `6 Pro` Max — Kill-Argument & Deep Theory Gate** (`tier_s` pre-submission only, **reusing the project's existing ChatGPT session by default** to preserve full project history unless the user requests a fresh blind thread):
    - First push scoped commit (`auto_push`) if referencing code/repro repo; ask `6 Pro` to write the **single strongest 200-word rejection paragraph** a hostile Area Chair would write, plus any deep mathematical/methodological killer flaws.
 
 ### Stage 6: Neon Triage, Anti-拧巴 Revision & Convergence Recording
