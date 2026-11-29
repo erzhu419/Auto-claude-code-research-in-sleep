@@ -960,6 +960,29 @@ def invalidate_cache(accounts_root: Path, alias: Optional[str] = None) -> None:
         _atomic_write_json(get_state_dir(accounts_root) / "quota_cache.json", doc)
 
 
+def is_cached_near_credits_guard(
+    accounts_root: Path,
+    alias: str,
+    *,
+    threshold_pct: float = 85.0,
+) -> bool:
+    """Return True if alias's cached snapshot is in the tail-finish zone (needs fresh post-call probe)."""
+    with cache_lock(accounts_root):
+        doc = _load_cache_doc_unlocked(accounts_root)
+        raw = (doc.get("entries") or {}).get(alias)
+    if not isinstance(raw, dict):
+        return True
+    if raw.get("ordinary_usage_allowed") is False:
+        return True
+    p_used = raw.get("primary_used_pct")
+    if p_used is None or not _is_finite_number(p_used) or float(p_used) >= threshold_pct:
+        return True
+    s_used = raw.get("secondary_used_pct")
+    if s_used is not None and _is_finite_number(s_used) and float(s_used) >= threshold_pct:
+        return True
+    return False
+
+
 def _probe_all_with_generations(
     accounts_root: Path,
     *,
@@ -1164,7 +1187,17 @@ def _create_reservation_unlocked(
         "ttl_sec": float(ttl_sec),
     }
     _atomic_write_json(p, kept)
-    _touch_active_account_unlocked(accounts_root, alias, now=t_now, only_if_matches=False)
+    # Preserve sticky primary account if a concurrent spill-over lands on a helper account
+    # while the current sticky account still has active in-flight reservations.
+    cur_active = _read_active_account_unlocked(accounts_root)
+    cur_sticky = str(cur_active.get("alias") or "").strip()
+    sticky_in_flight = bool(
+        cur_sticky
+        and cur_sticky != alias
+        and any(str(rec.get("alias") or "") == cur_sticky for rec in kept.values())
+    )
+    if not sticky_in_flight:
+        _touch_active_account_unlocked(accounts_root, alias, now=t_now, only_if_matches=False)
     return rid
 
 
@@ -1459,6 +1492,32 @@ def get_pool_auto_redeem_policy(accounts_root: Optional[Path] = None) -> Optiona
         doc = _load_loop_contexts_unlocked(root)
         entry = (doc.get("workspaces") or {}).get(POOL_WILDCARD_KEY)
         return dict(entry) if isinstance(entry, dict) else None
+
+
+def clear_workspace_loop_context(
+    project_root: str | Path,
+    accounts_root: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Remove an explicit per-workspace override/revocation so it inherits pool-wide (`*`) policy."""
+    root = accounts_root or get_accounts_root()
+    canon_ws = canonical_workspace(project_root)
+    with contexts_lock(root):
+        doc = _load_loop_contexts_unlocked(root)
+        existed = canon_ws in doc["workspaces"]
+        removed = doc["workspaces"].pop(canon_ws, None)
+        new_epoch = int(doc.get("epoch") or 0) + 1
+        doc["epoch"] = new_epoch
+        _atomic_write_json(_loop_contexts_path(root), doc)
+        effective = _match_workspace_context_unlocked(doc, canon_ws)
+    return {
+        "ok": True,
+        "workspace": canon_ws,
+        "removed": existed,
+        "previous_status": removed.get("status") if isinstance(removed, dict) else None,
+        "epoch": new_epoch,
+        "effective_scope": effective.get("scope") if isinstance(effective, dict) else None,
+        "effective_authorized": bool(effective and effective.get("authorized")),
+    }
 
 
 def _match_workspace_context_unlocked(
@@ -2026,9 +2085,28 @@ def score_accounts(
 
         ordinary_ok = snap.ordinary_usage_allowed is not False
         has_credits = snap.credits_unlimited or ((snap.credits_balance or 0.0) > 0.0)
+        has_voucher_unlock = next_v_exp is not None and next_v_exp < t_reset
+        # Single-flight voucher tail-finish: when an account holds an expiring reset voucher
+        # (d0 = next_v_exp < t_reset), has already burned >= 50% primary quota, still sits
+        # strictly below credits_guard_pct (< 97%, i.e. > 3% free left), and has ZERO concurrent
+        # in-flight reservations (res_pct <= 0), admit ONE serial task to finish the last few %
+        # across the job_cost buffer so it reaches >= 97% and unlocks the 100% voucher reset
+        # instead of stranding 4%-14% unused in Tier 2. Concurrent 2nd calls see res_pct > 0
+        # and are strictly refused / spilled over (preserves R1-11 anti-oversubscription).
+        is_single_flight_voucher_tail = (
+            ordinary_ok
+            and effective_used_max < credits_guard_pct
+            and r_eff > 0.01
+            and res_pct <= 0.0
+            and has_voucher_unlock
+            and raw_used_p >= MANUAL_REDEEM_MIN_USED_PCT
+        )
         if ordinary_ok and effective_used_max < credits_guard_pct and (r_eff + 1e-9) >= job_cost:
             tier = 1
             tier_label = "OPTIMAL_FREE"
+        elif is_single_flight_voucher_tail:
+            tier = 1
+            tier_label = "VOUCHER_TAIL_FINISH"
         elif ordinary_ok and effective_used_max < credits_guard_pct and r_eff > 0.01:
             tier = 2
             tier_label = "TIGHT_FREE_FINISH"
@@ -2165,6 +2243,8 @@ def score_accounts(
 
             if cold_defer:
                 reason = f"cold clock deferred while active windows expire; {reason}"
+            if p["tier_label"] == "VOUCHER_TAIL_FINISH":
+                reason += " [single-flight tail-finish]"
             if p["reserved_pct"] > 0.0:
                 reason += f" [reserved={p['reserved_pct']:.0f}%]"
         elif tier == 3:
@@ -3043,12 +3123,12 @@ def sync_configs(
 
 def _print_status_table(ranked: Sequence[ScoredAccount], job_size: str, now: float) -> None:
     print(f"Codex Multi-Account Quota & Voucher Optimizer  [job_size={job_size}, now={fmt_ts(now)}]")
-    print("-" * 116)
+    print("-" * 118)
     print(
         f"{'#':<2} {'Alias':<15} {'Email':<22} {'Used':>5} {'Rem':>5} "
-        f"{'NatReset':<11} {'Vch':>3} {'NextVchExp':<12} {'Credits':>9} {'Status':<17}"
+        f"{'NatReset':<11} {'Vch':>3} {'NextVchExp':<12} {'Credits':>9} {'Status':<19}"
     )
-    print("-" * 116)
+    print("-" * 118)
     for idx, s in enumerate(ranked, start=1):
         snap = s.snapshot
         avail = _available_vouchers(snap, now)
@@ -3059,9 +3139,9 @@ def _print_status_table(ranked: Sequence[ScoredAccount], job_size: str, now: flo
         marker = "*" if idx == 1 and s.tier < 4 else " "
         print(
             f"{idx}{marker} {snap.alias:<15} {(snap.email or '-'):<22} {used_s:>5} {rem_s:>5} "
-            f"{fmt_ts(snap.primary_resets_at):<11} {len(avail):>3} {v_exp:<12} {cred_s:>9} {s.tier_label:<17}"
+            f"{fmt_ts(snap.primary_resets_at):<11} {len(avail):>3} {v_exp:<12} {cred_s:>9} {s.tier_label:<19}"
         )
-    print("-" * 116)
+    print("-" * 118)
     if ranked and ranked[0].tier < 4:
         top = ranked[0]
         print(f"RECOMMENDED: {top.snapshot.alias} ({top.snapshot.email}) -> {top.reason}")
@@ -3098,8 +3178,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_pick.add_argument("--rescue-imminent-hours", type=float, default=120.0)
     p_pick.add_argument("--json", action="store_true", dest="as_json")
 
-    p_pp = sub.add_parser("pool-policy", help="Enable, disable, or inspect pool-wide auto-redeem policy for all unified WSL tasks")
-    p_pp.add_argument("action", choices=["enable", "disable", "status"])
+    p_pp = sub.add_parser("pool-policy", help="Enable, disable, inspect pool-wide auto-redeem policy, or clear a workspace override")
+    p_pp.add_argument("action", choices=["enable", "disable", "status", "clear-workspace"])
+    p_pp.add_argument("--workspace", default=None, help="Workspace path to clear when action=clear-workspace (defaults to cwd)")
     p_pp.add_argument("--rescue-hours", type=float, default=120.0, help="Auto-redeem earliest voucher expiring within N hours when account reaches 0%% free (default 120h = 5 days)")
     p_pp.add_argument("--min-used-pct", type=float, default=97.0, help="Minimum usedPercent before auto-redeem (default 97%% = 0%% free-guard remaining)")
     p_pp.add_argument("--min-candidate-reset-hours", type=float, default=36.0)
@@ -3139,6 +3220,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.action == "status":
             cur = get_pool_auto_redeem_policy(root)
             print(json.dumps({"ok": True, "pool_policy": cur}, indent=2, ensure_ascii=False))
+            return 0
+        if args.action == "clear-workspace":
+            res = clear_workspace_loop_context(args.workspace or os.getcwd(), accounts_root=root)
+            print(json.dumps(res, indent=2, ensure_ascii=False))
             return 0
         if args.action == "disable":
             res = set_pool_auto_redeem_policy(root, enabled=False)

@@ -359,7 +359,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     finally:
         if res_id:
             router.release_reservation(root, res_id)
-        if action == "routed" and alias and ((not parsed.is_ephemeral) or rc != 0):
+        if action == "routed" and alias and (
+            (not parsed.is_ephemeral)
+            or rc != 0
+            or router.is_cached_near_credits_guard(root, alias, threshold_pct=85.0)
+        ):
             router.invalidate_cache(root, alias)
 
 

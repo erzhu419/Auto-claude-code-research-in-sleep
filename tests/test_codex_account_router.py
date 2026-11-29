@@ -1445,3 +1445,165 @@ def test_quiet_window_stickiness_prevents_mid_burst_account_switch(
     assert best_failover is not None and best_failover.snapshot.alias == "a1"
     router.release_reservation(pool, rid_fo)
 
+
+def test_single_flight_voucher_tail_finish_and_e2e_me_then_gmail_sequence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Single-flight VOUCHER_TAIL_FINISH drains final 3%-14% cleanly without oversubscription,
+    unlocks expiring vouchers in-place mid-burst, and finishes stranded 8% peer after quiet window."""
+    pool = tmp_path / "pool"
+    _make_fake_pool(pool, ["me", "gmail", "zl"])
+    ws = tmp_path / "asumption_ws"
+    ws.mkdir()
+    router.set_pool_auto_redeem_policy(pool, enabled=True, rescue_imminent_voucher_hours=120.0)
+    monkeypatch.setenv("CODEX_ROUTER_QUIET_SWITCH_SEC", "180")
+    now_live = time.time()
+
+    # 1. Classification boundaries in score_accounts:
+    #    - gmail at 92% (8% rem < 15% heavy) WITH voucher -> Tier 1 VOUCHER_TAIL_FINISH when reserved == 0
+    #    - nat at 92% WITHOUT voucher -> stays Tier 2 TIGHT_FREE_FINISH (NOT promoted)
+    #    - sec_tight at primary=20%, secondary=92% WITH voucher -> stays Tier 2 (primary < 50% cannot redeem!)
+    snaps_cls = [
+        _snap("gmail", used_pct=92.0, resets_in_hours=130.0, voucher_exp_hours=[38.0, 62.0], base_time=now_live, home_root=str(pool)),
+        _snap("nat", used_pct=92.0, resets_in_hours=130.0, voucher_exp_hours=[], base_time=now_live, home_root=str(pool)),
+        _snap("sec_tight", used_pct=20.0, secondary_used_pct=92.0, secondary_resets_in_hours=3.0, resets_in_hours=130.0, voucher_exp_hours=[38.0], base_time=now_live, home_root=str(pool)),
+    ]
+    ranked_heavy = {r.snapshot.alias: r for r in router.score_accounts(snaps_cls, now=now_live, job_size="heavy")}
+    assert ranked_heavy["gmail"].tier == 1 and ranked_heavy["gmail"].tier_label == "VOUCHER_TAIL_FINISH"
+    assert ranked_heavy["nat"].tier == 2 and ranked_heavy["nat"].tier_label == "TIGHT_FREE_FINISH"
+    assert ranked_heavy["sec_tight"].tier == 2 and ranked_heavy["sec_tight"].tier_label == "TIGHT_FREE_FINISH"
+
+    # Once gmail has ANY live reservation (> 0), it must NOT be promoted (no concurrent oversubscription!)
+    ranked_conc = {
+        r.snapshot.alias: r
+        for r in router.score_accounts(snaps_cls, now=now_live, job_size="heavy", reserved_by_alias={"gmail": 0.02})
+    }
+    assert ranked_conc["gmail"].tier == 2 and ranked_conc["gmail"].tier_label == "TIGHT_FREE_FINISH"
+
+    # 2. E2E sequence: me in-burst hits 90% (10% rem < 15% heavy) -> stays sticky on me via VOUCHER_TAIL_FINISH!
+    #    Concurrent 2nd heavy call spills to gmail/zl without hijacking sticky active_account from in-flight me.
+    state: Dict[str, Any] = {
+        "me_used": 90.0,
+        "me_vouchers": [39.0, 63.0],
+        "gmail_used": 92.0,
+        "gmail_vouchers": [38.5, 62.5],
+        "redeemed": [],
+    }
+
+    def live_snaps() -> list[router.AccountSnapshot]:
+        return [
+            _snap("me", used_pct=state["me_used"], resets_in_hours=140.0, voucher_exp_hours=state["me_vouchers"], base_time=now_live, home_root=str(pool)),
+            _snap("gmail", used_pct=state["gmail_used"], resets_in_hours=130.0, voucher_exp_hours=state["gmail_vouchers"], base_time=now_live, home_root=str(pool)),
+            _snap("zl", used_pct=17.0, resets_in_hours=146.0, voucher_exp_hours=[65.0], base_time=now_live, home_root=str(pool)),
+        ]
+
+    monkeypatch.setattr(router, "_probe_all_with_generations", lambda root, **kw: (live_snaps(), {"me": 0, "gmail": 0, "zl": 0}))
+    monkeypatch.setattr(router, "probe_account", lambda alias, home, timeout=20.0: next(s for s in live_snaps() if s.alias == alias))
+
+    def fake_consume_rpc(home: Path, reqs: Any, timeout: float = 20.0):
+        alias = home.name
+        state["redeemed"].append(alias)
+        if alias == "me":
+            state["me_used"] = 0.0
+            state["me_vouchers"] = state["me_vouchers"][1:]
+        elif alias == "gmail":
+            state["gmail_used"] = 0.0
+            state["gmail_vouchers"] = state["gmail_vouchers"][1:]
+        return ({1: {"id": 1, "result": {}}, 2: {"id": 2, "result": {"outcome": "reset"}}}, "")
+
+    monkeypatch.setattr(router, "_app_server_rpc", fake_consume_rpc)
+
+    ctx = router.read_active_loop_context(accounts_root=pool, cwd=ws)
+    assert ctx is not None
+    policy = router.BackupAutoRedeemPolicy.from_dict(ctx["backup_auto_redeem"])
+    auth_epoch = int(ctx["auth_epoch"])
+
+    # Mark me active 5s ago (in-burst)
+    with router.pool_lock(pool):
+        router._touch_active_account_unlocked(pool, "me", now=now_live - 5.0)
+
+    # Call A (heavy, 15%): me is 90% (10% rem < 15%), MUST stay on me via single-flight tail-finish!
+    b1, _, ev1, rid1 = router.pick_with_backup_auto_redeem(
+        pool, job_size="heavy", reserve=True, backup_policy=policy,
+        expected_demand_windows=1.0, workspace_cwd=ws, expected_auth_epoch=auth_epoch,
+    )
+    assert b1 is not None and b1.snapshot.alias == "me" and b1.tier_label == "VOUCHER_TAIL_FINISH"
+    assert ev1 is None and rid1 is not None
+
+    # Concurrent Call B while Call A is in-flight on me: MUST NOT oversubscribe me, spills safely,
+    # AND must NOT hijack sticky active_account away from in-flight me!
+    b_spill, _, _, rid_spill = router.pick_with_backup_auto_redeem(
+        pool, job_size="heavy", reserve=True, backup_policy=policy,
+        expected_demand_windows=1.0, workspace_cwd=ws, expected_auth_epoch=auth_epoch,
+    )
+    assert b_spill is not None and b_spill.snapshot.alias != "me"
+    with router.pool_lock(pool):
+        assert router._read_active_account_unlocked(pool)["alias"] == "me"
+    router.release_reservation(pool, rid_spill)
+    router.release_reservation(pool, rid1)
+
+    # Call A pushed me to 98% -> Call C (still in-burst) auto-redeems me's 12-01 voucher and STAYS on me!
+    state["me_used"] = 98.0
+    b2, _, ev2, rid2 = router.pick_with_backup_auto_redeem(
+        pool, job_size="heavy", reserve=True, backup_policy=policy,
+        expected_demand_windows=1.0, workspace_cwd=ws, expected_auth_epoch=auth_epoch,
+    )
+    assert ev2 is not None and ev2["ok"] is True and ev2["alias"] == "me"
+    assert state["redeemed"] == ["me"]
+    assert b2 is not None and b2.snapshot.alias == "me" and b2.snapshot.primary_used_pct == 0.0
+    router.release_reservation(pool, rid2)
+
+    # Now me's burst finishes and enters quiet window (> 180s) -> router switches to gmail (92%, 8% rem, 12-01 voucher)!
+    with router.pool_lock(pool):
+        router._touch_active_account_unlocked(pool, "me", now=now_live - 240.0)
+    b3, _, ev3, rid3 = router.pick_with_backup_auto_redeem(
+        pool, job_size="heavy", reserve=True, backup_policy=policy,
+        expected_demand_windows=1.0, workspace_cwd=ws, expected_auth_epoch=auth_epoch,
+    )
+    assert ev3 is None
+    assert b3 is not None and b3.snapshot.alias == "gmail" and b3.tier_label == "VOUCHER_TAIL_FINISH"
+    router.release_reservation(pool, rid3)
+
+    # That call pushes gmail from 92% -> 98% -> next call auto-redeems gmail's 12-01 voucher in-place!
+    state["gmail_used"] = 98.0
+    b4, _, ev4, rid4 = router.pick_with_backup_auto_redeem(
+        pool, job_size="heavy", reserve=True, backup_policy=policy,
+        expected_demand_windows=1.0, workspace_cwd=ws, expected_auth_epoch=auth_epoch,
+    )
+    assert ev4 is not None and ev4["ok"] is True and ev4["alias"] == "gmail"
+    assert state["redeemed"] == ["me", "gmail"]
+    assert b4 is not None and b4.snapshot.alias == "gmail" and b4.snapshot.primary_used_pct == 0.0
+    router.release_reservation(pool, rid4)
+
+
+def test_clear_workspace_loop_context_and_tail_zone_cache_guard(tmp_path: Path):
+    """Clearing a revoked workspace restores pool-wide `*` inheritance, and tail-zone cache guard flags >=85%."""
+    pool = tmp_path / "pool"
+    _make_fake_pool(pool, ["a1"])
+    ws = tmp_path / "revoked_ws"
+    ws.mkdir()
+
+    router.set_pool_auto_redeem_policy(pool, enabled=True, rescue_imminent_voucher_hours=120.0)
+    router.revoke_loop_context(ws, accounts_root=pool, reason="stopped_by_user")
+    assert router.read_active_loop_context(accounts_root=pool, cwd=ws) is None
+
+    res = router.clear_workspace_loop_context(ws, accounts_root=pool)
+    assert res["ok"] is True and res["removed"] is True and res["previous_status"] == "stopped_by_user"
+    assert res["effective_scope"] == "pool_wide" and res["effective_authorized"] is True
+    ctx_after = router.read_active_loop_context(accounts_root=pool, cwd=ws)
+    assert ctx_after is not None and ctx_after["authorized"] is True and ctx_after["scope"] == "pool_wide"
+
+    # Tail-zone cache guard: <85% returns False (fast cache kept), >=85% or missing returns True (fresh probe)
+    with router.cache_lock(pool):
+        doc = router._load_cache_doc_unlocked(pool)
+        doc["entries"]["a1"] = _snap("a1", used_pct=56.0, resets_in_hours=120.0, home_root=str(pool)).to_dict()
+        router._atomic_write_json(router.get_state_dir(pool) / "quota_cache.json", doc)
+    assert router.is_cached_near_credits_guard(pool, "a1", threshold_pct=85.0) is False
+
+    with router.cache_lock(pool):
+        doc = router._load_cache_doc_unlocked(pool)
+        doc["entries"]["a1"] = _snap("a1", used_pct=92.0, resets_in_hours=120.0, home_root=str(pool)).to_dict()
+        router._atomic_write_json(router.get_state_dir(pool) / "quota_cache.json", doc)
+    assert router.is_cached_near_credits_guard(pool, "a1", threshold_pct=85.0) is True
+
+
