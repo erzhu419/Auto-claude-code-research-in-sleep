@@ -1,0 +1,177 @@
+---
+name: paper-writing-relay
+description: >-
+  Adaptive Neon-Hub paper writing, revision, and pre-submission polish workflow for Antigravity
+  (supports English LaTeX top journals/conferences, standard journals, and Chinese degree theses
+  in .docx/XeLaTeX). Combines original ARIS rigor (Claims-Evidence Matrix, Launch Mindset,
+  Acceptance Contract, zero-context claim/citation audits, Kill-Argument) with battle-tested
+  division of labor: Gemini Neon owns prose drafting, cross-section cohesion ("不拧巴/牵一发动全身"),
+  and misjudgment triage; Gemini Web Neon Max audits narrative/3-referee panel/de-AI/code-agent
+  scars and rendered PDF page-by-page visuals; Codex (read-only ONLY) verifies raw-ledger numbers,
+  DBLP/CrossRef 3-layer citations, and reproducibility packages; ChatGPT Web 6 Pro Max runs
+  optional Tier-S Kill-Argument / proof stress-tests. Seamlessly hands off from
+  research-relay-workflow upon code_stage_complete.
+---
+
+# Adaptive Paper Writing Relay (`paper-writing-relay`)
+
+> **Core Constitution — Prose vs. Truth Division of Labor (文理分离双轨铁律)**
+> 1. **Gemini Neon (Antigravity Main Brain)** is the SOLE author, narrative owner, and triage judge. **NEVER let Codex or GPT directly rewrite manuscript prose.**
+> 2. **Gemini Web `Neon` Max** (`<project>-paper-gemini` via `web-md-relay`) is the **Prose, Structure, Exemplar, De-AI & Rendered-PDF Visual Reviewer** (simulated top-venue 3-referee panel, multi-anchor alignment, AI/code-agent scar magnifying glass, page-by-page rendered PDF layout scan).
+> 3. **Codex Local (`read-only` ONLY)** (`gpt-6.2-sol` / `astra`, routed via isolated `~/.codex-accounts/*`) is the **Zero-Context Ground-Truth Auditor** — strictly restricted to raw-ledger numerical reconciliation, anonymous reproducibility package checks, formal proof checks, and 3-layer DBLP/arXiv/CrossRef citation verification. **Codex prose review is permanently DISABLED.**
+> 4. **ChatGPT Web `6 Pro` Max** (optional, Tier-S pre-submission gate only) runs hostile **Kill-Argument** (200-word strongest rejection paragraph) or deep theorem/proof audits. Neon ALWAYS triages its output to filter over-conservatism and code-unseen misjudgments.
+
+Load supporting protocols on demand (do NOT dump them blindly into context):
+- Venue tiers, page limits, LaTeX & `.docx` thesis rules: `references/venue-tiers-and-formats.md`
+- Launch Mindset, anti-拧巴 cohesion, terminology/symbol hygiene, & de-AI / code-agent-scar magnifying glass: `references/writing-craft-and-de-ai.md`
+- Gemini Web review / PDF visual scan prompts, Codex read-only truth & citation audit prompts, GPT-6 Pro Kill-Argument, & 3-channel figure workflow: `references/audit-and-figure-protocols.md`
+
+---
+
+## 0. Zero-Friction Startup & Smart Entry-Point Auto-Detection
+
+Users invoke this skill at ANY stage (right after `code_stage_complete` in `research-relay-workflow`, while GPUs are still queued, with an existing LaTeX draft, with an advisor-annotated `.docx`, or with reviewer reports). **NEVER interrogate the user with a multi-question wizard when workspace files already tell you the state.**
+
+### Step 0A — Silent Context Scan
+Before asking anything, inspect:
+1. `workflow/ROADMAP.md`, `workflow/loop_state_code.json`, `workflow/loop_state_paper.json`, and the latest `workflow/03_diagnosis/batch_*/` sign-off reports (e.g., `code_stage_complete` scope boundaries like "revised Option B").
+2. Existing manuscript assets: `paper/`, `*.tex`, `*.bib`, `*.docx`, compiled `*.pdf`, `figures/`, raw result ledgers (`results/`, `outputs/`, `docs/evidence/`, `*.json`, `*.csv`), and any reference/exemplar folders (`reference/`, `reference thesis/`, advisor-annotated `.docx`).
+3. Existing web bindings via `web_relay_status` (reuse `<project>-paper-gemini` if already bound; also note any bound `chatgpt` alias for optional Tier-S Kill-Argument).
+
+### Step 0B — Auto-Detect Entry Point & Ask ONLY Truly Missing Essentials
+Only if **target venue/tier** or **style/format anchors** cannot be inferred from chat/files, ask at most **1–2 crisp numbered questions** (e.g. venue tier + exemplar/house-style anchor). Otherwise announce the detected state in 1–2 lines and start immediately:
+
+| Detected Entry State | Immediate First Action |
+| :--- | :--- |
+| **`CODE_SIGNED_OFF`** — Code loop reached `code_stage_complete` (or final experiment ledgers exist), no manuscript yet | Ingest `workflow/ROADMAP.md` + final code sign-off scope boundaries + raw ledgers -> execute **Stage 1** (`PAPER_PLAN.md` + `PAPER_ACCEPTANCE_CONTRACT.md` + `TERMINOLOGY_AND_SYMBOLS.md`) -> proceed straight to **Stage 2–3**. |
+| **`EXPERIMENTS_RUNNING`** — User wants to start drafting while GPUs/jobs are still running | Build `PAPER_PLAN.md`, notation, theory/method, related work, and figure scripts using explicit `<!-- DATA_NEEDED: SLOT_ID — description -->` markers (ZERO fabricated numbers); fill slots when logs arrive. |
+| **`DRAFT_OR_PRE_SUBMISSION`** — Existing `.tex` or `.docx` draft ready for audit/upgrade | Run **Stage 4** (clean compile if LaTeX) -> jump straight into **Stage 5** (Dual-Track Audit: Gemini Web full-draft/PDF scan + Codex read-only numeric/citation truth audit) -> **Stage 6** Neon triage & cohesive fixes. |
+| **`ADVISOR_OR_WEB_FEEDBACK`** — User uploaded advisor-annotated `.docx`, Gemini/GPT review `.md`, or peer-review comments | Parse every comment -> upgrade advisor-approved section(s) to **Primary Anchor** -> triage every item (`TRUE_DEFECT` / `MISSING_EXPOSITION` / `REVIEWER_MISJUDGMENT` / `OVER_CONSERVATIVE_VETO`) -> execute **Stage 6** with full cross-chapter ripple updates ("牵一发动全身"). |
+| **`REBUTTAL_OR_RESUBMIT`** — Peer review response or venue transfer | Freeze structure/numbers via explicit edit whitelist (`forbid_new_numbers`, `forbid_bib_mutation` when required), draft grounded `RESPONSE_TO_REVIEWERS.md` + minimal cohesive manuscript edits. |
+
+### Step 0C — Configure `loop_controller.py` Silently for Paper Loop
+Persist loop configuration without blocking on wizards:
+```bash
+LOOP_CLI="/home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/mcp-servers/web-md-relay/loop_controller.py"
+wsl -d Ubuntu-22.04 -- python3 "$LOOP_CLI" configure "<wsl_project_root>" \
+  --loop-type paper \
+  --venue-tier <tier_s|tier_a|standard|thesis_cn> \
+  --manuscript-format <latex|docx|markdown> \
+  --target-venue "<e.g. Operations Research | JMLR | NeurIPS | IEEE TR-C | 中南大学博士学位论文>" \
+  --analysis-model Neon --analysis-effort xhigh \
+  --web-alias "<project>-paper-gemini" --web-model Neon --web-effort max \
+  [--anchor "<exemplar_or_house_style_or_advisor_chapter>" ...] \
+  [--enable-kill-argument] [--no-truth-audit] \
+  --max-rounds 8 --remind-after-rounds 4
+```
+> **Note**: In `paper` loop, `steps.codex_audit.enabled` stays `False` (Codex prose review is strictly disabled), while `steps.truth_audit` controls read-only local numeric/citation/repro verification.
+
+---
+
+## 1. Venue Tiers & Multi-Anchor Calibration (Read `references/venue-tiers-and-formats.md`)
+
+NEVER apply one rigid bar to every manuscript. Calibrate rigor, page/chapter budgets, and required audits to the active tier:
+
+| Tier | Representative Targets | Mandatory Audits Before Sign-Off | Default Bar & Focus |
+| :--- | :--- | :--- | :--- |
+| **`tier_s`** | OR, JMLR, NeurIPS, ICLR, ICML, SISC, Science/Nature family | Gemini Web 3-referee + De-AI + PDF visual scan; Codex read-only **full numeric ledger + 3-layer DBLP citation + anon repro/proof**; optional GPT-6 Pro **Kill-Argument** | Zero overclaim, zero seed/split mismatch, airtight novelty vs closest 2–3 arXiv/published works, full appendix proofs. |
+| **`tier_a`** | IEEE Trans (PAMI/ITS/TWC…), TR-C, TR-B, AAAI, ACL, CVPR | Gemini Web full review + De-AI + PDF visual scan; Codex read-only **numeric + citation** audit | Clear practical/methodological contribution, fair baselines, strict venue formatting (e.g. IEEE `\cite{}` + refs count toward page limit, non-anonymous). |
+| **`standard`** | General SCI / domain conferences / technical reports | Gemini Web 1–2 round polish + PDF visual scan; lightweight Codex numeric/citation spot-check | Scientifically clean, readable, properly formatted; **do NOT stall publication with NeurIPS-Oral pedantry**. |
+| **`thesis_cn`** | Chinese PhD / Master's Dissertation (`.docx` or XeLaTeX) | Gemini Web multi-anchor alignment + **Strict AIGC / De-Code-Agent Magnifying Glass** + rendered PDF page-by-page scan; Codex read-only **cross-chapter data/symbol/citation** check | Multi-chapter logical progression ("方法越复杂效果越应环环相扣"), Wikipedia/domain Chinese terminology, zero AI/agent scars, advisor-chapter anchor alignment. |
+
+### Three-Layer Style & Quality Anchors (Writer-Side ONLY — Never Leak Exemplar Prose)
+Support up to three explicit anchors in `loop_state_paper.json` (`--anchor`):
+1. **Exemplar Anchor (范文锚点)**: Top published paper or model dissertation (e.g. `马金洺.pdf`) for structural proportions, section cadence, figure density, and slimming. (Can also run ARIS's `tools/extract_paper_style.py` for structural profile.)
+2. **House-Style Anchor (个人历史论文习惯锚点)**: User's prior accepted paper (e.g. `RE-SAC/paper/paper.tex`) for recurring personal conventions (funding acknowledgment wording, author surname-first ordering, no bold/italic in body prose except math symbols, sentence-case headings, citation/map styling).
+3. **Advisor Anchor (导师批注锚点)**: Once an advisor annotates and approves a chapter (e.g. Chapter 1), promote it to the **highest-priority style & granularity anchor** and re-align remaining chapters to match it.
+
+---
+
+## 2. End-to-End Writing & Revision Pipeline
+
+### Stage 1: Narrative Blueprint, Acceptance Contract & Terminology Lock
+Before writing substantial prose (skip only if revising an already-frozen draft):
+1. **Distill Truth Boundaries**: Extract exact verified results, scope qualifiers (e.g. "revised Option B", forward-only fixes that do not retroactively alter legacy experiments), and negative-result attributions (theoretical limitation vs engineering artifact).
+2. **Write `paper/PAPER_PLAN.md`**:
+   - **One-Sentence Contribution Test**: If the core contribution cannot be stated in one falsifiable sentence, align framing with the user before drafting.
+   - **Claims-Evidence Matrix**: Every headline claim maps to exact raw result files/tables/theorems; every experiment has an explicit argumentative duty.
+   - **Section & Page Budget** calibrated to venue tier and anchors.
+   - **Figure & Table Plan**: Categorized into `data_plot` / `architecture_vector` / `concept_intuition` / `comparison_table`.
+   - **Gap Inventory**: Missing experiments/numbers recorded explicitly — NEVER fabricate; use `<!-- DATA_NEEDED: GAP_ID — description -->` in drafts until real data arrives.
+3. **Write Lightweight `paper/PAPER_ACCEPTANCE_CONTRACT.md`** (10–15 checkable yes/no assertions — NO bloated SHA-hashing bureaucracy): every headline number traces to a raw file, required scope qualifiers appear in Abstract/Intro, page limit & anonymization rules hold, every figure is legible at print scale.
+4. **Initialize `paper/TERMINOLOGY_AND_SYMBOLS.md`**: Canonical mapping of every concept (one English term -> one Chinese term; aligned with Wikipedia/domain convention, e.g. `contraction mapping` -> `压缩映射`, never mixing `简易仿真/快速仿真/自建仿真`) and every math symbol (domain, meaning, first-defined section).
+
+### Stage 2: Three-Channel Figure & Table Generation (Read `references/audit-and-figure-protocols.md`)
+1. **Channel A — Data Plots & Tables (100% Grounded)**: Always generate from raw experiment logs / frozen ledgers via standalone reproducible Python scripts (`figures/gen_fig*.py`). Verify every plotted number against raw files; inspect rendered outputs for clipped labels, tiny fonts, or legend overlap BEFORE inserting.
+2. **Channel B — Architecture / Pipeline / Workflow Diagrams**: Keep clean, concise, and non-redundant (if pseudocode already details exact steps, keep the diagram high-level or drop redundant boxes; remove cluttered fills/colors when advisor or journal style prefers minimalist vector graphics). Prefer deterministic **SVG/PDF (`figure-spec` JSON→SVG or clean TikZ/matplotlib vector)** over noisy raster drawings.
+3. **Channel C — Concept / Intuition Figures (Optional A/B Dual-Prompt)**: When an intuition figure or visual abstract would elevate the paper, draft two contrasting prompts (one context-deep from Neon, one clean visual-metaphor from an alternate perspective), render via Antigravity `image-generator` (or `gpt-image-2` if configured), and let the user pick per figure.
+
+### Stage 3: Neon Section-by-Section Drafting & Cohesive Assembly (Read `references/writing-craft-and-de-ai.md`)
+Neon writes and edits ALL manuscript prose directly (chunked cleanly by section to avoid 2-hour stalled subagent runs):
+- **Launch Mindset**: Lead with the strongest supported contribution; organize as one coherent technical story (What / Why / So What), NOT a chronological progress report ("we first tried A, then B"). Keep unfavorable numbers honestly in tables and explain tradeoffs only where evidence supports it.
+- **No Defensive Audit Prose**: Keep claim-defining scope/assumptions concise at point of use; consolidate broader limitations in Limitations. Never leak prompt instructions, script filenames (`v75`, `run_all.py`), hash/ledger jargon, or defensive disclaimers into manuscript text.
+- **Anti-拧巴 & Cross-Section Ripple Rule ("牵一发动全身")**: Whenever a section moves, a claim narrows, or a symbol changes, immediately synchronize Abstract, Introduction bullets, transitions, captions, `TERMINOLOGY_AND_SYMBOLS.md`, Conclusion, and Appendix so the whole manuscript reads seamlessly.
+- **Theory / Lean Grounding**: If standalone full proofs or Lean 4 formalizations exist, expand theorem statements, proof sketches, counterexamples, and full appendix proofs faithfully (never leave "proof omitted" placeholders when full proofs exist; audit exact restatement consistency between main body and appendix).
+- **Verified Bibliography Only**: Populate `references.bib` using real DBLP / CrossRef / arXiv metadata (`curl` lookup). Filter uncited entries; mark unverified entries `% [VERIFY]` — NEVER invent BibTeX fields.
+
+### Stage 4: Clean Compilation / Formatting Export (Anti-Stall Guard)
+- **LaTeX (`pdflatex` / `xelatex` via `latexmk`)**: Compile cleanly (`0` undefined refs/citations, check page budget vs venue limit, fix main-body overfull hboxes). Preserve per-round snapshots (`main_round0.pdf`, `main_round1.pdf`, ...).
+- **Word (`.docx`)**: Always keep clean section `.md` sources alongside `.docx` builds so edits are diffable and fast; update TOC/figure/table numbering cleanly; **NEVER let a slow LibreOffice/Word PDF conversion hang for >5 minutes** — if local export stalls, save the clean `.docx` + `.md` and ask the user to export PDF locally if needed.
+
+### Stage 5: Dual-Track Review Loop (True `while`-Loop via `loop_controller.py`)
+Open each review round via:
+```bash
+wsl -d Ubuntu-22.04 -- python3 "$LOOP_CLI" next-round "<wsl_project_root>" --loop-type paper --slug "<slug>"
+```
+Execute the two tracks according to the round's dominant risk and venue tier (do NOT blindly run heavy checks on tiny typo edits):
+
+#### Track A — Prose, Structure, Exemplar, De-AI & PDF Visual Review (`Gemini Web Neon Max`)
+- **Thread Binding**: Reuse `<project>-paper-gemini` (or create via `relay_cli.py new-thread --site gemini --project "<workspace>" --task-type paper --model "Neon" --effort max`).
+- **Fresh-Eye / Bias Discipline**: Do NOT coach the reviewer with "we fixed everything, please give 9/10". Provide the actual current manuscript (`.tex`/`.md` bundle and/or **rendered `.pdf`**) + target venue standard + any reference anchors, and ask for an honest, adversarial evaluation.
+- **Four Specialized Gemini Web Modes** (pick what fits the current round):
+  1. **Top-Venue 3-Referee Panel** (`tier_s` / `tier_a`): Simulate 3 senior domain referees + Area Chair / AE; flag fatal novelty, framing, logic, or missing-baseline issues.
+  2. **Exemplar & Advisor-Anchor Alignment** (`thesis_cn` / multi-anchor): Compare structure, depth, length, and tone against benchmark theses/papers + advisor-annotated chapter.
+  3. **De-AI & Code-Agent-Scar Magnifying Glass** (mandatory before submission / defense): Line-by-line hunt for defensive disclaimers, code/script leakage, AI clichés, Chinese/English bracket mixing (`【】`/`「」`), synonym drift, and awkward transitions.
+  4. **Rendered PDF Page-by-Page Visual Scan** (mandatory on final compiled PDF): Inspect actual rendered pages for broken layouts, tiny figure text, excessive box whitespace, missing CJK glyphs, English leftovers in Chinese figures, and orphan headers.
+- **Zero-Turn-Burn Wait**: After `web_relay_send` returns `job_id`, launch ONE background `run_command` (`WaitMsBeforeAsync=5000`, `NotificationTimeoutSeconds=1850`) and END THE TURN:
+  ```bash
+  wsl -d Ubuntu-22.04 -- python3 /home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/mcp-servers/web-md-relay/relay_cli.py poll <job_id> --wait --exit-on-human
+  ```
+  Save full reply (`03_web_review.md`) and auto-download/extract all attachments.
+
+#### Track B — Zero-Context Ground-Truth & Adversarial Soundness Audit (`Codex Read-Only` + Optional `GPT-6 Pro Web`)
+Run on first complete draft, after major numerical/structural changes, and mandatorily before final sign-off (`tier_s` / `tier_a` / `thesis_cn` data chapters):
+1. **Codex Local (`read-only` ONLY, NEVER `workspace-write`)** via `loop_controller.py run-codex --loop-type paper` (or `codex` MCP with `sandbox="read-only"`):
+   - **Zero-Context Claim-to-Evidence Audit**: Pass ONLY manuscript files + raw result JSON/CSV/logs (NO executor summaries, NO `PAPER_PLAN.md`). Verify every number, delta, seed count, CI, pairing seed, and caption matches raw evidence verbatim.
+   - **3-Layer Citation Authenticity Audit**: For every cited entry, verify via web/DBLP/arXiv/CrossRef: (1) Existence, (2) Canonical metadata (authors/title/year/venue), (3) **Context appropriateness** (cited work actually supports the sentence's claim). Output `KEEP / FIX / REPLACE / REMOVE`.
+   - **Reproducibility & Proof Audit** (when code/anonymous package/theorems/Lean exist): Verify anonymous scripts reproduce headline claims and theorems/appendix proofs have no circular assumptions or missing hypotheses.
+2. **Optional ChatGPT Web `6 Pro` Max — Kill-Argument & Deep Theory Gate** (`tier_s` pre-submission only, reusing existing project `chatgpt` thread or fresh thread):
+   - First push scoped commit (`auto_push`) if referencing code/repro repo; ask `6 Pro` to write the **single strongest 200-word rejection paragraph** a hostile Area Chair would write, plus any deep mathematical/methodological killer flaws.
+
+### Stage 6: Neon Triage, Anti-拧巴 Revision & Convergence Recording
+1. **Mandatory Triage (`04_revision_log.md`)**: NEVER blindly apply every critique. Cross-check every Gemini Web / Codex / GPT-6 Pro finding against local code, raw data, and `workflow/ROADMAP.md`, classifying each into:
+   - `TRUE_DEFECT` (real data/citation/logic/layout bug -> **MUST FIX**);
+   - `MISSING_EXPOSITION` (valid result already exists in code/logs, manuscript failed to state it clearly -> **CLARIFY**);
+   - `REVIEWER_MISJUDGMENT` (web reviewer missed code/raw file -> **REJECT WITH EVIDENCE**, optionally add 1 concise clarifying phrase if a real referee could also misread);
+   - `OVER_CONSERVATIVE_VETO` (conflicts with target venue bar or breaks narrative cohesion -> **OVERRULE WITH RATIONALE**).
+2. **Apply Cohesive Edits (Neon Direct)**: Fix all accepted items while explicitly running the **Anti-拧巴 & Cross-Section Ripple Check** (`references/writing-craft-and-de-ai.md`). For `REPLACE` / `REMOVE` citation verdicts that change substantive claims, confirm with the user if ambiguous.
+3. **Record Round & Check Convergence**:
+   ```bash
+   wsl -d Ubuntu-22.04 -- python3 "$LOOP_CLI" record-round "<wsl_project_root>" \
+     --loop-type paper --verdict <verdict> --p0-count <N> --p1-count <M> \
+     [--resolved-id <id> ...] [--open-issues-json '<json>'] \
+     --disagreement <aligned|minor|ping_pong> [--goal-achieved | --not-goal-achieved] \
+     [--tier1-verdict <truth_verdict>] [--tier2-verdict <web_verdict>] \
+     [--summary "<concise round closure>"]
+   ```
+4. **Anti-Polite-Stop Rule**: While `should_continue == true` and no genuine human gate triggered (`strategic_fork`, `ping_pong`, `remind_after_rounds > 4`, `waiting_human`, missing real experiments, or final submission sign-off), immediately compile and launch the next audit/polish round without stopping to ask "Shall I continue?".
+5. **Final Submission / Defense Delivery**: Once both tracks converge (`P0=0`, truth audit clean, de-AI magnifying glass clean, rendered PDF visual scan clean), output a crisp deliverable summary listing final PDF/LaTeX/`.docx`, round-by-round PDF snapshots, verified citation/claim status, and any remaining manual submission steps.
+
+---
+
+## 3. Hard Guardrails (Never Violate)
+1. **Never fabricate** numbers, citations, p-values, baselines, or theorem proofs — emit `<!-- DATA_NEEDED: ... -->` or `% [VERIFY]` instead.
+2. **Never let Codex edit prose** — Codex in paper mode is strictly `read-only` truth/citation/repro verification.
+3. **Never leak** `--anchor` / exemplar prose into manuscript text or into independent reviewers.
+4. **Never patch blindly into a "拧巴" Frankenstein** — protect global narrative flow and chapter-to-chapter logical progression above local reviewer appeasement.
+5. **Never block on heavy hashing or hanging exports** — keep runs fast, incremental, and resumable (`loop_state_paper.json` + per-round `04_revision_log.md`).

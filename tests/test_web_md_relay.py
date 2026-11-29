@@ -1587,10 +1587,130 @@ def test_auto_nav_never_hijacks_permanent_conversation_binding(
     assert hub.bindings["new-proj"]["thread_url"] == kg_url
 
 
+def test_paper_loop_dual_track_config_and_read_only_truth_audit_guard(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify Paper Loop dual-track configuration, prompt injection, and strict read-only Codex truth-audit guard."""
+    import loop_controller
+
+    proj = tmp_path / "thesis_proj"
+    proj.mkdir()
+
+    # 1. Configure dual-track paper loop (thesis_cn + docx + kill_argument + anchors)
+    assert (
+        loop_controller.main(
+            [
+                "configure",
+                str(proj),
+                "--loop-type",
+                "paper",
+                "--venue-tier",
+                "thesis_cn",
+                "--manuscript-format",
+                "docx",
+                "--target-venue",
+                "中南大学博士学位论文",
+                "--anchor",
+                "/docs/马金洺.pdf",
+                "--anchor",
+                "/docs/导师批注_第1章.docx",
+                "--enable-kill-argument",
+                "--kill-argument-alias",
+                "thesis-kill-gpt",
+                "--max-rounds",
+                "4",
+            ]
+        )
+        == 0
+    )
+    cfg = json.loads(capsys.readouterr().out)["state"]
+    assert cfg["venue_tier"] == "thesis_cn"
+    assert cfg["manuscript_format"] == "docx"
+    # Codex prose review MUST stay strictly disabled
+    assert cfg["steps"]["codex_audit"]["enabled"] is False
+    # Zero-context read-only truth audit is enabled and strictly read-only
+    assert cfg["steps"]["truth_audit"]["enabled"] is True
+    assert cfg["steps"]["truth_audit"]["sandbox"] == "read-only"
+    assert cfg["steps"]["truth_audit"]["forbid_prose_edits"] is True
+    assert cfg["steps"]["kill_argument_web"]["enabled"] is True
+    assert cfg["steps"]["kill_argument_web"]["alias"] == "thesis-kill-gpt"
+    assert len(cfg["reference_anchors"]) == 2
+
+    # 2. next-round prompt pack surfaces dual-track division, anti-拧巴, De-AI, and PDF visual scan
+    assert loop_controller.main(["next-round", str(proj), "--loop-type", "paper", "--slug", "ch1_anchor"]) == 0
+    nr = json.loads(capsys.readouterr().out)
+    ptxt = Path(nr["prompt_injection_md"]).read_text(encoding="utf-8")
+    assert "venue_tier=thesis_cn" in ptxt
+    assert "format=docx" in ptxt
+    assert "DISABLED" in ptxt
+    assert "ENABLED (read-only numeric/citation/repro only)" in ptxt
+    assert "牵一发动全身" in ptxt
+    assert "TRUE_DEFECT" in ptxt
+
+    # 3. Hard guard: run-codex --loop-type paper MUST refuse workspace-write!
+    rc_write = loop_controller.main(
+        [
+            "run-codex",
+            str(proj),
+            "--loop-type",
+            "paper",
+            "--sandbox",
+            "workspace-write",
+            "--prompt",
+            "check numbers",
+        ]
+    )
+    err_write = capsys.readouterr().err
+    assert rc_write == 1
+    assert "strictly read-only" in err_write
+
+    # 4. --no-truth-audit disables truth_audit and causes run-codex --loop-type paper to fail closed
+    assert (
+        loop_controller.main(
+            [
+                "configure",
+                str(proj),
+                "--loop-type",
+                "paper",
+                "--no-truth-audit",
+            ]
+        )
+        == 0
+    )
+    cfg2 = json.loads(capsys.readouterr().out)["state"]
+    assert cfg2["steps"]["truth_audit"]["enabled"] is False
+    rc_dis = loop_controller.main(
+        [
+            "run-codex",
+            str(proj),
+            "--loop-type",
+            "paper",
+            "--prompt",
+            "check numbers",
+        ]
+    )
+    err_dis = capsys.readouterr().err
+    assert rc_dis == 1
+    assert "truth_audit is disabled" in err_dis
 
 
-
-
-
-
+def test_paper_writing_relay_skill_assets_present_and_well_formed() -> None:
+    """Verify paper-writing-relay skill and its 3 modular references exist and preserve core invariants."""
+    repo_root = Path(__file__).resolve().parents[1]
+    skill_dir = repo_root / "skills" / "paper-writing-relay"
+    skill_md = skill_dir / "SKILL.md"
+    assert skill_md.is_file()
+    text = skill_md.read_text(encoding="utf-8")
+    assert "name: paper-writing-relay" in text
+    assert "read-only" in text
+    assert "牵一发动全身" in text
+    assert "DATA_NEEDED" in text
+    for ref_name in (
+        "writing-craft-and-de-ai.md",
+        "venue-tiers-and-formats.md",
+        "audit-and-figure-protocols.md",
+    ):
+        ref_path = skill_dir / "references" / ref_name
+        assert ref_path.is_file(), f"missing reference: {ref_path}"
+        assert ref_path.stat().st_size > 1000
 

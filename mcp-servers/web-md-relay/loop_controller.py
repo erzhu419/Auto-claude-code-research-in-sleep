@@ -126,6 +126,8 @@ CODE_LOOP_DEFAULTS: dict[str, Any] = {
 
 PAPER_LOOP_DEFAULTS: dict[str, Any] = {
     "loop_type": "paper",
+    "venue_tier": "tier_s",  # tier_s | tier_a | standard | thesis_cn
+    "manuscript_format": "latex",  # latex | docx | markdown
     "steps": {
         "draft_and_revise": {"channel": "antigravity", "model": "Neon", "effort": "xhigh", "enabled": True},
         "codex_audit": {
@@ -134,6 +136,31 @@ PAPER_LOOP_DEFAULTS: dict[str, Any] = {
             "effort": None,
             "sandbox": "read-only",
             "enabled": False,
+            "note": "Prose and manuscript style review by Codex is strictly DISABLED.",
+        },
+        "truth_audit": {
+            "channel": "codex",
+            "model": "gpt-6.2-sol",
+            "effort": "xhigh",
+            "sandbox": "read-only",
+            "scope": "zero_context_numeric_citation_repro_only",
+            "forbid_prose_edits": True,
+            "enabled": True,
+            "account_routing": {
+                "enabled": True,
+                "mode": "auto",  # auto | pinned | off
+                "pinned_alias": None,
+                "voucher_mode": "manual_with_backup_auto_redeem",
+                "backup_auto_redeem": {
+                    "enabled": True,
+                    "min_all_natural_reset_hours": 24.0,
+                    "min_candidate_natural_reset_hours": 36.0,
+                    "min_expected_demand_windows": 0.25,
+                    "min_used_pct_for_redeem": 97.0,
+                    "rescue_imminent_voucher_hours": 120.0,
+                    "cooldown_hours": 6.0,
+                },
+            },
         },
         "web_review": {
             "channel": "web_relay",
@@ -146,6 +173,17 @@ PAPER_LOOP_DEFAULTS: dict[str, Any] = {
             "auto_rollover": True,
             "enabled": True,
         },
+        "kill_argument_web": {
+            "channel": "web_relay",
+            "relay_mode": "auto_relay",
+            "provider": "chatgpt_web",
+            "alias": None,
+            "expected_model": "6 Pro",
+            "expected_effort": "max",
+            "download_attachments": True,
+            "auto_rollover": True,
+            "enabled": False,
+        },
         "self_polish": {
             "channel": "antigravity",
             "model": "Neon",
@@ -153,6 +191,7 @@ PAPER_LOOP_DEFAULTS: dict[str, Any] = {
             "check_ai_tone": True,
             "check_symbols_and_terms": True,
             "check_references": True,
+            "check_rendered_pdf_visuals": True,
             "enabled": True,
         },
     },
@@ -176,13 +215,18 @@ PAPER_LOOP_DEFAULTS: dict[str, Any] = {
     "target_venue": "",
     "principles": {
         "no_codex_review": True,
+        "codex_read_only_truth_audit": True,
+        "anti_ningba_cohesion": True,
+        "rendered_pdf_visual_scan": True,
         "roadmap_anchor": "workflow/ROADMAP.md",
         "preserve_human_academic_tone": True,
         "note": (
-            "Never send manuscript prose/figures to Codex; interact with Gemini Web (Neon max effort) "
-            "for external review. Cross-check reviewer critiques against primary local data/code so "
-            "reviewer misunderstandings never erase valid results. Keep narrative cohesive and free of "
-            "AI/code-agent artifacts."
+            "Prose vs. Truth division of labor: Antigravity Neon owns all prose edits, cross-section "
+            "cohesion ('不拧巴/牵一发动全身'), and misjudgment triage; Gemini Web (Neon max) audits "
+            "narrative, 3-referee panel, de-AI/code-agent scars, and rendered PDF page visuals; "
+            "Codex (read-only ONLY, never prose edits) audits raw-ledger numbers, 3-layer DBLP "
+            "citations, and reproducibility packages; ChatGPT Web 6 Pro Max runs optional Tier-S "
+            "Kill-Argument stress-tests."
         ),
     },
 }
@@ -253,13 +297,15 @@ def merge_codex_routing_state(
     root: Path,
     routing_result: dict[str, Any],
     *,
+    loop_type: str = "code",
     expected_round: int | None = None,
     expected_loop_id: str | None = None,
     expected_state_version: int | None = None,
 ) -> dict[str, Any]:
-    """CAS-guarded merge of routing metadata into loop_state_code.json without reviving terminal/reset loops (R1-15)."""
-    with loop_state_lock(root, "code"):
-        latest = load_state(root, "code")
+    """CAS-guarded merge of routing metadata into loop_state_<type>.json without reviving terminal/reset loops (R1-15)."""
+    lt = "paper" if loop_type == "paper" else "code"
+    with loop_state_lock(root, lt):
+        latest = load_state(root, lt)
         if not latest:
             return {}
         if latest.get("status") in TERMINAL_OR_PAUSED_STATUSES:
@@ -417,9 +463,16 @@ def estimate_remaining_loop_demand(
     return round(rem_rounds * per_round_cost * 1.5, 3)
 
 
+def _codex_step_for_state(st: dict[str, Any]) -> dict[str, Any]:
+    steps = st.get("steps") or {}
+    if st.get("loop_type") == "paper":
+        return steps.get("truth_audit") or {}
+    return steps.get("codex_audit") or {}
+
+
 def _codex_job_size_for_state(st: dict[str, Any]) -> str:
-    codex_step = (st.get("steps") or {}).get("codex_audit") or {}
-    effort = str(codex_step.get("effort") or "ultra").lower()
+    codex_step = _codex_step_for_state(st)
+    effort = str(codex_step.get("effort") or ("xhigh" if st.get("loop_type") == "paper" else "ultra")).lower()
     return acct_router.effort_to_job_size(effort)
 
 
@@ -429,16 +482,19 @@ def sync_active_loop_router_context(
     upcoming_round: int | None = None,
     accounts_root: Path | None = None,
     before_publish_hook: Callable[[], None] | None = None,
+    allow_paper_truth_audit: bool = False,
 ) -> dict[str, Any]:
     """Publish or revoke workspace-scoped authorization in loop_contexts.json with version guard (R1-03, R1-17)."""
-    codex_step = (st.get("steps") or {}).get("codex_audit") or {}
+    lt = st.get("loop_type")
+    codex_step = _codex_step_for_state(st)
     routing_cfg = codex_step.get("account_routing") or {}
     proj_root = st.get("wsl_project_root") or ""
     root = accounts_root or acct_router.get_accounts_root()
 
+    loop_eligible = (lt == "code") or (allow_paper_truth_audit and lt == "paper")
     routing_enabled = (
-        st.get("loop_type") == "code"
-        and bool(codex_step.get("enabled", True))
+        loop_eligible
+        and bool(codex_step.get("enabled", lt == "code"))
         and bool(routing_cfg.get("enabled", True))
         and routing_cfg.get("mode", "auto") != "off"
     )
@@ -452,7 +508,7 @@ def sync_active_loop_router_context(
         "state_version": state_ver,
         "project_name": st.get("project_name"),
         "wsl_project_root": proj_root,
-        "loop_type": st.get("loop_type"),
+        "loop_type": lt,
         "status": status if routing_enabled else "disabled",
         "current_round": upcoming_round if upcoming_round is not None else st.get("current_round", 0),
         "max_rounds": int((st.get("termination") or {}).get("max_rounds") or 8),
@@ -497,21 +553,33 @@ def resolve_loop_codex_routing(
     skip_probe: bool = False,
     reserve: bool = False,
     accounts_root: Path | None = None,
+    allow_paper_truth_audit: bool = False,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Select optimal Codex account for Code Loop with guarded backup auto-redeem & optional reservation."""
-    if st.get("loop_type") != "code":
+    """Select optimal Codex account for Code Loop (or explicit read-only Paper Truth Audit) with guarded auto-redeem."""
+    lt = st.get("loop_type")
+    if lt != "code" and not (allow_paper_truth_audit and lt == "paper"):
         return None, None
-    codex_step = (st.get("steps") or {}).get("codex_audit") or {}
-    if not codex_step.get("enabled", True):
+    codex_step = _codex_step_for_state(st)
+    if not codex_step.get("enabled", lt == "code"):
         return None, None
     routing_cfg = codex_step.get("account_routing") or {}
     if not routing_cfg.get("enabled", True) or routing_cfg.get("mode") == "off":
-        sync_active_loop_router_context(st, upcoming_round=upcoming_round, accounts_root=accounts_root)
+        sync_active_loop_router_context(
+            st,
+            upcoming_round=upcoming_round,
+            accounts_root=accounts_root,
+            allow_paper_truth_audit=allow_paper_truth_audit,
+        )
         return None, None
     if os.environ.get("CODEX_ROUTER_DISABLED", "").strip().lower() in ("1", "true", "yes"):
         return None, None
 
-    ctx = sync_active_loop_router_context(st, upcoming_round=upcoming_round, accounts_root=accounts_root)
+    ctx = sync_active_loop_router_context(
+        st,
+        upcoming_round=upcoming_round,
+        accounts_root=accounts_root,
+        allow_paper_truth_audit=allow_paper_truth_audit,
+    )
     if skip_probe:
         return {"skipped": True, "loop_context": ctx}, None
 
@@ -650,13 +718,21 @@ def build_round_prompt_injection(
     else:
         anchors = st.get("reference_anchors") or []
         venue = st.get("target_venue") or "(unspecified target venue / degree thesis)"
+        venue_tier = st.get("venue_tier") or "tier_s"
+        ms_fmt = st.get("manuscript_format") or "latex"
+        truth_step = (st.get("steps") or {}).get("truth_audit") or {}
+        truth_enabled = bool(truth_step.get("enabled", True))
+        kill_step = (st.get("steps") or {}).get("kill_argument_web") or {}
+        kill_enabled = bool(kill_step.get("enabled", False))
         lines.extend([
-            "## 1. Paper-Loop Constraints",
-            f"- **Target Venue / Standard**: {venue}",
-            "- **Codex Review**: **DISABLED** (manuscript review routes strictly to Gemini Web Neon Max / Antigravity Neon, never Codex).",
+            "## 1. Paper-Loop Constraints & Prose-vs-Truth Division of Labor",
+            f"- **Target Venue / Standard**: {venue} (`venue_tier={venue_tier}`, `format={ms_fmt}`)",
+            "- **Codex Prose/Style Review**: **DISABLED** (manuscript prose & layout review route strictly to Gemini Web Neon Max / Antigravity Neon; Codex MUST NEVER edit prose).",
+            f"- **Zero-Context Read-Only Truth Audit (Codex)**: `{'ENABLED (read-only numeric/citation/repro only)' if truth_enabled else 'DISABLED'}`",
+            f"- **Kill-Argument Adversarial Gate (ChatGPT 6 Pro Web)**: `{'ENABLED' if kill_enabled else 'ON-DEMAND (tier_s pre-submission)'}`",
         ])
         if anchors:
-            lines.append("- **Reference Anchors (style, structure & rigor benchmark)**:")
+            lines.append("- **Reference Anchors (exemplar / house-style / advisor-approved benchmark)**:")
             for a in anchors:
                 lines.append(f"  - `{a}`")
         lines.extend([
@@ -665,7 +741,7 @@ def build_round_prompt_injection(
         ])
         if prev_issues:
             lines.append(
-                "Verify item-by-item whether every previous review issue has been cleanly resolved WITHOUT introducing new typos, broken cross-references, or style inconsistency:"
+                "Verify item-by-item whether every previous review issue has been cleanly resolved WITHOUT introducing new typos, broken cross-references, or '拧巴' narrative seams:"
             )
             lines.append("")
             for idx, item in enumerate(prev_issues, 1):
@@ -673,16 +749,16 @@ def build_round_prompt_injection(
                 sev = item.get("severity") or "P0"
                 lines.append(f"- **[{iid} | {sev}]** {item.get('summary', '')}")
         else:
-            lines.append("First review round in this paper loop. Perform a comprehensive top-venue / thesis-defense audit against `workflow/ROADMAP.md` and reference anchors.")
+            lines.append("First review round in this paper loop. Perform a comprehensive venue-calibrated audit against `workflow/ROADMAP.md` and reference anchors.")
 
         lines.extend([
             "",
-            "## 3. Standard Paper-Loop Review Checklist (Gemini Web Neon Max)",
-            "1. **Substantive Logic & Claims**: Are all claims strictly supported by verified tables/figures and aligned with `workflow/ROADMAP.md`?",
-            "2. **Cross-Section Consistency**: Verify symbols, terminology (domain/Wikipedia conventions), figure-text numbers, and cross-chapter cohesion ('牵一发动全身').",
-            "3. **Human Academic Tone (Anti-AI-Artifact Check)**: Flag code-agent phrasing, templated transitions, formatting/layout defects, or figure readability issues.",
-            "4. **References & Grounding**: Flag suspect citations or broken cross-references.",
-            "5. **Dual-Model Convergence Declaration**: Explicitly state at the end of your reply:",
+            "## 3. Standard Paper-Loop Review Checklist (Gemini Web Neon Max + Read-Only Truth Audit)",
+            "1. **Substantive Logic & Claims**: Are all claims strictly supported by verified raw tables/figures and aligned with `workflow/ROADMAP.md` (no overclaim, no missing baseline)?",
+            "2. **Anti-拧巴 & Cross-Section Cohesion ('牵一发动全身')**: Verify chapter progression, unified terminology (Wikipedia/domain conventions), symbol hygiene (zero full/half-width mix), and synchronized Abstract/Intro/Conclusion/Appendix updates.",
+            "3. **De-AI & Code-Agent-Scar Magnifying Glass**: Flag defensive audit/disclaimer prose, leaked script/version/hash artifacts, AI clichés, and non-academic brackets (`【】`/`「」`).",
+            "4. **Rendered PDF Visual Scan & 3-Layer Citations**: Inspect compiled PDF pages for font/whitespace/layout/glyph defects; verify every citation exists, has canonical DBLP/CrossRef metadata, and genuinely supports its citing sentence.",
+            "5. **Convergence Declaration**: Explicitly state at the end of your reply:",
             "   - Severity-tagged findings: `P0` (blocking flaw), `P1` (important), `P2` (minor polish)",
             "   - `new_direction_proposed`: `yes` / `no`",
             "   - `disagreement_status`: `aligned` / `minor` / `ping_pong`",
@@ -690,8 +766,8 @@ def build_round_prompt_injection(
             "   - `verdict`: `paper_stage_complete` | `ready_to_submit` | `minor_revision` | `major_revision` | `strategic_fork`",
             "",
             "## 4. Author Triage Rule (For Antigravity Neon)",
-            "- Cross-check reviewer critiques against primary local code/data; if the reviewer misread due to missing raw data, clarify text instead of deleting valid results.",
-            "- Fix all valid `P0` and accepted `P1` items cohesively and log item-by-item closure in `04_revision_log.md`.",
+            "- Classify every external critique into `TRUE_DEFECT` / `MISSING_EXPOSITION` / `REVIEWER_MISJUDGMENT` / `OVER_CONSERVATIVE_VETO` against primary local code/data before editing.",
+            "- Fix all valid `P0` and accepted `P1` items cohesively (never breaking global flow) and log item-by-item closure in `04_revision_log.md`.",
         ])
 
     return "\n".join(lines).strip() + "\n"
@@ -1206,6 +1282,8 @@ def _record_round_core(
     # Non-nested context sync/revocation outside loop_state_lock (R1-03, R1-17)
     if st_after.get("loop_type") == "code":
         sync_active_loop_router_context(st_after)
+    elif st_after.get("loop_type") == "paper" and st_after.get("status") in TERMINAL_OR_PAUSED_STATUSES:
+        sync_active_loop_router_context(st_after, allow_paper_truth_audit=True)
 
     return {
         "ok": True,
@@ -1297,12 +1375,36 @@ def cmd_configure(args: argparse.Namespace) -> int:
             base["steps"]["web_audit"]["enabled"] = False
     else:
         base["steps"]["codex_audit"]["enabled"] = False
+        if getattr(args, "venue_tier", None):
+            base["venue_tier"] = args.venue_tier
+        if getattr(args, "manuscript_format", None):
+            base["manuscript_format"] = args.manuscript_format
         if args.analysis_model:
             base["steps"]["draft_and_revise"]["model"] = args.analysis_model
             base["steps"]["self_polish"]["model"] = args.analysis_model
         if args.analysis_effort:
             base["steps"]["draft_and_revise"]["effort"] = args.analysis_effort
             base["steps"]["self_polish"]["effort"] = args.analysis_effort
+        truth_step = base["steps"]["truth_audit"]
+        truth_step["sandbox"] = "read-only"
+        truth_step["forbid_prose_edits"] = True
+        if getattr(args, "no_truth_audit", False) or args.no_codex:
+            truth_step["enabled"] = False
+        if args.codex_model:
+            truth_step["model"] = args.codex_model
+        if args.codex_effort:
+            truth_step["effort"] = args.codex_effort
+        t_routing = truth_step["account_routing"]
+        if args.codex_account_mode:
+            t_routing["mode"] = args.codex_account_mode
+            t_routing["enabled"] = args.codex_account_mode != "off"
+        if args.codex_account:
+            t_routing["mode"] = "pinned"
+            t_routing["pinned_alias"] = args.codex_account
+            t_routing["enabled"] = True
+        if args.no_backup_auto_redeem:
+            t_routing["backup_auto_redeem"]["enabled"] = False
+            t_routing["voucher_mode"] = "manual_only"
         base["steps"]["web_review"]["alias"] = chosen_alias
         if args.relay_mode:
             base["steps"]["web_review"]["relay_mode"] = args.relay_mode
@@ -1312,6 +1414,12 @@ def cmd_configure(args: argparse.Namespace) -> int:
             base["steps"]["web_review"]["expected_effort"] = args.web_effort
         if args.no_web:
             base["steps"]["web_review"]["enabled"] = False
+        if getattr(args, "enable_kill_argument", False) or getattr(args, "kill_argument_alias", None):
+            base["steps"]["kill_argument_web"]["enabled"] = True
+            base["steps"]["kill_argument_web"]["alias"] = (
+                getattr(args, "kill_argument_alias", None)
+                or daemon.build_project_alias(root.name, "chatgpt", task_type="code")
+            )
         if args.target_venue:
             base["target_venue"] = args.target_venue
         if args.anchor:
@@ -1463,20 +1571,34 @@ def cmd_codex_route(args: argparse.Namespace) -> int:
 
 
 def cmd_run_codex(args: argparse.Namespace) -> int:
-    """Run Tier-1 Codex audit strictly fail-closed with shared thread capture, reservation & supervision."""
+    """Run Codex audit strictly fail-closed with shared thread capture, reservation & supervision.
+
+    Supports both Code Loop (`steps.codex_audit`) and Paper Loop zero-context read-only truth audit
+    (`--loop-type paper`, `steps.truth_audit`, strictly enforcing `sandbox="read-only"`).
+    """
     root = daemon.normalize_local_path(args.project_root)
-    with loop_state_lock(root, "code"):
-        st = load_state(root, "code")
+    lt = getattr(args, "loop_type", None) or "code"
+    with loop_state_lock(root, lt):
+        st = load_state(root, lt)
         if not st:
-            raise RuntimeError(f"code loop_state not initialized in {root}; run 'configure --loop-type code' first")
+            raise RuntimeError(f"{lt} loop_state not initialized in {root}; run 'configure --loop-type {lt}' first")
         expected_round = int(st.get("current_round") or 0)
         expected_loop_id = st.get("loop_id")
         expected_ver = int(st.get("state_version") or 0)
         st_snap = json.loads(json.dumps(st))
 
-    codex_step = (st_snap.get("steps") or {}).get("codex_audit") or {}
-    if not codex_step.get("enabled", True):
-        raise RuntimeError("codex_audit is disabled for this code loop")
+    if lt == "paper":
+        codex_step = (st_snap.get("steps") or {}).get("truth_audit") or {}
+        if not codex_step.get("enabled", False):
+            raise RuntimeError("truth_audit is disabled for this paper loop")
+        if args.sandbox and args.sandbox != "read-only":
+            raise ValueError(
+                "paper loop truth_audit is strictly read-only; Codex must never edit manuscript prose"
+            )
+    else:
+        codex_step = (st_snap.get("steps") or {}).get("codex_audit") or {}
+        if not codex_step.get("enabled", True):
+            raise RuntimeError("codex_audit is disabled for this code loop")
 
     prompt_text = args.prompt
     if args.prompt_file:
@@ -1484,9 +1606,10 @@ def cmd_run_codex(args: argparse.Namespace) -> int:
     if not prompt_text:
         raise ValueError("either --prompt or --prompt-file is required")
 
+    default_effort = "xhigh" if lt == "paper" else "ultra"
     model = args.model or codex_step.get("model") or "gpt-6.2-sol"
-    effort = args.effort or codex_step.get("effort") or "ultra"
-    sandbox = args.sandbox or codex_step.get("sandbox") or "read-only"
+    effort = args.effort or codex_step.get("effort") or default_effort
+    sandbox = "read-only" if lt == "paper" else (args.sandbox or codex_step.get("sandbox") or "read-only")
 
     routing_cfg = codex_step.get("account_routing") or {}
     routing_enabled = (
@@ -1538,11 +1661,13 @@ def cmd_run_codex(args: argparse.Namespace) -> int:
                 dry_run_backup=bool(args.dry_run_backup),
                 reserve=True,
                 accounts_root=accounts_root,
+                allow_paper_truth_audit=(lt == "paper"),
             )
             if routing is not None and not routing.get("skipped"):
                 merge_codex_routing_state(
                     root,
                     routing,
+                    loop_type=lt,
                     expected_round=expected_round,
                     expected_loop_id=expected_loop_id,
                     expected_state_version=expected_ver,
@@ -1714,6 +1839,8 @@ def cmd_stop(args: argparse.Namespace) -> int:
 
     if st_after.get("loop_type") == "code":
         sync_active_loop_router_context(st_after)
+    elif st_after.get("loop_type") == "paper":
+        sync_active_loop_router_context(st_after, allow_paper_truth_audit=True)
 
     print(
         json.dumps(
@@ -1947,6 +2074,11 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--no-web", action="store_true")
     sp.add_argument("--auto-push", action="store_true")
     sp.add_argument("--no-auto-push", action="store_true")
+    sp.add_argument("--venue-tier", choices=["tier_s", "tier_a", "standard", "thesis_cn"])
+    sp.add_argument("--manuscript-format", choices=["latex", "docx", "markdown"])
+    sp.add_argument("--no-truth-audit", action="store_true", help="Disable Codex read-only truth audit in paper loop")
+    sp.add_argument("--enable-kill-argument", action="store_true", help="Enable optional ChatGPT 6 Pro Kill-Argument gate in paper loop")
+    sp.add_argument("--kill-argument-alias", help="Web relay alias for ChatGPT 6 Pro Kill-Argument gate in paper loop")
     sp.add_argument("--target-venue")
     sp.add_argument("--anchor", action="append")
     sp.add_argument("--max-rounds", type=int)
@@ -1979,8 +2111,9 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--dry-run-backup", action="store_true")
     sp.set_defaults(func=cmd_codex_route)
 
-    sp = sub.add_parser("run-codex", help="Run Tier-1 Codex audit via optimal routed account for Code Loop")
+    sp = sub.add_parser("run-codex", help="Run Codex audit via optimal routed account (Code Loop or Paper Loop read-only truth audit)")
     sp.add_argument("project_root")
+    sp.add_argument("--loop-type", choices=["code", "paper"], default="code")
     sp.add_argument("--prompt")
     sp.add_argument("--prompt-file")
     sp.add_argument("-o", "--out-md")

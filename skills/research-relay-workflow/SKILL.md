@@ -9,8 +9,9 @@ description: >-
   ChatGPT Web 6 Pro Max deep analytical review vs both at milestones vs skip) AND
   Execution/Fix Routing (Gemini Carbon /swarm workers for bold builds/exploration vs
   Codex gpt-6.2-sol/astra scoped workspace-write surgical fixes for localized precision
-  defects vs Neon direct edits). Supports Code Hub (<project>-code-gpt) and Paper Loop
-  (<project>-paper-gemini, excludes Codex/Carbon), true while-loop execution (no
+  defects vs Neon direct edits). Supports Code Hub (<project>-code-gpt) and seamless handoff
+  to the dedicated paper-writing-relay skill for Paper Loop (<project>-paper-gemini, prose
+  by Neon/Gemini Web + read-only truth audit by Codex), true while-loop execution (no
   fixed-round checklists), and verifiable Dual-Model Convergence tracking.
 ---
 
@@ -35,7 +36,7 @@ Announce in **1–2 concise lines** what starting phase you detected and what St
 | **`PLAN_READY`** — Concrete plan/architecture already exists in chat or docs (especially if already refined with GPT-6 Pro Web, e.g., ready to code) | Sync `workflow/ROADMAP.md` from the plan -> **IMMEDIATELY dispatch coding + tests via `/swarm` to Gemini Carbon** -> once built & tested, route post-build review (default: **GPT-6 Pro Web** to evaluate construction quality, test results, and next-step adjustments; use Codex only if targeted local bug/leakage forensics are needed). |
 | **`RESULTS_READY`** — Significant code changes (e.g., multi-thousand-line refactor/implementation) and/or experiment runs just finished and logs/results are ready to evaluate | **Do NOT re-code and do NOT dump overall result interpretation onto Codex.** Immediately distill change summary + experiment results/logs + public repo URL (minimal 1–3 key files) and **send straight to GPT-6 Pro Web** (reusing existing project thread if bound) to judge whether the changes make sense, what the results prove/expose, and what to adjust next -> then Neon triages and routes fixes. |
 | **`REVIEW_RETURNED`** — A fresh GPT-6 Pro Web or Codex review is already on disk / in chat | Jump straight to **Neon Triage** (cross-checking web claims against local code, filtering Codex pedantry) -> immediately dispatch accepted fixes via Decision 2B (Carbon `/swarm` for architectural/feature work vs Codex `workspace-write` for localized surgical precision defects). |
-| **`PAPER_DRAFT_READY`** — Manuscript/section draft ready for polish | Run **Paper Loop** (`<project>-paper-gemini`, Gemini Web Neon Max, NO Codex/Carbon). |
+| **`PAPER_DRAFT_READY`** — Code stage signed off (`code_stage_complete`) or manuscript/section draft ready for writing/polish | **Hand off to `paper-writing-relay`** (`SKILL.md` in global skills): uses `<project>-paper-gemini` (`Neon` max) + Antigravity Neon for prose/cohesion/de-AI/PDF visuals, Codex strictly `read-only` for zero-context numeric/citation/repro truth audits (never prose edits), and optional ChatGPT `6 Pro` Kill-Argument on Tier-S submissions. |
 | **`GREENFIELD`** — Brand-new project with no plan, no code, and ambiguous goal | Ask at most 2 concise clarifying questions, then align `workflow/ROADMAP.md` and start. |
 
 ## 1. Hub-and-Spoke Architecture (Empirical Model Strengths & Guardrails)
@@ -57,8 +58,8 @@ Instead of a rigid mechanical 3-tier waterfall, **Gemini Neon** acts as the sing
    - **Strengths**: Markedly stronger analytical depth than Codex even on hard code architecture, algorithms, math proofs, experimental validity, and reviewer-fatal flaws.
    - **Blind spots & Grounding Guard**: Slow (5–25 min) and lacks full local repo/files, so critiques can occasionally be partial or misread local implementation details.
    - **Rule**: Send minimal high-signal self-contained packages (public repo URL + 1–3 key docs + crisp factual boundaries). When `6 Pro` replies, Neon ALWAYS cross-checks web claims against local code reality before adopting.
-5. **Paper Loop (`paper` stage — Gemini Web `Neon` Max, NO Codex, NO Carbon Swarm)**:
-   - Uses `<project>-paper-gemini` (`Neon` max) + local Antigravity Neon directly for manuscript critique, cohesive cross-section edits ("牵一发动全身"), and de-AI academic tone polish.
+5. **Paper Loop Handoff (`paper` stage — Delegate to `paper-writing-relay`)**:
+   - Once Code Hub reaches `code_stage_complete` (or the user asks to write/polish a paper/thesis), load and run the dedicated **`paper-writing-relay`** skill: Neon owns all prose & cross-section cohesion ("不拧巴/牵一发动全身"), Gemini Web `Neon` Max (`<project>-paper-gemini`) audits narrative/3-referee panel/de-AI/rendered PDF visuals, Codex (`read-only` ONLY, never prose edits) audits raw-ledger numbers & 3-layer DBLP citations, and ChatGPT `6 Pro` runs optional Tier-S Kill-Argument stress-tests.
 
 ## 2. Neon's Two Dynamic Routing Decisions (Core Operating Loop)
 
