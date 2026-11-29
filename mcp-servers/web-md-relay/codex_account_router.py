@@ -724,7 +724,14 @@ def _app_server_rpc(
     requests: Sequence[Tuple[str, Dict[str, Any]]],
     timeout: float = 20.0,
 ) -> Tuple[Dict[int, Dict[str, Any]], str]:
-    """Run one short-lived `codex app-server --stdio` session against isolated codex_home."""
+    """Run one short-lived `codex app-server --stdio` session against isolated codex_home.
+
+    Uses unbuffered binary pipes + raw `os.read` + explicit bytearray framing so coalesced
+    async server notifications (e.g. `account/rateLimits/updated` arriving in the same pipe
+    read as the JSON-RPC response) can NEVER starve `select.select()` behind Python's
+    TextIOWrapper/BufferedReader user-space buffer, and drains stderr concurrently so child
+    logs can never fill the pipe.
+    """
     env = os.environ.copy()
     env["CODEX_HOME"] = str(codex_home)
     codex_bin = resolve_real_codex_bin()
@@ -742,38 +749,89 @@ def _app_server_rpc(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         env=env,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
+        bufsize=0,
     )
     assert proc.stdin and proc.stdout and proc.stderr
+    stdout_fd = proc.stdout.fileno()
+    stderr_fd = proc.stderr.fileno()
+    stdout_buf = bytearray()
+    stderr_buf = bytearray()
+    stdout_eof = False
+    stderr_eof = False
 
     def send(msg: Dict[str, Any]) -> None:
-        proc.stdin.write(json.dumps(msg, separators=(",", ":")) + "\n")
+        payload = (json.dumps(msg, separators=(",", ":")) + "\n").encode("utf-8")
+        proc.stdin.write(payload)
         proc.stdin.flush()
 
-    def wait_id(target_id: int, deadline: float) -> Optional[Dict[str, Any]]:
-        while time.time() < deadline:
-            rem = max(0.05, deadline - time.time())
-            ready, _, _ = select.select([proc.stdout], [], [], min(rem, 0.5))
-            if not ready:
-                if proc.poll() is not None:
-                    break
-                continue
-            line = proc.stdout.readline()
-            if not line:
-                break
-            line = line.strip()
-            if not line:
+    def _pop_matching(target_id: int) -> Optional[Dict[str, Any]]:
+        while True:
+            nl = stdout_buf.find(b"\n")
+            if nl < 0:
+                return None
+            raw_line = bytes(stdout_buf[:nl]).strip()
+            del stdout_buf[: nl + 1]
+            if not raw_line:
                 continue
             try:
-                obj = json.loads(line)
+                obj = json.loads(raw_line.decode("utf-8", errors="replace"))
             except ValueError:
                 continue
             if isinstance(obj, dict) and obj.get("id") == target_id:
                 return obj
-        return None
+
+    def wait_id(target_id: int, deadline: float) -> Optional[Dict[str, Any]]:
+        nonlocal stdout_eof, stderr_eof
+        while True:
+            hit = _pop_matching(target_id)
+            if hit is not None:
+                return hit
+            if stdout_eof:
+                if stdout_buf:
+                    raw_tail = bytes(stdout_buf).strip()
+                    stdout_buf.clear()
+                    if raw_tail:
+                        try:
+                            obj = json.loads(raw_tail.decode("utf-8", errors="replace"))
+                            if isinstance(obj, dict) and obj.get("id") == target_id:
+                                return obj
+                        except ValueError:
+                            pass
+                return None
+            now_t = time.time()
+            if now_t >= deadline:
+                return None
+            watch_fds: List[int] = [stdout_fd]
+            if not stderr_eof:
+                watch_fds.append(stderr_fd)
+            rem = max(0.02, deadline - now_t)
+            ready, _, _ = select.select(watch_fds, [], [], min(rem, 0.5))
+            if not ready:
+                if proc.poll() is not None:
+                    ready, _, _ = select.select(watch_fds, [], [], 0.0)
+                    if not ready:
+                        stdout_eof = True
+                        continue
+            if stderr_fd in ready:
+                try:
+                    chunk_err = os.read(stderr_fd, 65536)
+                except OSError:
+                    chunk_err = b""
+                if not chunk_err:
+                    stderr_eof = True
+                else:
+                    stderr_buf.extend(chunk_err)
+                    if len(stderr_buf) > 16384:
+                        del stderr_buf[:-8192]
+            if stdout_fd in ready:
+                try:
+                    chunk_out = os.read(stdout_fd, 65536)
+                except OSError:
+                    chunk_out = b""
+                if not chunk_out:
+                    stdout_eof = True
+                else:
+                    stdout_buf.extend(chunk_out)
 
     deadline = time.time() + timeout
     responses: Dict[int, Dict[str, Any]] = {}
@@ -793,7 +851,7 @@ def _app_server_rpc(
             },
         })
         init_resp = wait_id(1, deadline)
-        responses[1] = init_resp or {"error": {"message": "initialize timeout"}}
+        responses[1] = init_resp or {"error": {"message": "initialize timeout", "timeout": True}}
         # Strict shared handshake gate: NEVER send follow-up RPCs unless initialize returned valid result (R1-06)
         if not _is_valid_init_response(init_resp):
             return responses, stderr_tail
@@ -818,10 +876,26 @@ def _app_server_rpc(
                 proc.wait(timeout=1.0)
             except Exception:
                 pass
-        try:
-            stderr_tail = proc.stderr.read()[-800:].strip()
-        except Exception:
-            pass
+        if not stderr_eof:
+            try:
+                while True:
+                    ready_e, _, _ = select.select([stderr_fd], [], [], 0.05)
+                    if not ready_e:
+                        break
+                    chunk_e = os.read(stderr_fd, 65536)
+                    if not chunk_e:
+                        break
+                    stderr_buf.extend(chunk_e)
+                    if len(stderr_buf) > 16384:
+                        del stderr_buf[:-8192]
+            except OSError:
+                pass
+        for fh in (proc.stdout, proc.stderr):
+            try:
+                fh.close()
+            except OSError:
+                pass
+        stderr_tail = stderr_buf.decode("utf-8", errors="replace")[-800:].strip()
     return responses, stderr_tail
 
 
@@ -835,18 +909,32 @@ def probe_account(alias: str, codex_home: Path, timeout: float = 20.0) -> Accoun
         plan_type=fallback_plan,
         fetched_at=now,
     )
-    try:
-        resps, stderr_tail = _app_server_rpc(
-            codex_home,
-            [
-                ("account/read", {"refreshToken": False}),
-                ("account/rateLimits/read", {"excludeResetCreditDetails": False}),
-            ],
-            timeout=timeout,
+    resps: Dict[int, Dict[str, Any]] = {}
+    stderr_tail = ""
+    # Read-only idempotent probe: retry once on transient timeout so a brief network blip
+    # never falsely marks the #1 account UNAVAILABLE and routes traffic elsewhere.
+    for attempt in range(2):
+        try:
+            resps, stderr_tail = _app_server_rpc(
+                codex_home,
+                [
+                    ("account/read", {"refreshToken": False}),
+                    ("account/rateLimits/read", {"excludeResetCreditDetails": False}),
+                ],
+                timeout=timeout,
+            )
+        except Exception as exc:
+            snap.error = f"app-server launch failed: {exc}"
+            return snap
+        init_ok = _is_valid_init_response(resps.get(1))
+        rl_err = (resps.get(3) or {}).get("error") if isinstance(resps.get(3), dict) else None
+        is_timeout = (
+            (not init_ok and isinstance((resps.get(1) or {}).get("error"), dict) and (resps.get(1) or {})["error"].get("timeout"))
+            or (isinstance(rl_err, dict) and rl_err.get("timeout"))
         )
-    except Exception as exc:
-        snap.error = f"app-server launch failed: {exc}"
-        return snap
+        if not is_timeout or attempt == 1:
+            break
+        time.sleep(0.3)
 
     if not _is_valid_init_response(resps.get(1)):
         snap.error = f"initialize error: {resps.get(1)}" + (f" | {stderr_tail}" if stderr_tail else "")

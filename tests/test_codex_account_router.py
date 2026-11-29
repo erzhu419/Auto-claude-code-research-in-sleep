@@ -1744,5 +1744,63 @@ def test_paused_completed_and_expired_workspace_inherit_pool_wide_while_explicit
     assert ctx_exp["backup_auto_redeem"]["rescue_imminent_voucher_hours"] == 120.0
 
 
+def test_app_server_rpc_no_select_buffer_deadlock_on_coalesced_notifications(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Coalesced async notifications written in the SAME pipe chunk as the JSON-RPC response
+    MUST NOT starve select.select() (regression test for TextIOWrapper buffered-readline deadlock)."""
+    fake_codex = tmp_path / "fake_codex_coalesced.py"
+    fake_codex.write_text(
+        """#!/usr/bin/env python3
+import json, sys, time
+out = sys.stdout.buffer
+for raw in sys.stdin.buffer:
+    msg = json.loads(raw.decode("utf-8"))
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        # Emit async notification + response in ONE single write() call!
+        blob = (
+            json.dumps({"jsonrpc": "2.0", "method": "account/updated", "params": {}}) + "\\n"
+            + json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"server": "ok"}}) + "\\n"
+        ).encode("utf-8")
+        out.write(blob)
+        out.flush()
+    elif method == "account/read":
+        out.write((json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"account": {"email": "t@x.com"}}}) + "\\n").encode("utf-8"))
+        out.flush()
+    elif method == "account/rateLimits/read":
+        # Emit 2 async notifications + response in ONE single write() call, then keep pipe open!
+        blob = (
+            json.dumps({"jsonrpc": "2.0", "method": "account/rateLimits/updated", "params": {"usedPercent": 92}}) + "\\n"
+            + json.dumps({"jsonrpc": "2.0", "method": "account/rateLimits/updated", "params": {"usedPercent": 92}}) + "\\n"
+            + json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"ordinaryUsageAllowed": True, "rateLimits": {"primary": {"usedPercent": 92}}}}) + "\\n"
+        ).encode("utf-8")
+        out.write(blob)
+        out.flush()
+        time.sleep(5.0)
+""",
+        encoding="utf-8",
+    )
+    fake_codex.chmod(0o755)
+    monkeypatch.setenv("CODEX_REAL_BIN", str(fake_codex))
+
+    t0 = time.time()
+    resps, _ = router._app_server_rpc(
+        tmp_path,
+        [
+            ("account/read", {"refreshToken": False}),
+            ("account/rateLimits/read", {"excludeResetCreditDetails": False}),
+        ],
+        timeout=3.0,
+    )
+    elapsed = time.time() - t0
+    assert elapsed < 2.5, f"coalesced notifications stalled RPC for {elapsed:.2f}s"
+    assert resps[1].get("result") == {"server": "ok"}
+    assert resps[2].get("result", {}).get("account", {}).get("email") == "t@x.com"
+    assert resps[3].get("result", {}).get("rateLimits", {}).get("primary", {}).get("usedPercent") == 92
+
+
+
 
 
