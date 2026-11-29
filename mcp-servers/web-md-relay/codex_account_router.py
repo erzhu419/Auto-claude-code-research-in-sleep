@@ -1554,16 +1554,24 @@ def _match_workspace_context_unlocked(
         matched_entry = None
 
     if matched_key is not None and matched_entry is not None:
-        # Specific workspace entry ALWAYS takes precedence (explicit revocation cannot be bypassed by `*`)
-        if not matched_entry.get("authorized"):
+        ws_status = str(matched_entry.get("status") or "").strip()
+        # Explicit opt-out / manual stop (`stopped_by_user`, `disabled`, `revoked`) ALWAYS
+        # takes precedence and blocks pool-wide `*` fallback. Natural loop lifecycle pause /
+        # completion (`paused`, `completed`) and stale (>max_age_hours) entries still invalidate
+        # the old loop's `auth_epoch` (preserving R1-17 in-flight abort), while allowing fresh
+        # standalone CLI invocations in that workspace to inherit pool-wide `*` policy.
+        is_explicit_opt_out = (not matched_entry.get("authorized")) and (
+            ws_status not in ("paused", "completed")
+        )
+        if is_explicit_opt_out:
             return None
-        if matched_entry.get("status") not in ("active", "running"):
-            return None
-        if not matched_entry.get("persistent"):
+        if matched_entry.get("authorized") and ws_status in ("active", "running"):
+            if matched_entry.get("persistent"):
+                return matched_entry
             updated = float(matched_entry.get("updated_at") or 0.0)
-            if (t_now - updated) > max_age_hours * 3600.0:
-                return None
-        return matched_entry
+            if (t_now - updated) <= max_age_hours * 3600.0:
+                return matched_entry
+        # Fall through to pool-wide `*` for paused / completed / expired loop entries.
 
     # Fallback to explicit pool-wide policy (`*`) if enabled
     pool_entry = workspaces.get(POOL_WILDCARD_KEY)

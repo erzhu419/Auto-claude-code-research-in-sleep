@@ -1684,4 +1684,65 @@ def test_pinned_alias_auto_redeems_self_only_and_paper_loop_demand_nonzero(
     assert loop_controller.estimate_remaining_loop_demand(paper_disabled) == 0.0
 
 
+def test_paused_completed_and_expired_workspace_inherit_pool_wide_while_explicit_stop_blocks(
+    tmp_path: Path,
+):
+    """Paused/completed/expired (>12h) loop contexts fall back to pool-wide `*` (while still
+    aborting stale in-flight auth_epoch per R1-17); explicit stopped_by_user/disabled still blocks `*`."""
+    pool = tmp_path / "pool"
+    _make_fake_pool(pool, ["a1"])
+    ws_paused = tmp_path / "ws_paused"
+    ws_done = tmp_path / "ws_done"
+    ws_expired = tmp_path / "ws_expired"
+    ws_stopped = tmp_path / "ws_stopped"
+    for p in (ws_paused, ws_done, ws_expired, ws_stopped):
+        p.mkdir()
+
+    pool_entry = router.set_pool_auto_redeem_policy(pool, enabled=True, rescue_imminent_voucher_hours=120.0)
+    pool_epoch = int(pool_entry["auth_epoch"])
+
+    # Active loop gets its own auth_epoch; once paused, old loop epoch MUST still fail _verify_auth_epoch_unlocked!
+    _, applied, old_loop_epoch = router.write_active_loop_context(
+        {
+            "loop_id": "lp1", "state_version": 1, "project_root": str(ws_paused),
+            "status": "running", "routing_mode": "auto",
+            "backup_auto_redeem": {"enabled": True, "rescue_imminent_voucher_hours": 120.0},
+        },
+        accounts_root=pool,
+    )
+    assert applied is True and old_loop_epoch != pool_epoch
+    router.revoke_loop_context(ws_paused, accounts_root=pool, reason="paused", loop_id="lp1", state_version=2)
+    router.revoke_loop_context(ws_done, accounts_root=pool, reason="completed", loop_id="lp2", state_version=2)
+    router.revoke_loop_context(ws_stopped, accounts_root=pool, reason="stopped_by_user")
+
+    # Paused & completed inherit `*` for fresh CLI calls
+    ctx_p = router.read_active_loop_context(accounts_root=pool, cwd=ws_paused)
+    ctx_d = router.read_active_loop_context(accounts_root=pool, cwd=ws_done)
+    assert ctx_p is not None and ctx_p["scope"] == "pool_wide" and ctx_p["authorized"] is True
+    assert ctx_d is not None and ctx_d["scope"] == "pool_wide" and ctx_d["authorized"] is True
+
+    # Stale in-flight consumer carrying old_loop_epoch STILL fails closed (R1-17 preserved!)
+    ok_old, msg_old = router._verify_auth_epoch_unlocked(
+        pool, workspace_cwd=ws_paused, expected_auth_epoch=old_loop_epoch, now=time.time()
+    )
+    assert ok_old is False and "auth_epoch mismatch" in msg_old
+
+    # Explicit stopped_by_user STILL blocks `*`
+    assert router.read_active_loop_context(accounts_root=pool, cwd=ws_stopped) is None
+
+    # Expired (>12h) active loop entry also falls back to `*` instead of stranding the workspace
+    router.write_active_loop_context(
+        {
+            "loop_id": "lp_exp", "state_version": 1, "project_root": str(ws_expired),
+            "status": "active", "routing_mode": "auto",
+            "backup_auto_redeem": {"enabled": True, "rescue_imminent_voucher_hours": 2.0},
+        },
+        accounts_root=pool,
+    )
+    ctx_exp = router.read_active_loop_context(accounts_root=pool, cwd=ws_expired, now=time.time() + 24 * HOUR)
+    assert ctx_exp is not None and ctx_exp["scope"] == "pool_wide"
+    assert ctx_exp["backup_auto_redeem"]["rescue_imminent_voucher_hours"] == 120.0
+
+
+
 
