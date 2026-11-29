@@ -160,3 +160,18 @@ wsl -d Ubuntu-22.04 -- python3 "$SCHED_PY" doctor --fix --json
    ```
    When `wait-for` exits `0`, ingest auto-pulled `--result-dir` logs, regenerate Stage 2 plots/tables, replace `<!-- DATA_NEEDED -->` slots, recompile, and run Track B read-only numeric verification!
 
+### E. Paper Loop ⇄ Code Hub Handback Commands (When Results Require Algorithm Redesign)
+Because `loop_controller.py` stores `workflow/loop_state_code.json` and `workflow/loop_state_paper.json` **independently**, escalating an unsatisfactory supplementary experiment back to `research-relay-workflow` loses zero paper progress:
+```bash
+LOOP_CLI="/home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/mcp-servers/web-md-relay/loop_controller.py"
+# 1. Pause Paper Loop cleanly (preserves all drafted sections, anchors, and open slots)
+wsl -d Ubuntu-22.04 -- python3 "$LOOP_CLI" record-round "<wsl_project_root>" \
+  --loop-type paper --verdict strategic_fork --strategic-fork --p0-count 1 \
+  --summary "Supplementary experiment underperformed; escalating back to Code Hub for method/ablation iteration"
+# 2. Switch to research-relay-workflow (Code Hub) until new commit passes Codex + GPT-6 Pro (`code_stage_complete`)
+#    (uses workflow/loop_state_code.json + <project>-code-gpt without touching paper state)
+# 3. Once Code Hub signs off, resume Paper Loop seamlessly:
+wsl -d Ubuntu-22.04 -- python3 "$LOOP_CLI" resume "<wsl_project_root>" \
+  --loop-type paper --note "Code Hub signed off new commit <SHA>; ingesting refreshed frozen ledgers into Stage 2/3"
+```
+

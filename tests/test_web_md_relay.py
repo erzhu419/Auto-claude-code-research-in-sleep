@@ -1729,6 +1729,7 @@ def test_paper_writing_relay_skill_assets_present_and_well_formed() -> None:
     assert "Dual-Source" in text
     assert "3–4 concrete sub-categories" in text
     assert "while should_continue" in text
+    assert "Hand Back to `research-relay-workflow`" in text
     assert "gpt-image-2.6" in text
     assert not re.search(r"\bsk-[A-Za-z0-9]{16,}\b", text)
     assert "scheduler.py wait-for" in text

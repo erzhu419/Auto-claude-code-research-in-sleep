@@ -136,6 +136,15 @@ When `PAPER_PLAN.md` (`<!-- DATA_NEEDED: GAP_ID -->`), a 3-referee simulation, o
      ```
    - While remote jobs run (if user requests parallel progress), Neon may continue drafting method/related-work sections using `<!-- DATA_NEEDED -->` slots.
    - Once `wait-for` wakes Neon (`exit 0`), verify auto-pulled `--result-dir` raw logs, re-run Stage 2 figure/table scripts directly on raw outputs, replace `<!-- DATA_NEEDED -->` placeholders, recompile (Stage 4), and trigger Track B Codex read-only numeric audit!
+4. **Unsatisfactory / Negative Experiment Result Triage (结果不理想时的三路分流 — NEVER cherry-pick or hack blindly inside Paper Loop)**:
+   If a supplementary experiment underperforms, breaks a headline claim, or yields unexpected negative results, **FIRST run root-cause attribution** (check logs/configs/seeds via Codex read-only + evidence archaeology on prior versions; optionally ask ChatGPT `6 Pro` Web if theoretical vs. engineering cause is ambiguous), then route strictly into one of three paths:
+   - **Path 1 — Pure Experiment/Script/Config Bug (工程/配置错，非方法不行)**: E.g., wrong hyperparameter, seed/split mismatch, env bug. Apply a narrow surgical script fix (NEVER silently hide failed logs), re-submit via `scheduler` / local workers (`wait-for`), and keep a **hard cap of 1 quick repair cycle** inside Paper Loop.
+   - **Path 2 — Requires Algorithm/Architecture Modification (需改核心方法或 >1 轮实验调优) → Suspend Paper Loop & Hand Back to `research-relay-workflow` (Code Hub)**:
+     - **NEVER iterate core algorithm design unguarded inside Paper Loop.**
+     - Pause Paper Loop cleanly (`loop_controller.py record-round --loop-type paper --verdict strategic_fork --strategic-fork` — `loop_state_paper.json`, drafted `.tex`, `DISTRIBUTION_PROFILE.md`, and `<!-- DATA_NEEDED -->` stay 100% intact!).
+     - Hand off to **`research-relay-workflow`** (`loop_state_code.json`: Carbon `/swarm` + Codex audit + ChatGPT `6 Pro` Max) to iterate & verify until `code_stage_complete` -> then run `loop_controller.py resume <root> --loop-type paper` to flow new frozen ledgers straight back into Stage 2/3!
+   - **Path 3 — Genuine Theoretical / Empirical Boundary (机制/理论本身如此) → Pause for 1-Question User Strategic Fork**:
+     - Present root-cause evidence + 3 crisp options: **(A)** suspend & return to Code Hub (`research-relay-workflow`) for a deeper method redesign; **(B)** keep ALL honest numbers (zero deletion!) and reframe as an empirical boundary / tradeoff / failure analysis (or re-target a better-matched venue tier, e.g., OR → TR-C / NeurIPS → SISC); **(C)** run one small targeted diagnostic ablation to settle engineering-vs-theory ambiguity first.
 
 ### Stage 3: Neon Section-by-Section Drafting & Cohesive Assembly (Read `references/writing-craft-and-de-ai.md`)
 Neon writes and edits ALL manuscript prose directly (chunked cleanly by section to avoid 2-hour stalled subagent runs):
