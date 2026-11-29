@@ -211,6 +211,8 @@ PAPER_LOOP_DEFAULTS: dict[str, Any] = {
         "pause_on_strategic_fork": True,
         "pause_each_round": False,
     },
+    "expert_anchors": [],
+    "offline_anchors": [],
     "reference_anchors": [],
     "target_venue": "",
     "principles": {
@@ -716,7 +718,10 @@ def build_round_prompt_injection(
             "- Only escalate to Tier-2 ChatGPT Web Pro AFTER Tier-1 Codex clears local code/ledger defects.",
         ])
     else:
+        expert_anchors = st.get("expert_anchors") or []
+        offline_anchors = st.get("offline_anchors") or []
         anchors = st.get("reference_anchors") or []
+        total_dist_anchors = len(expert_anchors) + len(offline_anchors) + len(anchors)
         venue = st.get("target_venue") or "(unspecified target venue / degree thesis)"
         venue_tier = st.get("venue_tier") or "tier_s"
         ms_fmt = st.get("manuscript_format") or "latex"
@@ -730,11 +735,27 @@ def build_round_prompt_injection(
             "- **Codex Prose/Style Review**: **DISABLED** (manuscript prose & layout review route strictly to Gemini Web Neon Max / Antigravity Neon; Codex MUST NEVER edit prose).",
             f"- **Zero-Context Read-Only Truth Audit (Codex)**: `{'ENABLED (read-only numeric/citation/repro only)' if truth_enabled else 'DISABLED'}`",
             f"- **Kill-Argument Adversarial Gate (ChatGPT 6 Pro Web)**: `{'ENABLED' if kill_enabled else 'ON-DEMAND (tier_s pre-submission)'}`",
+            f"- **Distribution Anchors (Target: 1–2 Experts + 4–8 Offline Data, ≥5 total)**: `experts={len(expert_anchors)}`, `offline_data={len(offline_anchors)}`, `overlays={len(anchors)}`",
         ])
+        if expert_anchors:
+            lines.append("- **Expert Anchors (1–2 gold-standard exemplars)**:")
+            for a in expert_anchors:
+                lines.append(f"  - `{a}`")
+        if offline_anchors:
+            lines.append("- **Offline Data Anchors (4–8 strong related papers defining distribution support)**:")
+            for a in offline_anchors:
+                lines.append(f"  - `{a}`")
         if anchors:
-            lines.append("- **Reference Anchors (exemplar / house-style / advisor-approved benchmark)**:")
+            lines.append("- **Reference / House-Style / Advisor Anchors**:")
             for a in anchors:
                 lines.append(f"  - `{a}`")
+        if total_dist_anchors < 5:
+            lines.append(
+                "- **Anchor Coverage Reminder**: Fewer than 5 distribution anchors are configured; before major drafting/restructuring, mine prior GPT-6 Pro / Gemini discussions + arXiv/DBLP to build `paper/DISTRIBUTION_PROFILE.md` (1–2 Experts + 4–8 strong Offline Data, quality over quantity)."
+            )
+        lines.append(
+            "- **Distribution Support Rule**: Innovate freely *within* the anchor distribution; anything NONE of the anchors do (e.g., `.py` filenames, internal version/hash dumps, defensive audit disclaimers) is **OOD-forbidden**; anything most anchors include that we lack must be flagged explicitly as a structural gap (`<!-- DATA_NEEDED -->`)."
+        )
         lines.extend([
             "",
             "## 2. Mandatory Previous-Review Resolution Check (Injected into Gemini Web Neon Max Prompt)",
@@ -1422,6 +1443,10 @@ def cmd_configure(args: argparse.Namespace) -> int:
             )
         if args.target_venue:
             base["target_venue"] = args.target_venue
+        if getattr(args, "expert_anchor", None):
+            base["expert_anchors"] = list(args.expert_anchor)
+        if getattr(args, "offline_anchor", None):
+            base["offline_anchors"] = list(args.offline_anchor)
         if args.anchor:
             base["reference_anchors"] = list(args.anchor)
 
@@ -2080,6 +2105,8 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--enable-kill-argument", action="store_true", help="Enable optional ChatGPT 6 Pro Kill-Argument gate in paper loop")
     sp.add_argument("--kill-argument-alias", help="Web relay alias for ChatGPT 6 Pro Kill-Argument gate in paper loop")
     sp.add_argument("--target-venue")
+    sp.add_argument("--expert-anchor", action="append", help="1–2 top exemplar anchor papers/theses (Expert)")
+    sp.add_argument("--offline-anchor", action="append", help="4–8 strongly-related distribution anchor papers (Offline Data)")
     sp.add_argument("--anchor", action="append")
     sp.add_argument("--max-rounds", type=int)
     sp.add_argument("--min-rounds", type=int, help="Minimum rounds before completion gate can pass (default 1)")

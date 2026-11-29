@@ -48,12 +48,43 @@ Load this reference during **Stage 0–1 (venue/format setup)** and **Stage 4 (c
 
 ---
 
-## 3. Three-Layer Anchor Protocol
+## 3. Expert + Offline Data Distribution Anchoring Protocol (≥5 Anchors, 宁缺毋滥)
 
-When the user supplies anchors (`--anchor`), record their role explicitly in `PAPER_PLAN.md`:
+Think of academic writing like **offline RL with expert demonstrations**: you want your manuscript to innovate *within* the true data distribution of the target community, never drifting out-of-distribution (OOD).
 
-| Anchor Type | Example | What to Align | Strict Boundary |
-| :--- | :--- | :--- | :--- |
-| **1. Exemplar Paper / Thesis** | `马金洺.pdf`, top OR/JMLR paper | Section balance, length slimming, theorem/figure density, scholarly register | Structural guidance ONLY — NEVER copy prose, claims, or examples; NEVER leak to independent truth auditors. |
-| **2. Personal House-Style Anchor** | User's accepted `RE-SAC/paper/paper.tex` | Author name order (e.g., Surname First), funding wording, no bold/italic in body prose (math only), sentence-case titles, figure/map aesthetics | Apply consistently across all sections unless target venue stylesheet explicitly overrides it. |
-| **3. Advisor-Approved Anchor** | `导师批注.docx` Chapter 1 | Highest-priority anchor for tone, terminology, diagram minimalism, and level of detail across all subsequent chapters | Log every advisor comment (`A1..Ak`) with exact disposition (`applied` / `discussed`). |
+### A. Building the Anchor Set (`paper/anchors/`, Target: 5–10 High-Signal Papers)
+
+| Anchor Role | Count | How to Source (Priority Order) | Purpose |
+| :--- | :---: | :--- | :--- |
+| **`Expert` (`--expert-anchor`)** | **1–2** | 1. Top accepted paper in the exact target venue & sub-field (or Oral/Best Paper)<br>2. Top model dissertation / research-group exemplar (e.g., `马金洺.pdf`, `刘鹏杰`) | Sets upper-bound quality, narrative rhythm, section weighting, figure elegance, and scholarly tone. |
+| **`Offline Data` (`--offline-anchor`)** | **4–8** | **Quality over quantity (宁缺毋滥)** — harvest in order:<br>1. Existing project `reference/` / `reference thesis/` folders<br>2. **Strongly-related papers repeatedly cited or compared in prior ChatGPT `6 Pro` / Gemini diagnosis docs & chat logs** (mine `workflow/03_diagnosis/`, `markdown/`, `ROADMAP.md` first!)<br>3. Targeted web / arXiv / DBLP / Semantic Scholar retrieval to fill gaps up to 5–10 real papers | Defines the empirical **distribution support**: what EVERY paper in this community includes vs. what NO paper in this community ever puts in a manuscript. |
+| **Personal House-Style (`--anchor`)** | 0–1 | User's own accepted paper (e.g., `RE-SAC/paper/paper.tex`) | Preserves recurring personal formatting details (surname-first author order, funding text, no bold/italic in body prose except math, sentence-case headings, map/plot aesthetics). |
+| **Advisor-Approved Chapter (`--anchor`)** | 0–1 | Advisor-annotated chapter (e.g., Chapter 1 in `导师批注.docx`) | Once available, becomes the **highest-priority anchor** for tone, terminology, diagram minimalism, and granularity across all remaining chapters. |
+
+### B. Required Output: `paper/DISTRIBUTION_PROFILE.md`
+
+Before drafting new chapters OR revising an existing draft, synthesize the 5–10 anchor papers into `paper/DISTRIBUTION_PROFILE.md` containing four concrete sections:
+
+1. **Canonical Community Backbone (基础学术脉络)**:
+   - Typical section/chapter progression, page/word ratios, theory-vs-experiment split, figure/table density, and how complexity escalates across sections.
+   - Explicit note on **allowed in-distribution innovation**: our paper does NOT need to clone an Expert 1:1; structural innovation is encouraged *inside* the community's scholarly norms.
+2. **Common-Support Gap Checklist (Expert + Offline Data 普遍都做了 → 我们缺了就标出)**:
+   - List recurring components present across the majority of anchors (e.g., problem-formulation comparison table, core ablation axes, compute/runtime overhead disclosure, sensitivity/scaling curve, failure-case analysis, formal proof appendix).
+   - Map each against our project's real evidence (`covered` / `partial` / `missing`). For `missing` slots, explicitly mark **what experiment or figure is needed** (`<!-- DATA_NEEDED: GAP_ID — ... -->` or separate gap attachment) — NEVER fabricate.
+3. **Out-of-Distribution (OOD) Forbidden Zone (Expert + Offline Data 全都不做的 → 默认禁止)**:
+   - Explicitly ban artifacts absent from ALL 5–10 anchor papers, including:
+     - Internal `.py` / `.sh` script filenames, version tags (`v75`, `v104`, `M10.2.1`, `batch_003`), git branches, or SHA256 verification tables inside body/appendix prose;
+     - Defensive AI audit-report phrasing (`评价合约`, `墙钟耗时`, `口径披露`, stacked disclaimers);
+     - Non-academic brackets (`【】`/`「」`) or overly verbose colored flowcharts duplicating pseudocode;
+     - Any non-standard structural gimmick no paper in the anchor set uses (unless explicitly justified and approved by the user).
+4. **Canonical Terminology & Wikipedia/Domain Vocabulary Table**:
+   - Extract standard terms used across the anchor set + Wikipedia / domain conventions (e.g., `收缩性` → `压缩映射`; unify synonym drift like `简易仿真 / 快速仿真 / 自建仿真` into one exact term).
+
+### C. Audit-First Discipline on Existing Drafts (先列问题清单，不直接改稿)
+When running a distribution-alignment check on an existing draft or thesis:
+1. **Pass 1 (Read-Only Diagnostic)**: Scan the full manuscript against `paper/DISTRIBUTION_PROFILE.md` (terminology unification, Wikipedia/domain conventions, structural layout & missing experiments vs. Experts + Offline Data, OOD violations, systemic logic/symbol issues) and output ONLY a structured **Systemic Issue & Gap List** (`01_distribution_gap_audit.md`) — **do NOT edit or rewrite manuscript sections in this pass**.
+2. **Pass 2 (Cohesive Execution)**: After triage/confirmation, apply approved fixes across chapters with full "牵一发动全身" ripple synchronization.
+
+### D. Strict Independence & Anti-Plagiarism Boundary
+- Use anchors ONLY for structural distribution, layout, and standard academic terminology — **NEVER copy prose, claims, examples, or equations** from any anchor paper.
+- **NEVER pass `DISTRIBUTION_PROFILE.md` or anchor papers to Codex zero-context truth auditors** (`paper-claim-audit`, `citation-audit`, `proof-checker`).

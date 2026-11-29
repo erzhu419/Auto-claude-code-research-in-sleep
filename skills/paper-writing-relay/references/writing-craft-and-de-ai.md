@@ -45,9 +45,9 @@ Derived directly from recurring multi-round revision pitfalls: patching reviewer
 
 ---
 
-## 3. De-AI & Code-Agent-Scar Magnifying Glass (去 AI 味 / 去代码代理味专项清查)
+## 3. De-AI, OOD Distribution Test & Code-Agent-Scar Magnifying Glass (去 AI 味 / 分布外禁区清查)
 
-Multi-round AI drafting and strict code audits leave unmistakable scars that trigger both university AIGC detectors and experienced referees. **Run this full sweep before final submission or defense:**
+Multi-round AI drafting and strict code audits leave unmistakable scars that trigger both university AIGC detectors and experienced referees. **Apply the OOD Distribution Litmus Test** on every suspicious pattern: *"Did EVEN ONE of our 1–2 Expert + 4–8 Offline Data anchor papers put this in their manuscript?"* If the answer is **NO** (e.g., `.py` filenames, script tags, hash tables, defensive audit disclaimers), it is **Out-of-Distribution (OOD)** and must be removed unless explicitly justified. **Run this full sweep before final submission or defense:**
 
 ### A. Code-Agent & Audit-Report Scars (Highest Risk — Delete Completely)
 - [ ] **Defensive audit-report tone**: Phrases like `评价合约`、`口径披露`、`墙钟耗时`、`本节不主张...`、`需要诚实披露的是...`、`为避免过度宣称，我们明确限定...`、`strictly audited under frozen ledger` -> Rewrite into natural, direct scholarly exposition ("我们在相同硬件与评测条件下对比了…", "本文方法适用于…场景").

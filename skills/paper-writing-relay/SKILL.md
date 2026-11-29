@@ -60,7 +60,9 @@ wsl -d Ubuntu-22.04 -- python3 "$LOOP_CLI" configure "<wsl_project_root>" \
   --target-venue "<e.g. Operations Research | JMLR | NeurIPS | IEEE TR-C | 中南大学博士学位论文>" \
   --analysis-model Neon --analysis-effort xhigh \
   --web-alias "<project>-paper-gemini" --web-model Neon --web-effort max \
-  [--anchor "<exemplar_or_house_style_or_advisor_chapter>" ...] \
+  [--expert-anchor "<top_exemplar_1>" ...] \
+  [--offline-anchor "<strong_related_paper_1>" ...] \
+  [--anchor "<house_style_or_advisor_chapter>" ...] \
   [--enable-kill-argument] [--no-truth-audit] \
   --max-rounds 8 --remind-after-rounds 4
 ```
@@ -79,27 +81,38 @@ NEVER apply one rigid bar to every manuscript. Calibrate rigor, page/chapter bud
 | **`standard`** | General SCI / domain conferences / technical reports | Gemini Web 1–2 round polish + PDF visual scan; lightweight Codex numeric/citation spot-check | Scientifically clean, readable, properly formatted; **do NOT stall publication with NeurIPS-Oral pedantry**. |
 | **`thesis_cn`** | Chinese PhD / Master's Dissertation (`.docx` or XeLaTeX) | Gemini Web multi-anchor alignment + **Strict AIGC / De-Code-Agent Magnifying Glass** + rendered PDF page-by-page scan; Codex read-only **cross-chapter data/symbol/citation** check | Multi-chapter logical progression ("方法越复杂效果越应环环相扣"), Wikipedia/domain Chinese terminology, zero AI/agent scars, advisor-chapter anchor alignment. |
 
-### Three-Layer Style & Quality Anchors (Writer-Side ONLY — Never Leak Exemplar Prose)
-Support up to three explicit anchors in `loop_state_paper.json` (`--anchor`):
-1. **Exemplar Anchor (范文锚点)**: Top published paper or model dissertation (e.g. `马金洺.pdf`) for structural proportions, section cadence, figure density, and slimming. (Can also run ARIS's `tools/extract_paper_style.py` for structural profile.)
-2. **House-Style Anchor (个人历史论文习惯锚点)**: User's prior accepted paper (e.g. `RE-SAC/paper/paper.tex`) for recurring personal conventions (funding acknowledgment wording, author surname-first ordering, no bold/italic in body prose except math symbols, sentence-case headings, citation/map styling).
-3. **Advisor Anchor (导师批注锚点)**: Once an advisor annotates and approves a chapter (e.g. Chapter 1), promote it to the **highest-priority style & granularity anchor** and re-align remaining chapters to match it.
+### Mandatory Anchor Set: **1–2 Experts + 4–8 Strong Offline Data** (Minimum ≥5 Papers, Quality Over Quantity)
+Before writing OR doing a major structural audit of ANY paper or thesis, build a **distribution anchor set of at least 5 high-signal papers** (`references/venue-tiers-and-formats.md` §3):
+1. **1–2 `Expert` Anchors** (`--expert-anchor`): Top published exemplars in the exact target venue/sub-field (or top group/university dissertations like `马金洺.pdf`, `刘鹏杰`). Defines the gold-standard backbone, cadence, and visual polish.
+2. **4–8 `Offline Data` Anchors** (`--offline-anchor`, **宁缺毋滥 — never pad with weak papers**): Auto-harvested from three sources in priority order:
+   - (a) Existing project `reference/` / `reference thesis/` / group papers;
+   - (b) **Core strongly-related papers cited/compared in prior ChatGPT `6 Pro` / Gemini diagnosis & chat logs** (e.g., `workflow/03_diagnosis/`, `markdown/`, `ROADMAP.md` — such as the key references GPT-6 Pro repeatedly named during `Asumption Agent` audits);
+   - (c) Targeted web / arXiv / DBLP / Semantic Scholar search to bring total high-relevance anchors to 5–10 (download real PDFs/LaTeX/metadata into `paper/anchors/`).
+3. **Optional Overlays (`--anchor`)**: Personal **House-Style Anchor** (prior accepted paper like `RE-SAC/paper/paper.tex`) and **Advisor-Approved Anchor** (once the advisor marks up Chapter 1, promote it to highest-priority style & granularity anchor).
+
+**Three Distribution Laws (Extract into `paper/DISTRIBUTION_PROFILE.md`)**:
+- **In-Distribution Backbone (分布一致，允许框架内创新)**: You do NOT need to copy an Expert rigidly; innovate freely in method and story *inside* the target community's structural and stylistic distribution.
+- **OOD Forbidden Zone (他们全都不做的事 = 默认禁区)**: If NONE of the 1–2 Experts + 4–8 Offline Data do something (e.g., putting `.py` filenames, internal version tags `v75`/`M10.2.1`, hash tables, defensive audit disclaimers, or `【】`/`「」` in the manuscript), treat it as out-of-distribution and **forbid it by default**.
+- **Common-Support Structural Gap (他们普遍做了而我们没做的 = 显式标缺口)**: If Experts + Offline Data consistently include a structural element, baseline type, ablation, or visualization that our draft lacks, flag it explicitly as a structural gap (and emit `<!-- DATA_NEEDED: ... -->` or a separate gap list — never silently skip or fabricate).
+- **Writer-Side Isolation**: Use anchors for distribution, structure, and Wikipedia/domain terminology calibration ONLY — NEVER copy prose/claims, and NEVER pass anchor profiles to Codex zero-context truth auditors.
 
 ---
 
 ## 2. End-to-End Writing & Revision Pipeline
 
-### Stage 1: Narrative Blueprint, Acceptance Contract & Terminology Lock
-Before writing substantial prose (skip only if revising an already-frozen draft):
-1. **Distill Truth Boundaries**: Extract exact verified results, scope qualifiers (e.g. "revised Option B", forward-only fixes that do not retroactively alter legacy experiments), and negative-result attributions (theoretical limitation vs engineering artifact).
-2. **Write `paper/PAPER_PLAN.md`**:
+### Stage 1: Distribution Profile, Narrative Blueprint, Acceptance Contract & Terminology Lock
+Before writing substantial prose (or before editing an existing draft/thesis):
+1. **Build `paper/DISTRIBUTION_PROFILE.md`** from the `1–2 Expert + 4–8 Offline Data` anchor set (backbone skeleton, OOD forbidden list, common-support gap checklist, and canonical Wikipedia/domain terminology distribution).
+   - **Audit-First Rule (for existing drafts / theses)**: When auditing an existing manuscript against the anchor distribution, **FIRST generate a pure systemic issue & gap report (`01_distribution_gap_audit.md`) WITHOUT modifying or rewriting any manuscript chapter yet**; apply edits only after triage/alignment!
+2. **Distill Truth Boundaries**: Extract exact verified results, scope qualifiers (e.g. "revised Option B", forward-only fixes that do not retroactively alter legacy experiments), and negative-result attributions (theoretical limitation vs engineering artifact).
+3. **Write `paper/PAPER_PLAN.md`**:
    - **One-Sentence Contribution Test**: If the core contribution cannot be stated in one falsifiable sentence, align framing with the user before drafting.
    - **Claims-Evidence Matrix**: Every headline claim maps to exact raw result files/tables/theorems; every experiment has an explicit argumentative duty.
-   - **Section & Page Budget** calibrated to venue tier and anchors.
+   - **Section & Page Budget** calibrated to venue tier and `DISTRIBUTION_PROFILE.md`.
    - **Figure & Table Plan**: Categorized into `data_plot` / `architecture_vector` / `concept_intuition` / `comparison_table`.
-   - **Gap Inventory**: Missing experiments/numbers recorded explicitly — NEVER fabricate; use `<!-- DATA_NEEDED: GAP_ID — description -->` in drafts until real data arrives.
-3. **Write Lightweight `paper/PAPER_ACCEPTANCE_CONTRACT.md`** (10–15 checkable yes/no assertions — NO bloated SHA-hashing bureaucracy): every headline number traces to a raw file, required scope qualifiers appear in Abstract/Intro, page limit & anonymization rules hold, every figure is legible at print scale.
-4. **Initialize `paper/TERMINOLOGY_AND_SYMBOLS.md`**: Canonical mapping of every concept (one English term -> one Chinese term; aligned with Wikipedia/domain convention, e.g. `contraction mapping` -> `压缩映射`, never mixing `简易仿真/快速仿真/自建仿真`) and every math symbol (domain, meaning, first-defined section).
+   - **Gap Inventory**: Missing experiments/numbers recorded explicitly (in `GAP_REPORT` or inline `<!-- DATA_NEEDED: GAP_ID — description -->`) — NEVER fabricate.
+4. **Write Lightweight `paper/PAPER_ACCEPTANCE_CONTRACT.md`** (10–15 checkable yes/no assertions — NO bloated SHA-hashing bureaucracy): every headline number traces to a raw file, required scope qualifiers appear in Abstract/Intro, zero OOD artifacts, page limit & anonymization rules hold, every figure is legible at print scale.
+5. **Initialize `paper/TERMINOLOGY_AND_SYMBOLS.md`**: Canonical mapping of every concept calibrated against `DISTRIBUTION_PROFILE.md` + Wikipedia/domain conventions (one English term -> one Chinese term; e.g., `contraction mapping` -> `压缩映射`, never mixing `简易仿真/快速仿真/自建仿真`) and every math symbol (domain, meaning, first-defined section).
 
 ### Stage 2: Three-Channel Figure & Table Generation (Read `references/audit-and-figure-protocols.md`)
 1. **Channel A — Data Plots & Tables (100% Grounded)**: Always generate from raw experiment logs / frozen ledgers via standalone reproducible Python scripts (`figures/gen_fig*.py`). Verify every plotted number against raw files; inspect rendered outputs for clipped labels, tiny fonts, or legend overlap BEFORE inserting.

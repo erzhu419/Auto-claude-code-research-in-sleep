@@ -1610,8 +1610,18 @@ def test_paper_loop_dual_track_config_and_read_only_truth_audit_guard(
                 "docx",
                 "--target-venue",
                 "中南大学博士学位论文",
-                "--anchor",
+                "--expert-anchor",
                 "/docs/马金洺.pdf",
+                "--expert-anchor",
+                "/docs/刘鹏杰.pdf",
+                "--offline-anchor",
+                "/docs/offline_1.pdf",
+                "--offline-anchor",
+                "/docs/offline_2.pdf",
+                "--offline-anchor",
+                "/docs/offline_3.pdf",
+                "--offline-anchor",
+                "/docs/offline_4.pdf",
                 "--anchor",
                 "/docs/导师批注_第1章.docx",
                 "--enable-kill-argument",
@@ -1634,9 +1644,11 @@ def test_paper_loop_dual_track_config_and_read_only_truth_audit_guard(
     assert cfg["steps"]["truth_audit"]["forbid_prose_edits"] is True
     assert cfg["steps"]["kill_argument_web"]["enabled"] is True
     assert cfg["steps"]["kill_argument_web"]["alias"] == "thesis-kill-gpt"
-    assert len(cfg["reference_anchors"]) == 2
+    assert len(cfg["expert_anchors"]) == 2
+    assert len(cfg["offline_anchors"]) == 4
+    assert len(cfg["reference_anchors"]) == 1
 
-    # 2. next-round prompt pack surfaces dual-track division, anti-拧巴, De-AI, and PDF visual scan
+    # 2. next-round prompt pack surfaces dual-track division, expert+offline distribution anchors, anti-拧巴, De-AI, and PDF visual scan
     assert loop_controller.main(["next-round", str(proj), "--loop-type", "paper", "--slug", "ch1_anchor"]) == 0
     nr = json.loads(capsys.readouterr().out)
     ptxt = Path(nr["prompt_injection_md"]).read_text(encoding="utf-8")
@@ -1644,6 +1656,9 @@ def test_paper_loop_dual_track_config_and_read_only_truth_audit_guard(
     assert "format=docx" in ptxt
     assert "DISABLED" in ptxt
     assert "ENABLED (read-only numeric/citation/repro only)" in ptxt
+    assert "experts=2" in ptxt and "offline_data=4" in ptxt
+    assert "OOD-forbidden" in ptxt
+    assert "Anchor Coverage Reminder" not in ptxt
     assert "牵一发动全身" in ptxt
     assert "TRUE_DEFECT" in ptxt
 
@@ -1705,6 +1720,7 @@ def test_paper_writing_relay_skill_assets_present_and_well_formed() -> None:
     assert "read-only" in text
     assert "牵一发动全身" in text
     assert "DATA_NEEDED" in text
+    assert "DISTRIBUTION_PROFILE.md" in text
     assert "scheduler.py wait-for" in text
     for ref_name in (
         "writing-craft-and-de-ai.md",
