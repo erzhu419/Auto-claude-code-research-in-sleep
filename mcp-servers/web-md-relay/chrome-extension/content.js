@@ -976,9 +976,181 @@
     return false;
   }
 
-  function extractMarkdownFromTurn(site, turnEl) {
+  function findChatGPTAllTurnsByActionBar() {
+    const main = findActiveMain("chatgpt");
+    const composer = findComposer("chatgpt");
+    const copyBtns = Array.from(main.querySelectorAll("button[aria-label]")).filter((b) => {
+      if (!isLaidOut(b)) return false;
+      const lbl = (b.getAttribute("aria-label") || "").trim();
+      return /^(copy|copy response|copy message|复制|复制消息|复制回复)$/i.test(lbl);
+    });
+    if (!copyBtns.length) return [];
+
+    const assistantSiblingRe =
+      /^(read aloud|share|sources|more actions|regenerate|switch model|good response|bad response|try again|朗读|分享|来源|更多操作|重新生成|切换模型|好回复|坏回复|赞|踩)$/i;
+
+    const anchors = [];
+    const seenBars = new Set();
+    for (const copyBtn of copyBtns) {
+      let bar = copyBtn.parentElement;
+      for (let up = 0; up < 3 && bar && bar.parentElement; up++) {
+        const btns = Array.from(bar.querySelectorAll("button[aria-label]"));
+        if (btns.length >= 2) break;
+        bar = bar.parentElement;
+      }
+      if (!bar || seenBars.has(bar)) continue;
+      if (composer && bar.contains(composer)) continue;
+      seenBars.add(bar);
+      const siblingLabels = Array.from(bar.querySelectorAll("button[aria-label]")).map((b) =>
+        (b.getAttribute("aria-label") || "").trim()
+      );
+      const role = siblingLabels.some((lbl) => assistantSiblingRe.test(lbl)) ? "assistant" : "user";
+      anchors.push({ role, bar });
+    }
+    if (!anchors.length) return [];
+
+    const allBars = anchors.map((a) => a.bar);
+    const nonButtonTextLen = (el) => {
+      if (!el) return 0;
+      const clone = el.cloneNode(true);
+      for (const b of clone.querySelectorAll("button, svg, script, style")) {
+        b.remove();
+      }
+      return (clone.textContent || "").replace(/\s+/g, " ").trim().length;
+    };
+    const hasProseContent = (el) => {
+      if (!el) return false;
+      for (const n of el.querySelectorAll("p, h1, h2, h3, h4, h5, h6, table, ul, ol, pre, .cm-editor")) {
+        if (!n.closest("button") && (n.textContent || "").trim().length > 0) {
+          return true;
+        }
+      }
+      return nonButtonTextLen(el) >= 120;
+    };
+
+    const items = [];
+    const seenEls = new Set();
+    for (const anchor of anchors) {
+      let cur = anchor.bar;
+      let turnEl = null;
+      while (cur && cur.parentElement && cur.parentElement !== main && cur.parentElement !== document.body) {
+        const par = cur.parentElement;
+        if (composer && par.contains(composer)) break;
+        if (allBars.some((other) => other !== anchor.bar && par.contains(other))) break;
+        cur = par;
+        if (anchor.role === "assistant") {
+          if (hasProseContent(cur)) {
+            turnEl = cur;
+            break;
+          }
+        } else {
+          if (nonButtonTextLen(cur) > 0) {
+            turnEl = cur;
+          }
+        }
+      }
+      if (!turnEl) turnEl = cur;
+      if (turnEl && !seenEls.has(turnEl)) {
+        seenEls.add(turnEl);
+        items.push({ role: anchor.role, el: turnEl });
+      }
+    }
+    return items;
+  }
+
+  function findAllConversationTurns(site) {
+    if (site === "chatgpt") {
+      const main = findActiveMain("chatgpt");
+      const assistantEls = findAssistantTurnContainers("chatgpt");
+      let userEls = Array.from(main.querySelectorAll('[data-message-author-role="user"]'));
+      if (!userEls.length) {
+        const byBars = findChatGPTAllTurnsByActionBar();
+        userEls = byBars.filter((t) => t.role === "user").map((t) => t.el);
+      }
+      if (!userEls.length) {
+        for (const aEl of assistantEls) {
+          const stack = aEl.querySelector && aEl.querySelector('[data-spacing="activity"]');
+          if (stack && stack.children.length > 0) {
+            for (const child of Array.from(stack.children)) {
+              if (isChatGPTUserBlock(child)) userEls.push(child);
+            }
+          }
+        }
+      }
+      const combined = [
+        ...userEls.map((el) => ({ role: "user", el })),
+        ...assistantEls.map((el) => ({ role: "assistant", el })),
+      ];
+      combined.sort((a, b) => {
+        if (a.el === b.el) return a.role === "user" ? -1 : 1;
+        // If an assistant wrapper contains a user block (2026 activityStack), user always precedes assistant
+        if (a.el.contains && a.el.contains(b.el) && a.role === "assistant" && b.role === "user") return 1;
+        if (b.el.contains && b.el.contains(a.el) && b.role === "assistant" && a.role === "user") return -1;
+        if (a.el.compareDocumentPosition) {
+          const pos = a.el.compareDocumentPosition(b.el);
+          if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
+          if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
+        }
+        return 0;
+      });
+      return combined;
+    }
+    if (site === "gemini") {
+      const both = Array.from(document.querySelectorAll("user-query, model-response"));
+      if (both.length) {
+        return both.map((el) => ({
+          role: el.tagName.toUpperCase() === "USER-QUERY" ? "user" : "assistant",
+          el,
+        }));
+      }
+      return findAssistantTurnContainers(site).map((el) => ({ role: "assistant", el }));
+    }
+    return [];
+  }
+
+  function extractUserTurnMarkdown(site, turnEl, svgCollector, maxInlineSvgs) {
     if (!turnEl) return "";
     const extractor = window.ARIS_MD_EXTRACT;
+    let target = turnEl;
+    if (site === "chatgpt") {
+      const preWrap = turnEl.querySelector && (turnEl.querySelector(".whitespace-pre-wrap") || turnEl.querySelector(".markdown"));
+      if (preWrap) target = preWrap;
+    } else if (site === "gemini") {
+      const q = turnEl.querySelector && (turnEl.querySelector(".query-text") || turnEl.querySelector(".query-content"));
+      if (q) target = q;
+    }
+    let md = "";
+    if (extractor && typeof extractor.domToMarkdown === "function") {
+      md = svgCollector
+        ? extractor.domToMarkdown(target, { svgCollector, maxInlineSvgs: maxInlineSvgs || 300 })
+        : extractor.domToMarkdown(target);
+    } else {
+      md = (target.innerText || "").trim();
+    }
+    md = md.replace(/^(?:\*{0,2}(?:你说|You said)\s*[:：]?\*{0,2}\s*\n+)+/i, "").trim();
+    return md;
+  }
+
+  function extractTurnContent(site, turnEl, opts) {
+    if (!turnEl) return { markdown: "", inlineSvgs: [] };
+    const extractor = window.ARIS_MD_EXTRACT;
+    const collectSvgs = Boolean(opts && (opts.collectSvgs || Array.isArray(opts.svgCollector)));
+    const svgCollector = Array.isArray(opts && opts.svgCollector)
+      ? opts.svgCollector
+      : collectSvgs
+      ? []
+      : null;
+    const maxInlineSvgs = Number(opts && opts.maxInlineSvgs) || 100;
+    const extractOne = (el) => {
+      if (!el) return "";
+      if (extractor && typeof extractor.domToMarkdown === "function") {
+        return svgCollector
+          ? extractor.domToMarkdown(el, { svgCollector, maxInlineSvgs })
+          : extractor.domToMarkdown(el);
+      }
+      return (el.innerText || "").trim();
+    };
+
     let contentRoot = turnEl;
 
     if (site === "chatgpt") {
@@ -992,11 +1164,11 @@
           if (isChatGPTThoughtSummaryBlock(child)) continue;
           // Skip pure action bar if nested
           if (child.classList && child.classList.contains("turn-action-controls")) continue;
-          const md = extractor ? extractor.domToMarkdown(child) : (child.innerText || "").trim();
+          const md = extractOne(child);
           if (md) assistantParts.push(md);
         }
         if (assistantParts.length) {
-          return assistantParts.join("\n\n").trim();
+          return { markdown: assistantParts.join("\n\n").trim(), inlineSvgs: svgCollector || [] };
         }
       }
 
@@ -1011,11 +1183,10 @@
         if (topMd.length === 1) {
           contentRoot = topMd[0];
         } else {
-          return topMd
-            .map((n) => (extractor ? extractor.domToMarkdown(n) : n.innerText || ""))
-            .filter(Boolean)
-            .join("\n\n")
-            .trim();
+          return {
+            markdown: topMd.map((n) => extractOne(n)).filter(Boolean).join("\n\n").trim(),
+            inlineSvgs: svgCollector || [],
+          };
         }
       }
     } else if (site === "gemini") {
@@ -1027,10 +1198,11 @@
       if (mc) contentRoot = mc;
     }
 
-    if (extractor && typeof extractor.domToMarkdown === "function") {
-      return extractor.domToMarkdown(contentRoot);
-    }
-    return (contentRoot.innerText || "").trim();
+    return { markdown: extractOne(contentRoot), inlineSvgs: svgCollector || [] };
+  }
+
+  function extractMarkdownFromTurn(site, turnEl) {
+    return extractTurnContent(site, turnEl, { collectSvgs: false }).markdown;
   }
 
   function extractThoughtsFromTurn(site, turnEl) {
@@ -1780,11 +1952,91 @@
           });
           return;
         }
+
         const last = turns[turns.length - 1];
-        const md = extractMarkdownFromTurn(site, last);
         const thoughts = extractThoughtsFromTurn(site, last);
+
+        if (msg.all_turns) {
+          const allTurns = findAllConversationTurns(site);
+          const sharedSvgs = [];
+          const sections = [];
+          let userIdx = 0;
+          let asstIdx = 0;
+          for (const item of allTurns) {
+            if (item.role === "user") {
+              const umd = extractUserTurnMarkdown(site, item.el, sharedSvgs, 300);
+              if (umd) {
+                userIdx += 1;
+                sections.push(`## User (Turn ${userIdx})\n\n${umd}`);
+              }
+            } else {
+              const ext = extractTurnContent(site, item.el, {
+                collectSvgs: true,
+                svgCollector: sharedSvgs,
+                maxInlineSvgs: 300,
+              });
+              if (ext.markdown) {
+                asstIdx += 1;
+                sections.push(`## Assistant (Turn ${asstIdx})\n\n${ext.markdown}`);
+              }
+            }
+          }
+          if (!sections.length) {
+            sendResponse({ ok: false, error: "No non-empty turns extracted from conversation.", site, url: location.href });
+            return;
+          }
+          const rawTitle = (document.title || "").replace(/\s*[-|–—]\s*(ChatGPT|Google Gemini)$/i, "").trim();
+          const header =
+            rawTitle && !/^(ChatGPT|Google Gemini)$/i.test(rawTitle) ? `# ${rawTitle}\n\n` : "";
+          const fullMd = header + sections.join("\n\n---\n\n");
+          sendResponse({
+            ok: true,
+            site,
+            url: location.href,
+            title: document.title,
+            model_label: detectModelLabel(site),
+            turn_model_slug: extractTurnModelSlug(site, last),
+            thinking_sec: extractThinkingDurationSec(site, last, thoughts),
+            downgrade_notice: detectRateLimitOrDowngradeNotice(site),
+            thread_limit_reached: Boolean(limitReason),
+            thread_limit_reason: limitReason,
+            suggested_new_thread_url: deriveNewChatUrl(site, location.href),
+            markdown: fullMd,
+            inline_svgs: sharedSvgs,
+            turns_count: sections.length,
+            user_turns_count: userIdx,
+            assistant_turns_count: asstIdx,
+            thoughts,
+          });
+          return;
+        }
+
+        let targetTurn = last;
+        if (msg.turn_index !== undefined && msg.turn_index !== null) {
+          let idx = Number(msg.turn_index);
+          if (!Number.isInteger(idx)) {
+            sendResponse({ ok: false, error: `Invalid turn_index: ${msg.turn_index}`, site, url: location.href });
+            return;
+          }
+          if (idx < 0) idx = turns.length + idx;
+          if (idx < 0 || idx >= turns.length) {
+            sendResponse({
+              ok: false,
+              error: `turn_index ${msg.turn_index} out of range (assistant turns: ${turns.length})`,
+              site,
+              url: location.href,
+            });
+            return;
+          }
+          targetTurn = turns[idx];
+        }
+
+        const extracted = extractTurnContent(site, targetTurn, { collectSvgs: true, maxInlineSvgs: 200 });
+        const md = extracted.markdown;
+        const inlineSvgs = extracted.inlineSvgs || [];
+        const targetThoughts = targetTurn === last ? thoughts : extractThoughtsFromTurn(site, targetTurn);
         if (!md) {
-          sendResponse({ ok: false, error: "Latest assistant reply is empty.", site, url: location.href });
+          sendResponse({ ok: false, error: "Selected assistant reply is empty.", site, url: location.href });
           return;
         }
         sendResponse({
@@ -1793,14 +2045,16 @@
           url: location.href,
           title: document.title,
           model_label: detectModelLabel(site),
-          turn_model_slug: extractTurnModelSlug(site, last),
-          thinking_sec: extractThinkingDurationSec(site, last, thoughts),
+          turn_model_slug: extractTurnModelSlug(site, targetTurn),
+          thinking_sec: extractThinkingDurationSec(site, targetTurn, targetThoughts),
           downgrade_notice: detectRateLimitOrDowngradeNotice(site),
           thread_limit_reached: Boolean(limitReason),
           thread_limit_reason: limitReason,
           suggested_new_thread_url: deriveNewChatUrl(site, location.href),
           markdown: md,
-          thoughts,
+          inline_svgs: inlineSvgs,
+          assistant_turns_count: turns.length,
+          thoughts: targetThoughts,
         });
         return;
       }
@@ -1943,15 +2197,19 @@
           return;
         }
 
+        const extracted = extractTurnContent(site, lastTurn, { collectSvgs: true });
+        const finalMd = extracted.markdown || lastMd;
+        const inlineSvgs = extracted.inlineSvgs || [];
         const thoughts = extractThoughtsFromTurn(site, lastTurn);
         const limitReason = detectThreadLengthLimit(site);
         sendResponse({
           ok: true,
           phase: "idle_with_new_reply",
-          markdown: lastMd,
+          markdown: finalMd,
+          inline_svgs: inlineSvgs,
           thoughts,
           signature: lastSig,
-          current_chars: lastMd.length,
+          current_chars: finalMd.length,
           model_label: detectModelLabel(site),
           turn_model_slug: extractTurnModelSlug(site, lastTurn),
           thinking_sec: extractThinkingDurationSec(site, lastTurn, thoughts),

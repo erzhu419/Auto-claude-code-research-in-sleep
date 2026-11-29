@@ -93,9 +93,10 @@
     return `\n\n${fence}${lang || ""}\n${clean}\n${fence}\n\n`;
   }
 
-  function serializeTable(tableEl) {
+  function serializeTable(tableEl, ctx) {
     const rows = Array.from(tableEl.querySelectorAll("tr"));
     if (!rows.length) return "";
+    const cellCtx = Object.assign({}, ctx || {}, { inlineOnly: true });
     const matrix = [];
     for (const row of rows) {
       const cells = Array.from(row.children).filter(
@@ -104,7 +105,7 @@
       if (!cells.length) continue;
       matrix.push(
         cells.map((cell) =>
-          serializeChildren(cell, { inlineOnly: true })
+          serializeChildren(cell, cellCtx)
             .replace(/\s*\n+\s*/g, " ")
             .replace(/\|/g, "\\|")
             .trim()
@@ -124,13 +125,14 @@
     return "\n\n" + [header, sep, ...body].join("\n") + "\n\n";
   }
 
-  function serializeList(listEl, depth, ordered) {
+  function serializeList(listEl, depth, ordered, ctx) {
     const items = Array.from(listEl.children).filter(
       (c) => c.tagName && c.tagName.toUpperCase() === "LI"
     );
     if (!items.length) return "";
     const startNum = ordered ? parseInt(listEl.getAttribute("start") || "1", 10) || 1 : 1;
     const indent = "  ".repeat(depth);
+    const childCtx = Object.assign({}, ctx || {}, { depth: depth + 1, inlineOnly: false });
     const out = [];
     items.forEach((li, idx) => {
       const marker = ordered ? `${startNum + idx}. ` : "- ";
@@ -139,10 +141,10 @@
       for (const child of Array.from(li.childNodes)) {
         if (child.nodeType === 1 && /^(UL|OL)$/i.test(child.tagName)) {
           subLists.push(
-            serializeList(child, depth + 1, child.tagName.toUpperCase() === "OL")
+            serializeList(child, depth + 1, child.tagName.toUpperCase() === "OL", ctx)
           );
         } else {
-          parts.push(serializeNode(child, { depth: depth + 1 }));
+          parts.push(serializeNode(child, childCtx));
         }
       }
       const mainText = parts
@@ -156,6 +158,90 @@
       out.push(line);
     });
     return (depth === 0 ? "\n\n" : "\n") + out.join("\n") + (depth === 0 ? "\n\n" : "");
+  }
+
+  function decodeDataSvgUri(src) {
+    if (typeof src !== "string") return null;
+    const m = src.match(/^data:image\/svg\+xml([^,]*),(.*)$/is);
+    if (!m) return null;
+    const meta = (m[1] || "").toLowerCase();
+    const payload = m[2] || "";
+    if (!payload) return null;
+    let svgText = "";
+    try {
+      if (/;base64\b/i.test(meta)) {
+        const cleaned = payload.replace(/\s+/g, "");
+        if (typeof Buffer !== "undefined") {
+          svgText = Buffer.from(cleaned, "base64").toString("utf8");
+        } else if (typeof atob === "function") {
+          const bin = atob(cleaned);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          svgText = typeof TextDecoder !== "undefined" ? new TextDecoder("utf-8").decode(bytes) : bin;
+        }
+      } else {
+        try {
+          svgText = decodeURIComponent(payload);
+        } catch (_e) {
+          svgText = payload
+            .replace(/%3C/gi, "<")
+            .replace(/%3E/gi, ">")
+            .replace(/%22/g, '"')
+            .replace(/%27/g, "'")
+            .replace(/%20/g, " ")
+            .replace(/%0A/gi, "\n")
+            .replace(/%23/g, "#")
+            .replace(/%25/g, "%");
+        }
+      }
+    } catch (_err) {
+      return null;
+    }
+    const trimmed = (svgText || "").trim();
+    if (!trimmed || !/<svg[\s>]/i.test(trimmed)) return null;
+    return trimmed;
+  }
+
+  function encodeUtf8Base64(text) {
+    if (typeof Buffer !== "undefined") {
+      const buf = Buffer.from(text, "utf8");
+      return { contentBase64: buf.toString("base64"), fileSize: buf.length };
+    }
+    const bytes =
+      typeof TextEncoder !== "undefined"
+        ? new TextEncoder().encode(text)
+        : new Uint8Array(Array.from(unescape(encodeURIComponent(text))).map((c) => c.charCodeAt(0)));
+    let binary = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return { contentBase64: btoa(binary), fileSize: bytes.length };
+  }
+
+  function sanitizeSvgSlug(label) {
+    if (!label) return "";
+    const cleaned = String(label)
+      .replace(/[^\w\u4e00-\u9fff-]+/g, "_")
+      .replace(/^_+|_+$/g, "")
+      .slice(0, 40);
+    return cleaned;
+  }
+
+  function extractInlineSvgLabel(svgXml, fallbackAlt) {
+    if (fallbackAlt && fallbackAlt.trim()) return fallbackAlt.trim();
+    const titleMatch = svgXml.match(/<title[^>]*>([^<]+)<\/title>/i);
+    if (titleMatch && titleMatch[1] && titleMatch[1].trim()) {
+      return titleMatch[1].trim();
+    }
+    const texts = [];
+    const re = /<text\b[^>]*>([\s\S]*?)<\/text>/gi;
+    let m;
+    while ((m = re.exec(svgXml)) !== null && texts.length < 3) {
+      const t = m[1].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+      if (t && t.length > 1) texts.push(t);
+    }
+    return texts.join(" - ").slice(0, 60);
   }
 
   function serializeChildren(el, ctx) {
@@ -241,22 +327,22 @@
     // 4. Headings
     if (/^H[1-6]$/.test(tag)) {
       const level = parseInt(tag[1], 10);
-      const text = serializeChildren(el, { inlineOnly: true }).trim();
+      const text = serializeChildren(el, Object.assign({}, context, { inlineOnly: true })).trim();
       if (!text) return "";
       return `\n\n${"#".repeat(level)} ${text}\n\n`;
     }
 
     // 5. Tables
     if (tag === "TABLE") {
-      return serializeTable(el);
+      return serializeTable(el, context);
     }
 
     // 6. Lists
     if (tag === "UL") {
-      return serializeList(el, context.depth || 0, false);
+      return serializeList(el, context.depth || 0, false, context);
     }
     if (tag === "OL") {
-      return serializeList(el, context.depth || 0, true);
+      return serializeList(el, context.depth || 0, true, context);
     }
 
     // 7. Blockquotes
@@ -285,10 +371,47 @@
     }
     if (tag === "A") {
       const href = (el.getAttribute && el.getAttribute("href")) || "";
-      const text = serializeChildren(el, { inlineOnly: true }).trim();
+      const text = serializeChildren(el, Object.assign({}, context, { inlineOnly: true })).trim();
       if (!text && !href) return "";
       if (!href || href.startsWith("javascript:") || text === href) return text || href;
       return `[${text || href}](${href})`;
+    }
+    if (tag === "IMG") {
+      const src = (el.getAttribute && el.getAttribute("src")) || "";
+      const altAttr = (el.getAttribute && (el.getAttribute("alt") || el.getAttribute("aria-label") || el.getAttribute("title"))) || "";
+      if (/^data:image\/svg\+xml\b/i.test(src)) {
+        const svgXml = decodeDataSvgUri(src);
+        if (svgXml) {
+          const label = extractInlineSvgLabel(svgXml, altAttr);
+          if (Array.isArray(context.svgCollector)) {
+            const maxSvgs = Number(context.maxInlineSvgs) || 100;
+            if (context.svgCollector.length < maxSvgs) {
+              const idx = context.svgCollector.length + 1;
+              const slug = sanitizeSvgSlug(label);
+              const filename = `svg_${String(idx).padStart(2, "0")}${slug ? "_" + slug : ""}.svg`;
+              const placeholder = `{{ARIS_SVG_LINK:${filename}}}`;
+              const enc = encodeUtf8Base64(svgXml);
+              context.svgCollector.push({
+                index: idx,
+                filename,
+                placeholder,
+                alt: label || `SVG Diagram ${idx}`,
+                contentBase64: enc.contentBase64,
+                fileSize: enc.fileSize,
+                mime: "image/svg+xml",
+                source: "inline_data_svg",
+              });
+              const safeAlt = (label || `SVG Diagram ${idx}`).replace(/[\[\]\r\n]+/g, " ").trim();
+              return context.inlineOnly
+                ? `![${safeAlt}](${placeholder})`
+                : `\n\n![${safeAlt}](${placeholder})\n\n`;
+            }
+          }
+          const safeAlt = (label || "SVG Diagram").replace(/[\[\]\r\n]+/g, " ").trim();
+          return context.inlineOnly ? `![${safeAlt}](${src})` : `\n\n![${safeAlt}](${src})\n\n`;
+        }
+      }
+      return "";
     }
     if (tag === "BR") return "\n";
     if (tag === "HR") return "\n\n---\n\n";
@@ -309,8 +432,30 @@
     return inner;
   }
 
-  function domToMarkdown(rootEl) {
+  function domToMarkdownWithAssets(rootEl, opts) {
+    if (!rootEl) return { markdown: "", inlineSvgs: [] };
+    const options = opts || {};
+    const svgCollector = Array.isArray(options.svgCollector) ? options.svgCollector : [];
+    const maxInlineSvgs = Number(options.maxInlineSvgs) || 100;
+    const raw = serializeNode(rootEl, {
+      depth: 0,
+      inlineOnly: false,
+      svgCollector,
+      maxInlineSvgs,
+    });
+    const markdown = raw
+      .replace(/\u00A0/g, " ")
+      .replace(/[ \t]+\n/g, "\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+    return { markdown, inlineSvgs: svgCollector };
+  }
+
+  function domToMarkdown(rootEl, opts) {
     if (!rootEl) return "";
+    if (opts && Array.isArray(opts.svgCollector)) {
+      return domToMarkdownWithAssets(rootEl, opts).markdown;
+    }
     const raw = serializeNode(rootEl, { depth: 0, inlineOnly: false });
     return raw
       .replace(/\u00A0/g, " ")
@@ -319,7 +464,7 @@
       .trim();
   }
 
-  const api = { domToMarkdown };
+  const api = { domToMarkdown, domToMarkdownWithAssets, decodeDataSvgUri };
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;
   } else {

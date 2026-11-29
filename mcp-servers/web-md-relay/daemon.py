@@ -438,6 +438,8 @@ class RelayJob:
     include_frontmatter: bool = False
     download_attachments: bool = False
     attachments_dir: str | None = None
+    all_turns: bool = False
+    turn_index: int | None = None
     tab_id: int | None = None
     thread_url: str | None = None
     site: str | None = None
@@ -496,6 +498,8 @@ class RelayJob:
             "attachment_paths": self.attachment_paths,
             "download_attachments": self.download_attachments,
             "attachments_dir": self.attachments_dir,
+            "all_turns": self.all_turns,
+            "turn_index": self.turn_index,
             "downloaded_attachments": self.downloaded_attachments,
             "output_md": self.output_md,
             "meta_path": self.meta_path,
@@ -805,6 +809,8 @@ class RelayHub:
                     response_preview=d.get("response_preview", ""),
                     download_attachments=bool(d.get("download_attachments", False)),
                     attachments_dir=d.get("attachments_dir"),
+                    all_turns=bool(d.get("all_turns", False)),
+                    turn_index=d.get("turn_index"),
                     downloaded_attachments=d.get("downloaded_attachments") or [],
                     meta_path=d.get("meta_path"),
                     finished_at=d.get("finished_at"),
@@ -1316,7 +1322,7 @@ class RelayHub:
                 self._notify_job(job)
                 return
             try:
-                self._write_output_files(
+                final_markdown = self._write_output_files(
                     job,
                     markdown,
                     msg.get("thoughts"),
@@ -1324,8 +1330,8 @@ class RelayHub:
                     msg.get("download_debug") or [],
                 )
                 job.state = "done"
-                job.response_chars = len(markdown)
-                job.response_preview = markdown[:400]
+                job.response_chars = len(final_markdown)
+                job.response_preview = final_markdown[:400]
                 if job.model_downgrade_suspected:
                     job.phase_detail = (
                         f"saved markdown output — WARNING: possible model downgrade ({job.model_downgrade_severity}): "
@@ -1461,7 +1467,90 @@ class RelayHub:
             "skipped": skipped,
         }
 
-    def _finalize_attachment_entry(self, target: Path, dest_dir: Path, mime: str) -> dict[str, Any]:
+    @staticmethod
+    def _decode_data_svg_uri(uri: str) -> bytes | None:
+        m = re.match(r"^data:image/svg\+xml([^,]*),(.*)$", uri.strip(), flags=re.IGNORECASE | re.DOTALL)
+        if not m:
+            return None
+        meta = (m.group(1) or "").lower()
+        payload = m.group(2) or ""
+        if not payload:
+            return None
+        try:
+            if re.search(r";base64\b", meta):
+                raw = base64.b64decode(re.sub(r"\s+", "", payload))
+            else:
+                raw = urllib.parse.unquote(payload).encode("utf-8")
+        except Exception:
+            return None
+        text = raw.decode("utf-8", errors="replace").strip()
+        if not text or not re.search(r"<svg[\s>]", text, flags=re.IGNORECASE):
+            return None
+        return text.encode("utf-8")
+
+    @staticmethod
+    def _sanitize_svg_slug(label: str) -> str:
+        if not label:
+            return ""
+        cleaned = re.sub(r"[^\w\u4e00-\u9fff-]+", "_", label.strip())
+        return cleaned.strip("_")[:40]
+
+    @staticmethod
+    def _extract_svg_label(svg_text: str, fallback_alt: str = "") -> str:
+        if fallback_alt and fallback_alt.strip():
+            return fallback_alt.strip()
+        tm = re.search(r"<title[^>]*>([^<]+)</title>", svg_text, flags=re.IGNORECASE)
+        if tm and tm.group(1).strip():
+            return tm.group(1).strip()
+        texts: list[str] = []
+        for match in re.finditer(r"<text\b[^>]*>([\s\S]*?)</text>", svg_text, flags=re.IGNORECASE):
+            t = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", match.group(1))).strip()
+            if len(t) > 1:
+                texts.append(t)
+                if len(texts) >= 3:
+                    break
+        return " - ".join(texts)[:60]
+
+    @staticmethod
+    def _format_relative_md_link(target: Path, base_dir: Path) -> str:
+        try:
+            rel = os.path.relpath(target, base_dir).replace("\\", "/")
+        except ValueError:
+            rel = str(target).replace("\\", "/")
+        return rel.replace(" ", "%20")
+
+    @staticmethod
+    def _write_unique_attachment_bytes(dest_dir: Path, filename: str, raw_bytes: bytes) -> Path:
+        safe_name = Path(filename or "attachment.bin").name
+        target = dest_dir / safe_name
+        if target.exists():
+            stem, suf = target.stem, target.suffix
+            idx = 1
+            while True:
+                cand = dest_dir / f"{stem}_{idx}{suf}"
+                if not cand.exists():
+                    target = cand
+                    break
+                idx += 1
+        fd, tmp = tempfile.mkstemp(prefix=".att-", suffix=".tmp", dir=dest_dir)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw_bytes)
+            os.replace(tmp, target)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        return target
+
+    def _finalize_attachment_entry(
+        self,
+        target: Path,
+        dest_dir: Path,
+        mime: str,
+        *,
+        source: str = "",
+        alt: str = "",
+    ) -> dict[str, Any]:
         entry: dict[str, Any] = {
             "name": target.name,
             "path": str(target),
@@ -1469,6 +1558,10 @@ class RelayHub:
             "sha256": self._file_sha256(target),
             "mime": mime,
         }
+        if source:
+            entry["source"] = source
+        if alt:
+            entry["alt"] = alt
         if target.suffix.lower() == ".zip" or (target.stat().st_size >= 22 and zipfile.is_zipfile(target)):
             extract_dir = dest_dir / f"{target.stem}_extracted"
             idx = 1
@@ -1482,42 +1575,46 @@ class RelayHub:
                 entry["extract_skipped"] = uz["skipped"]
         return entry
 
-    def _collect_downloaded_attachments(
-        self, job: RelayJob, out_path: Path, downloaded_files: list[dict[str, Any]]
-    ) -> list[dict[str, Any]]:
-        if not downloaded_files:
-            return []
-        dest_dir = (
+    def _attachments_dest_dir(self, job: RelayJob, out_path: Path) -> Path:
+        return (
             normalize_local_path(job.attachments_dir)
             if job.attachments_dir
             else (out_path.parent / "attachments")
         )
+
+    def _collect_downloaded_attachments(
+        self,
+        job: RelayJob,
+        out_path: Path,
+        downloaded_files: list[dict[str, Any]],
+        placeholder_map: dict[str, Path] | None = None,
+    ) -> list[dict[str, Any]]:
+        if not downloaded_files:
+            return []
+        dest_dir = self._attachments_dest_dir(job, out_path)
         dest_dir.mkdir(parents=True, exist_ok=True)
         collected: list[dict[str, Any]] = []
         staging_dirs: set[Path] = set()
         for item in downloaded_files:
+            source = str(item.get("source") or "")
+            alt = str(item.get("alt") or "")
+            placeholder = str(item.get("placeholder") or "")
             # 1) Preferred 100% silent in-memory transfer (zero Chrome download UI, zero Downloads/ folder!)
             b64 = item.get("contentBase64")
             if isinstance(b64, str) and b64:
                 raw_bytes = base64.b64decode(b64)
-                safe_name = Path(item.get("filename") or "attachment.bin").name
-                target = dest_dir / safe_name
-                if target.exists():
-                    stem, suf = target.stem, target.suffix
-                    for idx in range(1, 100):
-                        cand = dest_dir / f"{stem}_{idx}{suf}"
-                        if not cand.exists():
-                            target = cand
-                            break
-                fd, tmp = tempfile.mkstemp(prefix=".att-", suffix=".tmp", dir=dest_dir)
-                try:
-                    with os.fdopen(fd, "wb") as fh:
-                        fh.write(raw_bytes)
-                    os.replace(tmp, target)
-                finally:
-                    if os.path.exists(tmp):
-                        os.unlink(tmp)
-                collected.append(self._finalize_attachment_entry(target, dest_dir, item.get("mime") or ""))
+                target = self._write_unique_attachment_bytes(
+                    dest_dir,
+                    item.get("filename") or "attachment.bin",
+                    raw_bytes,
+                )
+                if placeholder and placeholder_map is not None:
+                    placeholder_map[placeholder] = target
+                collected.append(
+                    self._finalize_attachment_entry(
+                        target, dest_dir, item.get("mime") or "", source=source, alt=alt
+                    )
+                )
                 continue
 
             # 2) Fallback: move staged file from Chrome Downloads
@@ -1534,15 +1631,23 @@ class RelayHub:
             target = dest_dir / safe_name
             if target.exists():
                 stem, suf = target.stem, target.suffix
-                for idx in range(1, 100):
+                idx = 1
+                while True:
                     cand = dest_dir / f"{stem}_{idx}{suf}"
                     if not cand.exists():
                         target = cand
                         break
+                    idx += 1
             if src.parent.name == job.job_id and src.parent.parent.name == "aris-relay":
                 staging_dirs.add(src.parent)
             shutil.move(str(src), str(target))
-            collected.append(self._finalize_attachment_entry(target, dest_dir, item.get("mime") or ""))
+            if placeholder and placeholder_map is not None:
+                placeholder_map[placeholder] = target
+            collected.append(
+                self._finalize_attachment_entry(
+                    target, dest_dir, item.get("mime") or "", source=source, alt=alt
+                )
+            )
         # Clean up empty staging folders inside Windows Downloads/aris-relay/
         for sdir in staging_dirs:
             try:
@@ -1555,6 +1660,55 @@ class RelayHub:
                 pass
         return collected
 
+    def _export_inline_markdown_data_svgs(
+        self,
+        job: RelayJob,
+        out_path: Path,
+        markdown: str,
+        start_index: int = 1,
+    ) -> tuple[str, list[dict[str, Any]]]:
+        if "data:image/svg+xml" not in markdown.lower():
+            return markdown, []
+        pattern = re.compile(
+            r"!\[([^\]]*)\]\((?:<(data:image/svg\+xml[^>\r\n]+)>|(data:image/svg\+xml[^)\s]+))\)",
+            flags=re.IGNORECASE,
+        )
+        dest_dir: Path | None = None
+        extra_collected: list[dict[str, Any]] = []
+        counter = start_index
+
+        def _repl(match: re.Match[str]) -> str:
+            nonlocal dest_dir, counter
+            alt_text = match.group(1) or ""
+            uri = match.group(2) or match.group(3) or ""
+            svg_bytes = self._decode_data_svg_uri(uri)
+            if not svg_bytes:
+                return match.group(0)
+            if dest_dir is None:
+                dest_dir = self._attachments_dest_dir(job, out_path)
+                dest_dir.mkdir(parents=True, exist_ok=True)
+            svg_text = svg_bytes.decode("utf-8", errors="replace")
+            label = self._extract_svg_label(svg_text, alt_text)
+            slug = self._sanitize_svg_slug(label)
+            fname = f"svg_{counter:02d}{('_' + slug) if slug else ''}.svg"
+            counter += 1
+            target = self._write_unique_attachment_bytes(dest_dir, fname, svg_bytes)
+            extra_collected.append(
+                self._finalize_attachment_entry(
+                    target,
+                    dest_dir,
+                    "image/svg+xml",
+                    source="inline_data_svg",
+                    alt=label or target.stem,
+                )
+            )
+            rel_link = self._format_relative_md_link(target, out_path.parent)
+            safe_alt = re.sub(r"[\[\]\r\n]+", " ", alt_text or label or target.stem).strip()
+            return f"![{safe_alt}]({rel_link})"
+
+        rewritten = pattern.sub(_repl, markdown)
+        return rewritten, extra_collected
+
     def _write_output_files(
         self,
         job: RelayJob,
@@ -1562,9 +1716,26 @@ class RelayHub:
         thoughts: str | None,
         downloaded_files: list[dict[str, Any]] | None = None,
         download_debug: list[dict[str, Any]] | None = None,
-    ) -> None:
+    ) -> str:
         out_path = normalize_local_path(job.output_md)
-        body = markdown
+        placeholder_map: dict[str, Path] = {}
+        collected = self._collect_downloaded_attachments(
+            job, out_path, downloaded_files or [], placeholder_map=placeholder_map
+        )
+        rewritten_md = markdown
+        for placeholder, saved_path in placeholder_map.items():
+            if placeholder in rewritten_md:
+                rel_link = self._format_relative_md_link(saved_path, out_path.parent)
+                rewritten_md = rewritten_md.replace(placeholder, rel_link)
+
+        existing_svg_count = sum(1 for item in collected if item.get("source") == "inline_data_svg")
+        rewritten_md, extra_svgs = self._export_inline_markdown_data_svgs(
+            job, out_path, rewritten_md, start_index=existing_svg_count + 1
+        )
+        if extra_svgs:
+            collected.extend(extra_svgs)
+        job.downloaded_attachments = collected
+
         if job.include_frontmatter:
             fm_lines = [
                 "---",
@@ -1575,13 +1746,10 @@ class RelayHub:
                 "---",
                 "",
             ]
-            body = "\n".join(fm_lines) + markdown + "\n"
+            body = "\n".join(fm_lines) + rewritten_md + "\n"
         else:
-            body = markdown + "\n"
+            body = rewritten_md + "\n"
         atomic_write_text(out_path, body)
-
-        collected = self._collect_downloaded_attachments(job, out_path, downloaded_files or [])
-        job.downloaded_attachments = collected
 
         meta_path = out_path.with_suffix(out_path.suffix + ".meta.json")
         meta = {
@@ -1608,7 +1776,7 @@ class RelayHub:
             "attachment_paths": job.attachment_paths,
             "downloaded_attachments": collected,
             "output_md": str(out_path),
-            "response_chars": len(markdown),
+            "response_chars": len(rewritten_md),
             "duration_sec": round(time.time() - job.created_at, 1),
             "captured_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         }
@@ -1618,6 +1786,7 @@ class RelayHub:
             meta["download_debug"] = download_debug
         atomic_write_text(meta_path, json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
         job.meta_path = str(meta_path)
+        return rewritten_md
 
     async def rpc_extension(
         self,
@@ -1757,6 +1926,8 @@ class RelayHub:
             include_frontmatter=bool(req.get("include_frontmatter", False)),
             download_attachments=bool(req.get("download_attachments", False)),
             attachments_dir=resolved_att_dir,
+            all_turns=bool(req.get("all_turns", False)),
+            turn_index=(int(req["turn_index"]) if req.get("turn_index") is not None else None),
             site=target.get("site"),
             tab_id=target.get("tab_id"),
             thread_url=target.get("thread_url"),
@@ -1813,6 +1984,8 @@ class RelayHub:
                     "mode": job.mode,
                     "attachments": wire_atts,
                     "download_attachments": job.download_attachments,
+                    "all_turns": job.all_turns,
+                    "turn_index": job.turn_index,
                     "timeout_sec": job.timeout_sec,
                     "stable_sec": job.stable_sec,
                 }

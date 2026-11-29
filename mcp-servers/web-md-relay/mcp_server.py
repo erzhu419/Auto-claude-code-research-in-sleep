@@ -195,6 +195,14 @@ TOOLS: list[dict[str, Any]] = [
                     "description": "If true, also download generated output attachment cards from the latest reply into attachments_dir.",
                 },
                 "attachments_dir": {"type": "string"},
+                "all_turns": {
+                    "type": "boolean",
+                    "description": "If true, export EVERY user and assistant turn in the entire conversation in chronological order (with all inline SVG diagrams extracted into attachments_dir).",
+                },
+                "turn_index": {
+                    "type": "integer",
+                    "description": "Optional 0-based (or negative, e.g. -1) assistant turn index to export instead of only the latest reply.",
+                },
                 "wait_seconds": {"type": "number", "description": "Seconds to wait for extraction (default 15; use 30 when download_attachments=true)."},
             },
             "required": ["output_md"],

@@ -7,7 +7,7 @@
  */
 
 const DEFAULT_PORT = 18765;
-const EXT_VERSION = "1.0.0";
+const EXT_VERSION = "1.1.0";
 const SITE_HOME = {
   chatgpt: "https://chatgpt.com/",
   gemini: "https://gemini.google.com/app",
@@ -805,9 +805,13 @@ async function runRelayJob(msg) {
 
     await ensureContentScript(tab.tab_id);
 
-    // ── Mode 1: read_last (extract latest existing reply without sending) ──
+    // ── Mode 1: read_last (extract latest existing reply — or full conversation when all_turns=true — without sending) ──
     if (msg.kind === "read_last") {
-      const res = await chrome.tabs.sendMessage(tab.tab_id, { action: "read_last" });
+      const res = await chrome.tabs.sendMessage(tab.tab_id, {
+        action: "read_last",
+        all_turns: Boolean(msg.all_turns),
+        turn_index: msg.turn_index !== undefined ? msg.turn_index : null,
+      });
       if (!res || !res.ok) {
         if (res && res.waiting_human) {
           emit({ event: "failed", error: res.waiting_human, tab_id: tab.tab_id, site: tab.site });
@@ -823,6 +827,7 @@ async function runRelayJob(msg) {
       }
       let downloadedFiles = [];
       let downloadDebug = [];
+      const inlineSvgs = Array.isArray(res.inline_svgs) ? res.inline_svgs : [];
       if (msg.download_attachments) {
         emit({
           event: "progress",
@@ -839,6 +844,9 @@ async function runRelayJob(msg) {
         } catch (dlErr) {
           downloadDebug = [{ error: String(dlErr && dlErr.message ? dlErr.message : dlErr) }];
         }
+      }
+      if (inlineSvgs.length) {
+        downloadedFiles = [...downloadedFiles, ...inlineSvgs];
       }
       emit({
         event: "completed",
@@ -1182,6 +1190,7 @@ async function runRelayJob(msg) {
           if (Date.now() - stableSince >= stableMs) {
             let downloadedFiles = [];
             let downloadDebug = [];
+            const inlineSvgs = Array.isArray(poll.inline_svgs) ? poll.inline_svgs : [];
             if (msg.download_attachments) {
               emit({
                 event: "progress",
@@ -1200,6 +1209,9 @@ async function runRelayJob(msg) {
               } catch (dlErr) {
                 downloadDebug = [{ error: String(dlErr && dlErr.message ? dlErr.message : dlErr) }];
               }
+            }
+            if (inlineSvgs.length) {
+              downloadedFiles = [...downloadedFiles, ...inlineSvgs];
             }
             emit({
               event: "completed",

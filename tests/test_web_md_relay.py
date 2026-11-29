@@ -418,7 +418,7 @@ def test_md_extract_js_with_node() -> None:
 
     js_test = r"""
 const assert = require('assert');
-const { domToMarkdown } = require(process.argv[1]);
+const { domToMarkdown, domToMarkdownWithAssets, decodeDataSvgUri } = require(process.argv[1]);
 
 // Minimal DOM tree mock implementing nodeType, tagName, className, childNodes, children, textContent, getAttribute, querySelector, querySelectorAll
 function el(tag, attrs = {}, children = []) {
@@ -501,6 +501,44 @@ assert(md.includes('```python\ndef f(x):\n    return x + 1\n```'), md);
 assert(md.includes('| Hegel \\| M9 | 0.91 |'), md);
 assert(md.includes('- Fix reset bug\n  - Check seed 42'), md);
 assert(md.includes('- **Verify** ledger'), md);
+
+// Verify data:image/svg+xml extraction (both percent-encoded UTF-8 & base64, including inside lists)
+const rawSvg1 = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 40"><text x="10" y="25">Hegel Revision Blanket</text></svg>';
+const rawSvg2 = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 40"><title>Wormhole Graph</title><rect width="80" height="40"/></svg>';
+const svgTree = el('div', { class: 'markdown' }, [
+  el('p', {}, ['Diagram overview:']),
+  el('img', {
+    src: 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(rawSvg1),
+    alt: 'Architecture Map',
+  }),
+  el('ul', {}, [
+    el('li', {}, [
+      'Nested item ',
+      el('img', {
+        src: 'data:image/svg+xml;base64,' + Buffer.from(rawSvg2, 'utf8').toString('base64'),
+      }),
+    ]),
+  ]),
+  el('img', { src: 'https://example.com/ignored.png', alt: 'Ignored PNG' }),
+]);
+const withAssets = domToMarkdownWithAssets(svgTree);
+assert.strictEqual(withAssets.inlineSvgs.length, 2, 'expected 2 extracted inline SVGs');
+assert.strictEqual(withAssets.inlineSvgs[0].source, 'inline_data_svg');
+assert.strictEqual(withAssets.inlineSvgs[0].mime, 'image/svg+xml');
+assert(withAssets.inlineSvgs[0].filename.startsWith('svg_01_Architecture_Map'), withAssets.inlineSvgs[0].filename);
+assert.strictEqual(
+  Buffer.from(withAssets.inlineSvgs[0].contentBase64, 'base64').toString('utf8'),
+  rawSvg1
+);
+assert(withAssets.inlineSvgs[1].filename.startsWith('svg_02_Wormhole_Graph'), withAssets.inlineSvgs[1].filename);
+assert.strictEqual(
+  Buffer.from(withAssets.inlineSvgs[1].contentBase64, 'base64').toString('utf8'),
+  rawSvg2
+);
+assert(withAssets.markdown.includes(withAssets.inlineSvgs[0].placeholder), withAssets.markdown);
+assert(withAssets.markdown.includes(withAssets.inlineSvgs[1].placeholder), withAssets.markdown);
+assert(!withAssets.markdown.includes('ignored.png'), withAssets.markdown);
+assert.strictEqual(decodeDataSvgUri('data:image/png;base64,AAAA'), null);
 console.log('JS_MD_EXTRACT_OK');
 """
     res = subprocess.run(
@@ -1751,4 +1789,216 @@ def test_paper_writing_relay_skill_assets_present_and_well_formed() -> None:
     assert "scheduler.py wait-for" in research_md
     assert "submit_cpu_batch" in research_md
     assert "paper-writing-relay" in research_md
+
+
+def test_inline_data_svg_auto_export_and_link_rewrite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify automatic silent export of data:image/svg+xml diagrams (placeholder + raw fallback + collision handling)."""
+    import urllib.parse
+
+    monkeypatch.setattr(daemon, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(daemon, "JOBS_DIR", tmp_path / "state" / "jobs")
+    monkeypatch.setattr(daemon, "BINDINGS_FILE", tmp_path / "state" / "bindings.json")
+    daemon.ensure_state_dir()
+
+    hub = daemon.RelayHub(token="tok-svg")
+    out_dir = tmp_path / "notes"
+    out_md = out_dir / "reply.md"
+    att_dir = out_dir / "attachments"
+    att_dir.mkdir(parents=True, exist_ok=True)
+    # Pre-seed an existing file to exercise collision-safe naming + link rewrite accuracy
+    (att_dir / "svg_01_Architecture.svg").write_text("<svg>old</svg>", encoding="utf-8")
+
+    svg_a = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 40"><text x="5" y="20">Layer A</text></svg>'
+    svg_b = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 40"><title>Fallback B</title></svg>'
+    svg_c = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 40"><text x="5" y="20">Base64 C</text></svg>'
+
+    raw_md = (
+        "# Diagram Analysis\n\n"
+        "![Architecture]({{ARIS_SVG_LINK:svg_01_Architecture.svg}})\n\n"
+        f"![Raw Percent](data:image/svg+xml;charset=utf-8,{urllib.parse.quote(svg_b)})\n\n"
+        f"![Raw B64](data:image/svg+xml;base64,{base64.b64encode(svg_c.encode('utf-8')).decode('ascii')})\n"
+    )
+    job = daemon.RelayJob(
+        job_id="svgjob1",
+        kind="read_last",
+        state="generating",
+        created_at=time.time(),
+        updated_at=time.time(),
+        target={"alias": "hegel-principle", "site": "chatgpt", "tab_id": 99},
+        prompt="",
+        mode="auto",
+        attachment_paths=[],
+        output_md=str(out_md),
+        timeout_sec=120.0,
+        stable_sec=6.0,
+        site="chatgpt",
+        tab_id=99,
+        thread_url="https://chatgpt.com/c/svg-test",
+    )
+    hub.jobs["svgjob1"] = job
+
+    asyncio.run(
+        hub._on_job_event(
+            {
+                "type": "job_event",
+                "job_id": "svgjob1",
+                "event": "completed",
+                "site": "chatgpt",
+                "tab_id": 99,
+                "thread_url": "https://chatgpt.com/c/svg-test",
+                "delivery_mode": "read_last",
+                "markdown": raw_md,
+                "downloaded_files": [
+                    {
+                        "index": 1,
+                        "filename": "svg_01_Architecture.svg",
+                        "placeholder": "{{ARIS_SVG_LINK:svg_01_Architecture.svg}}",
+                        "alt": "Architecture",
+                        "contentBase64": base64.b64encode(svg_a.encode("utf-8")).decode("ascii"),
+                        "fileSize": len(svg_a.encode("utf-8")),
+                        "mime": "image/svg+xml",
+                        "source": "inline_data_svg",
+                    }
+                ],
+            }
+        )
+    )
+
+    assert job.state == "done"
+    saved_md = out_md.read_text(encoding="utf-8")
+    assert "{{ARIS_SVG_LINK:" not in saved_md
+    assert "data:image/svg+xml" not in saved_md
+    # Collision disambiguated target MUST be linked accurately!
+    assert "![Architecture](attachments/svg_01_Architecture_1.svg)" in saved_md
+    assert (att_dir / "svg_01_Architecture_1.svg").read_text(encoding="utf-8") == svg_a
+    # Pre-existing file stays untouched
+    assert (att_dir / "svg_01_Architecture.svg").read_text(encoding="utf-8") == "<svg>old</svg>"
+
+    # Verify all 3 SVGs recorded in job & .meta.json
+    assert len(job.downloaded_attachments) == 3
+    assert all(a["source"] == "inline_data_svg" and a["mime"] == "image/svg+xml" for a in job.downloaded_attachments)
+    assert Path(job.downloaded_attachments[1]["path"]).read_text(encoding="utf-8") == svg_b
+    assert Path(job.downloaded_attachments[2]["path"]).read_text(encoding="utf-8") == svg_c
+    meta = json.loads(out_md.with_suffix(".md.meta.json").read_text(encoding="utf-8"))
+    assert len(meta["downloaded_attachments"]) == 3
+    assert meta["response_chars"] == job.response_chars == len(saved_md.strip())
+
+    # Custom attachments_dir in a sibling folder should produce accurate ../custom_svgs/... relative links
+    custom_dir = tmp_path / "custom_svgs"
+    out_md2 = out_dir / "reply_custom.md"
+    job2 = daemon.RelayJob(
+        job_id="svgjob2",
+        kind="read_last",
+        state="generating",
+        created_at=time.time(),
+        updated_at=time.time(),
+        target={"alias": "hegel-principle", "site": "chatgpt", "tab_id": 99},
+        prompt="",
+        mode="auto",
+        attachment_paths=[],
+        output_md=str(out_md2),
+        timeout_sec=120.0,
+        stable_sec=6.0,
+        site="chatgpt",
+        tab_id=99,
+        attachments_dir=str(custom_dir),
+    )
+    hub.jobs["svgjob2"] = job2
+    asyncio.run(
+        hub._on_job_event(
+            {
+                "type": "job_event",
+                "job_id": "svgjob2",
+                "event": "completed",
+                "site": "chatgpt",
+                "tab_id": 99,
+                "markdown": "![Arch]({{ARIS_SVG_LINK:svg_01_Arch.svg}})",
+                "downloaded_files": [
+                    {
+                        "filename": "svg_01_Arch.svg",
+                        "placeholder": "{{ARIS_SVG_LINK:svg_01_Arch.svg}}",
+                        "alt": "Arch",
+                        "contentBase64": base64.b64encode(svg_a.encode("utf-8")).decode("ascii"),
+                        "mime": "image/svg+xml",
+                        "source": "inline_data_svg",
+                    }
+                ],
+            }
+        )
+    )
+    assert job2.state == "done"
+    assert "![Arch](../custom_svgs/svg_01_Arch.svg)" in out_md2.read_text(encoding="utf-8")
+    assert (custom_dir / "svg_01_Arch.svg").read_text(encoding="utf-8") == svg_a
+
+
+def test_read_last_all_turns_and_turn_index_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify all_turns and turn_index parameters propagate from HTTP/submit_job into run_job payload."""
+    monkeypatch.setattr(daemon, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(daemon, "JOBS_DIR", tmp_path / "state" / "jobs")
+    monkeypatch.setattr(daemon, "BINDINGS_FILE", tmp_path / "state" / "bindings.json")
+    daemon.ensure_state_dir()
+
+    token = "tok-all-turns"
+    hub = daemon.RelayHub(token=token)
+    server = daemon.RelayServer(hub=hub, host="127.0.0.1", port=0)
+
+    async def scenario() -> None:
+        await server.start()
+        port = server.port
+        ext_r, ext_w, st = await ws_connect("127.0.0.1", port, f"/ws?token={token}")
+        assert st == 101
+        await ws_send_masked_text(
+            ext_w,
+            json.dumps(
+                {
+                    "type": "hello",
+                    "version": "1.1.0",
+                    "tabs": [{"tab_id": 77, "site": "chatgpt", "url": "https://chatgpt.com/c/all-turns", "title": "Full Chat", "active": False}],
+                }
+            ),
+        )
+        await ws_recv_server_text(ext_r)
+        hub._upsert_binding("full-chat", site="chatgpt", tab_id=77, thread_url="https://chatgpt.com/c/all-turns")
+
+        out_md = tmp_path / "full_thread.md"
+        job = await hub.submit_job(
+            {"alias": "full-chat", "output_md": str(out_md), "all_turns": True, "turn_index": 0},
+            kind="read_last",
+        )
+        run_msg = await asyncio.wait_for(ws_recv_server_text(ext_r), timeout=3.0)
+        assert run_msg["type"] == "run_job"
+        assert run_msg["kind"] == "read_last"
+        assert run_msg["all_turns"] is True
+        assert run_msg["turn_index"] == 0
+
+        await ws_send_masked_text(
+            ext_w,
+            json.dumps(
+                {
+                    "type": "job_event",
+                    "job_id": job.job_id,
+                    "event": "completed",
+                    "site": "chatgpt",
+                    "tab_id": 77,
+                    "thread_url": "https://chatgpt.com/c/all-turns",
+                    "markdown": "## User (Turn 1)\n\nHi\n\n---\n\n## Assistant (Turn 1)\n\nHello",
+                }
+            ),
+        )
+        done = await hub.wait_job(job.job_id, wait_seconds=5.0)
+        assert done.state == "done"
+        assert done.all_turns is True
+        assert done.turn_index == 0
+        assert "## User (Turn 1)" in out_md.read_text(encoding="utf-8")
+
+        ext_w.close()
+        await server.stop()
+
+    asyncio.run(scenario())
+
+
 

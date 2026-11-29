@@ -137,7 +137,9 @@ def cmd_read_last(args: argparse.Namespace) -> int:
         "include_frontmatter": args.frontmatter,
         "download_attachments": args.download_attachments,
         "attachments_dir": str(Path(args.attachments_dir).expanduser().resolve()) if args.attachments_dir else None,
-        "wait_seconds": 30 if args.download_attachments else 20,
+        "all_turns": True if args.all_turns else None,
+        "turn_index": args.turn_index,
+        "wait_seconds": 30 if (args.download_attachments or args.all_turns) else 20,
     }
     payload = {k: v for k, v in payload.items() if v is not None}
     job = client_lib.api_request("POST", "/api/read_last", payload=payload, timeout=90.0 if args.download_attachments else 35.0)
@@ -275,6 +277,8 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--frontmatter", action="store_true")
     sp.add_argument("--download-attachments", action="store_true", help="Also download output attachments from latest reply")
     sp.add_argument("--attachments-dir", help="Target directory for downloaded attachments")
+    sp.add_argument("--all-turns", action="store_true", help="Export the entire conversation (all user + assistant turns and inline SVGs)")
+    sp.add_argument("--turn-index", type=int, help="Optional assistant turn index (0-based or negative) to export")
     sp.set_defaults(func=cmd_read_last)
 
     sp = sub.add_parser("poll", help="Poll job status")
