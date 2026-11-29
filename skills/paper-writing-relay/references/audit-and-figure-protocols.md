@@ -29,10 +29,11 @@ Upload current full `.tex`/`.md`/`.docx` and instruct Gemini Web:
 - Act as a strict senior editor / university blind-review & AIGC inspector.
 - Scan every chapter, table, caption, appendix, and acknowledgments for:
   1. Defensive audit-report / disclaimer phrasing;
-  2. Leaked script names, experiment run IDs (`v75`, `M10.2`), branch/hash jargon;
-  3. Synonym drift & non-standard Chinese/English terminology;
-  4. AI clichés, mechanical parallelisms, `【】`/`「」` formatting artifacts;
-  5. Cross-paragraph logical contradictions or awkward revision seams.
+  2. **Code-walkthrough / README-style prose & human-unreadable dumps** (narrating class/function names, JSON keys, CLI flags, exit codes, or internal nicknames instead of clean academic/mathematical exposition);
+  3. Leaked script names, experiment run IDs (`v75`, `M10.2`, `V01–V12`), branch/hash jargon;
+  4. Synonym drift & non-standard Chinese/English terminology;
+  5. AI clichés, mechanical parallelisms, `【】`/`「」` formatting artifacts;
+  6. Cross-paragraph logical contradictions or awkward revision seams.
 - Return exact quoted sentence + location + concrete natural human rewrite.
 
 ### Mode A3 — Rendered PDF Page-by-Page Visual & Layout Scan (Mandatory Before Submission)
