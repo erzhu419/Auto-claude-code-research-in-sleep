@@ -448,10 +448,11 @@ def estimate_remaining_loop_demand(
     *,
     upcoming_round: int | None = None,
 ) -> float:
-    if st.get("loop_type") != "code":
+    lt = st.get("loop_type")
+    if lt not in ("code", "paper"):
         return 0.0
-    codex_step = (st.get("steps") or {}).get("codex_audit") or {}
-    if not codex_step.get("enabled", True):
+    codex_step = _codex_step_for_state(st)
+    if not codex_step.get("enabled", lt == "code"):
         return 0.0
     if st.get("status") in TERMINAL_OR_PAUSED_STATUSES:
         return 0.0
@@ -517,7 +518,11 @@ def sync_active_loop_router_context(
         "job_size": _codex_job_size_for_state(st),
         "expected_demand_windows": expected_demand,
         "routing_mode": routing_cfg.get("mode", "auto") if routing_enabled else "off",
-        "pinned_alias": routing_cfg.get("pinned_alias"),
+        "pinned_alias": (
+            routing_cfg.get("pinned_alias")
+            if (routing_enabled and routing_cfg.get("mode") == "pinned")
+            else None
+        ),
         "backup_auto_redeem": (routing_cfg.get("backup_auto_redeem") or {}) if routing_enabled else {"enabled": False},
     }
 
@@ -1376,6 +1381,8 @@ def cmd_configure(args: argparse.Namespace) -> int:
         if args.codex_account_mode:
             routing_cfg["mode"] = args.codex_account_mode
             routing_cfg["enabled"] = args.codex_account_mode != "off"
+            if args.codex_account_mode != "pinned" and not args.codex_account:
+                routing_cfg["pinned_alias"] = None
         if args.codex_account:
             routing_cfg["mode"] = "pinned"
             routing_cfg["pinned_alias"] = args.codex_account
@@ -1425,6 +1432,8 @@ def cmd_configure(args: argparse.Namespace) -> int:
         if args.codex_account_mode:
             t_routing["mode"] = args.codex_account_mode
             t_routing["enabled"] = args.codex_account_mode != "off"
+            if args.codex_account_mode != "pinned" and not args.codex_account:
+                t_routing["pinned_alias"] = None
         if args.codex_account:
             t_routing["mode"] = "pinned"
             t_routing["pinned_alias"] = args.codex_account

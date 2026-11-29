@@ -105,9 +105,14 @@ def resolve_routing_target(
 
     # 2. Fresh exec / interactive job: workspace-scoped authorization + strict Tier-1 admission + reservation
     loop_ctx = router.read_active_loop_context(accounts_root=root, cwd=effective_cwd) or {}
+    pinned_from_ctx = (
+        str(loop_ctx.get("pinned_alias") or "").strip()
+        if str(loop_ctx.get("routing_mode") or "").strip() == "pinned"
+        else ""
+    )
     force_alias = (
         os.environ.get("CODEX_ROUTER_ACCOUNT", "").strip()
-        or str(loop_ctx.get("pinned_alias") or "").strip()
+        or pinned_from_ctx
         or None
     )
 

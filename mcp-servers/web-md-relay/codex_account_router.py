@@ -1817,9 +1817,11 @@ def evaluate_backup_auto_redeem(
     tx_journal: Optional[Sequence[Dict[str, Any]]] = None,
     accounts_root: Optional[Path] = None,
     credits_guard_pct: float = CREDITS_GUARD_USED_PCT,
+    allowed_aliases: Optional[Sequence[str]] = None,
 ) -> Tuple[Optional[AutoRedeemDecision], str]:
     """Evaluate strictly guarded Trigger A & Trigger B independently (R1-02, R1-07, R1-16)."""
     t_now = time.time() if now is None else float(now)
+    allowed_set = {str(a).strip() for a in allowed_aliases if str(a).strip()} if allowed_aliases is not None else None
     if not policy.enabled:
         return None, "backup_auto_redeem disabled"
 
@@ -1890,6 +1892,8 @@ def evaluate_backup_auto_redeem(
 
     def _eligible_candidate_info(snap: AccountSnapshot) -> Optional[Tuple[float, float, ResetCredit]]:
         if snap.error is not None:
+            return None
+        if allowed_set is not None and snap.alias not in allowed_set and (snap.email or "") not in allowed_set:
             return None
         if snap.alias in cooled_aliases:
             return None
@@ -2585,7 +2589,10 @@ def pick_with_backup_auto_redeem(
         if stale_aliases:
             snaps, snap_gens = _probe_all_with_generations(root, use_cache=False)
 
-        if backup_policy and backup_policy.enabled and not force_alias:
+        if backup_policy and backup_policy.enabled:
+            # When force_alias/pinned_alias is set, NEVER redeem another account's voucher,
+            # but DO still protect the pinned account itself from silently spilling into paid credits!
+            allowed_redeem_aliases = [force_alias] if force_alias else None
             # Always re-probe ENTIRE pool inside pool_lock before deciding automatic consume (R1-01)!
             try:
                 txs = _load_consume_tx_strict_unlocked(root)
@@ -2608,6 +2615,7 @@ def pick_with_backup_auto_redeem(
                     expected_demand_windows=expected_demand_windows,
                     now=time.time(),
                     tx_journal=txs,
+                    allowed_aliases=allowed_redeem_aliases,
                 )
                 if pre_dec is not None:
                     ok_auth_pre, auth_msg_pre = _verify_auth_epoch_unlocked(
@@ -2634,6 +2642,7 @@ def pick_with_backup_auto_redeem(
                             expected_demand_windows=expected_demand_windows,
                             now=time.time(),
                             tx_journal=txs,
+                            allowed_aliases=allowed_redeem_aliases,
                         )
                         if decision is not None:
                             discovered = dict(discover_accounts(root))
@@ -2658,6 +2667,7 @@ def pick_with_backup_auto_redeem(
                                             expected_demand_windows=expected_demand_windows,
                                             now=time.time(),
                                             tx_journal=_load_consume_tx_strict_unlocked(root),
+                                            allowed_aliases=allowed_redeem_aliases,
                                         )
                                         if dec2 is None:
                                             return False, f"fresh recheck invalidated auto-redeem: {note2}"

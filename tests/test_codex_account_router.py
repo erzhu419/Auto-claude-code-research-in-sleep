@@ -1607,3 +1607,81 @@ def test_clear_workspace_loop_context_and_tail_zone_cache_guard(tmp_path: Path):
     assert router.is_cached_near_credits_guard(pool, "a1", threshold_pct=85.0) is True
 
 
+def test_pinned_alias_auto_redeems_self_only_and_paper_loop_demand_nonzero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Pinned/force_alias MUST auto-redeem its own drained voucher (preventing paid-credits bleed)
+    while NEVER redeeming peer accounts' vouchers; paper loop with truth_audit computes >0 demand."""
+    pool = tmp_path / "pool"
+    _make_fake_pool(pool, ["me", "gmail"])
+    ws = tmp_path / "paper_proj"
+    ws.mkdir()
+    router.set_pool_auto_redeem_policy(pool, enabled=True, rescue_imminent_voucher_hours=120.0)
+    now_live = time.time()
+    ctx = router.read_active_loop_context(accounts_root=pool, cwd=ws)
+    assert ctx is not None
+    policy = router.BackupAutoRedeemPolicy.from_dict(ctx["backup_auto_redeem"])
+    auth_epoch = int(ctx["auth_epoch"])
+
+    # 1. Pinned to 'me' (50% used), while peer 'gmail' is 100% drained with imminent voucher -> MUST NOT touch gmail!
+    redeemed: list[str] = []
+    state = {"me_used": 50.0, "me_ord": True, "gmail_used": 100.0, "gmail_ord": False}
+
+    def live_snaps():
+        return [
+            _snap("me", used_pct=state["me_used"], ordinary_allowed=state["me_ord"], resets_in_hours=140.0, voucher_exp_hours=[39.0], base_time=now_live, home_root=str(pool)),
+            _snap("gmail", used_pct=state["gmail_used"], ordinary_allowed=state["gmail_ord"], resets_in_hours=130.0, voucher_exp_hours=[38.0], base_time=now_live, home_root=str(pool)),
+        ]
+
+    monkeypatch.setattr(router, "_probe_all_with_generations", lambda root, **kw: (live_snaps(), {"me": 0, "gmail": 0}))
+    monkeypatch.setattr(router, "probe_account", lambda alias, home, timeout=20.0: next(s for s in live_snaps() if s.alias == alias))
+
+    def fake_rpc(home: Path, reqs: Any, timeout: float = 20.0):
+        redeemed.append(home.name)
+        if home.name == "me":
+            state["me_used"] = 0.0
+            state["me_ord"] = True
+        return ({1: {"id": 1, "result": {}}, 2: {"id": 2, "result": {"outcome": "reset"}}}, "")
+
+    monkeypatch.setattr(router, "_app_server_rpc", fake_rpc)
+
+    b_safe, _, ev_safe, rid_safe = router.pick_with_backup_auto_redeem(
+        pool, job_size="heavy", force_alias="me", reserve=True, backup_policy=policy,
+        expected_demand_windows=1.0, workspace_cwd=ws, expected_auth_epoch=auth_epoch,
+    )
+    assert b_safe is not None and b_safe.snapshot.alias == "me"
+    assert ev_safe is None and redeemed == []
+    router.release_reservation(pool, rid_safe)
+
+    # 2. Now pinned 'me' hits 100% (ordinary_usage_allowed=False) -> MUST auto-redeem 'me' before paid credits!
+    state["me_used"] = 100.0
+    state["me_ord"] = False
+    b_rescued, _, ev_rescued, rid_rescued = router.pick_with_backup_auto_redeem(
+        pool, job_size="heavy", force_alias="me", reserve=True, backup_policy=policy,
+        expected_demand_windows=1.0, workspace_cwd=ws, expected_auth_epoch=auth_epoch,
+    )
+    assert ev_rescued is not None and ev_rescued["ok"] is True and ev_rescued["alias"] == "me"
+    assert redeemed == ["me"]
+    assert b_rescued is not None and b_rescued.snapshot.alias == "me" and b_rescued.snapshot.primary_used_pct == 0.0
+    router.release_reservation(pool, rid_rescued)
+
+    # 3. Paper loop with truth_audit enabled MUST report positive demand (> 0.25) so auto-redeem is not starved!
+    paper_state = {
+        "loop_type": "paper",
+        "status": "running",
+        "current_round": 10,
+        "termination": {"max_rounds": 16},
+        "steps": {"truth_audit": {"enabled": True, "effort": "xhigh"}},
+    }
+    assert loop_controller.estimate_remaining_loop_demand(paper_state) >= 0.25
+    paper_disabled = {
+        "loop_type": "paper",
+        "status": "running",
+        "current_round": 10,
+        "termination": {"max_rounds": 16},
+        "steps": {"truth_audit": {"enabled": False, "effort": "xhigh"}},
+    }
+    assert loop_controller.estimate_remaining_loop_demand(paper_disabled) == 0.0
+
+
+
