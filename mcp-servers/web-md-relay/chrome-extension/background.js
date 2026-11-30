@@ -7,7 +7,7 @@
  */
 
 const DEFAULT_PORT = 18765;
-const EXT_VERSION = "1.2.0";
+const EXT_VERSION = (chrome.runtime.getManifest && chrome.runtime.getManifest().version) || "1.3.1";
 const SITE_HOME = {
   chatgpt: "https://chatgpt.com/",
   gemini: "https://gemini.google.com/app",
@@ -81,13 +81,102 @@ function filenameFromHeadersOrUrl(url, contentDisposition, fallbackHint) {
 }
 
 function arrayBufferToBase64(buf) {
-  const bytes = new Uint8Array(buf);
+  return uint8ToBase64(new Uint8Array(buf));
+}
+
+function uint8ToBase64(bytes) {
   let binary = "";
   const chunk = 0x8000;
   for (let i = 0; i < bytes.length; i += chunk) {
     binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
   }
   return btoa(binary);
+}
+
+function base64ToUint8(b64) {
+  const bin = atob(b64 || "");
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function stageAttachmentsIfNeeded(tabId, rawAttachments, jobId, emit, tabInfo) {
+  const atts = Array.isArray(rawAttachments) ? rawAttachments : [];
+  if (!atts.length) return { attachments: [], transferId: null };
+
+  const totalBytes = atts.reduce((acc, a) => acc + (Number(a.sizeBytes) || 0), 0);
+  const hasExternalRef = atts.some((a) => Boolean(a.attId));
+  if (!hasExternalRef && totalBytes <= 6 * 1024 * 1024) {
+    return { attachments: atts, transferId: null };
+  }
+
+  const cfg = await loadConfig();
+  const transferId = `tx_${jobId}_${Date.now()}`;
+  const CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB raw (~5.3 MB base64, well below Chrome 64 MiB IPC limit)
+  const stubs = [];
+
+  for (let idx = 0; idx < atts.length; idx++) {
+    const att = atts[idx];
+    const mb = ((Number(att.sizeBytes) || 0) / (1024 * 1024)).toFixed(1);
+    emit({
+      event: "progress",
+      state: "sending",
+      detail: `Streaming attachment ${idx + 1}/${atts.length} (${att.name}, ${mb} MB) to browser tab`,
+      tab_id: tabId,
+      site: tabInfo.site,
+      thread_url: tabInfo.url,
+    });
+
+    let bytes;
+    if (att.attId) {
+      const url = `http://127.0.0.1:${cfg.port}/api/attachment/${encodeURIComponent(att.attId)}`;
+      const resp = await fetch(url, {
+        method: "GET",
+        headers: { "X-Relay-Token": cfg.token || "" },
+        cache: "no-store",
+      });
+      if (!resp.ok) {
+        throw new Error(`Failed to fetch staged attachment ${att.name} from daemon (HTTP ${resp.status})`);
+      }
+      bytes = new Uint8Array(await resp.arrayBuffer());
+    } else {
+      bytes = base64ToUint8(att.contentBase64 || "");
+    }
+
+    const totalChunks = Math.max(1, Math.ceil(bytes.length / CHUNK_BYTES));
+    for (let c = 0; c < totalChunks; c++) {
+      const slice = bytes.subarray(c * CHUNK_BYTES, Math.min(bytes.length, (c + 1) * CHUNK_BYTES));
+      const ack = await chrome.tabs.sendMessage(tabId, {
+        action: "stage_attachment_chunk",
+        transferId,
+        attIndex: idx,
+        name: att.name,
+        mimeType: att.mimeType || "application/octet-stream",
+        sizeBytes: bytes.length,
+        chunkIndex: c,
+        totalChunks,
+        chunkBase64: uint8ToBase64(slice),
+      });
+      if (!ack || !ack.ok) {
+        throw new Error(`Failed to stage chunk ${c + 1}/${totalChunks} for ${att.name}`);
+      }
+    }
+
+    const stub = {
+      name: att.name,
+      mimeType: att.mimeType || "application/octet-stream",
+      sizeBytes: bytes.length,
+      staged: true,
+      transferId,
+      attIndex: idx,
+    };
+    if (typeof att.textContent === "string") {
+      stub.textContent = att.textContent;
+    }
+    stubs.push(stub);
+  }
+
+  return { attachments: stubs, transferId };
 }
 
 function isRelayDownloadItem(item, cap) {
@@ -934,8 +1023,10 @@ async function runRelayJob(msg) {
 
     // Wait passively if tab currently needs human login/verification or is busy
     let notifiedHuman = false;
+    let lastCheckState = null;
     while (!ctx.cancelled && Date.now() < deadline) {
       const st = await chrome.tabs.sendMessage(tab.tab_id, { action: "check_state" });
+      lastCheckState = st;
       if (st && st.thread_limit_reached) {
         const reason = st.thread_limit_reason || "Conversation has reached its maximum length.";
         notifyUser(
@@ -998,21 +1089,100 @@ async function runRelayJob(msg) {
     }
     if (ctx.cancelled) return;
 
+    // Gemini zero-state background tab workaround:
+    // On a brand-new never-focused `https://gemini.google.com/app` tab (0 turns),
+    // submitting Turn 1 WITH file attachments triggers a Gemini SPA bug where StreamGenerate
+    // stalls on `/app` with `PCck7e` retries and Stop stuck active. Submitting a tiny prompt-only
+    // handshake first creates a persistent `/app/<id>` conversation, after which Turn 2 native
+    // file uploads (.md/.pdf/.docx) succeed reliably in the background with zero focus stealing.
+    const rawUrlForCheck = (lastCheckState && lastCheckState.url) || tab.url || "";
+    let isBlankGeminiApp = false;
+    try {
+      isBlankGeminiApp =
+        (tab.site === "gemini" || (lastCheckState && lastCheckState.site === "gemini")) &&
+        Array.isArray(msg.attachments) &&
+        msg.attachments.length > 0 &&
+        Number((lastCheckState && lastCheckState.assistant_count) || 0) === 0 &&
+        /^\/app\/?$/.test(new URL(rawUrlForCheck).pathname);
+    } catch (_e) {}
+
+    if (isBlankGeminiApp) {
+      emit({
+        event: "progress",
+        state: "sending",
+        detail: "Initializing new Gemini conversation thread before native file upload",
+        tab_id: tab.tab_id,
+        site: "gemini",
+        thread_url: rawUrlForCheck,
+      });
+      try {
+        const bootSub = await chrome.tabs.sendMessage(tab.tab_id, {
+          action: "submit_turn",
+          prompt: "请仅回复“就绪”二字，我马上在同一对话中上传附件与正式指令。",
+          attachments: [],
+          mode: "auto",
+        });
+        if (bootSub && bootSub.ok) {
+          const bootDeadline = Math.min(deadline, Date.now() + 90000);
+          let bootStableSince = null;
+          while (!ctx.cancelled && Date.now() < bootDeadline) {
+            await sleep(1500);
+            let bp = null;
+            try {
+              bp = await chrome.tabs.sendMessage(tab.tab_id, {
+                action: "poll_turn",
+                baseline: bootSub.baseline,
+              });
+            } catch (_e) {
+              continue;
+            }
+            if (bp && bp.url && /\/app\/[a-z0-9_-]+/i.test(bp.url)) {
+              tab.url = bp.url;
+            }
+            if (bp && bp.phase === "idle_with_new_reply") {
+              if (!bootStableSince) bootStableSince = Date.now();
+              if (Date.now() - bootStableSince >= 2000) {
+                await sleep(600);
+                break;
+              }
+            } else {
+              bootStableSince = null;
+            }
+          }
+        }
+      } catch (_bootErr) {
+        // Fall through cleanly and attempt normal submission
+      }
+      if (ctx.cancelled) return;
+    }
+
     emit({
       event: "progress",
       state: "sending",
-      detail: "Attaching .md files and submitting prompt in background tab",
+      detail: "Attaching files and submitting prompt in background tab",
       tab_id: tab.tab_id,
       site: tab.site,
       thread_url: tab.url,
     });
 
-    const sub = await chrome.tabs.sendMessage(tab.tab_id, {
-      action: "submit_turn",
-      prompt: msg.prompt || "",
-      attachments: msg.attachments || [],
-      mode: msg.mode || "auto",
-    });
+    const staged = await stageAttachmentsIfNeeded(tab.tab_id, msg.attachments || [], jobId, emit, tab);
+
+    let sub;
+    try {
+      sub = await chrome.tabs.sendMessage(tab.tab_id, {
+        action: "submit_turn",
+        prompt: msg.prompt || "",
+        attachments: staged.attachments,
+        transferId: staged.transferId,
+        mode: msg.mode || "auto",
+      });
+    } finally {
+      if (staged.transferId) {
+        chrome.tabs
+          .sendMessage(tab.tab_id, { action: "clear_staged_attachments", transferId: staged.transferId })
+          .catch(() => {});
+      }
+    }
 
     if (!sub || !sub.ok) {
       if (sub && sub.thread_limit_reached) {
@@ -1490,10 +1660,273 @@ async function handleDaemonMessage(msg) {
 
 // ─── Popup & Lifecycle Events ────────────────────────────────────────────────
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg && msg.type === "sw_sleep") {
     const ms = Math.max(0, Math.min(Number(msg.ms) || 0, 15000));
     setTimeout(() => sendResponse({ ok: true }), ms);
+    return true;
+  }
+  if (msg && msg.type === "arm_file_input_trap") {
+    const tabId = sender && sender.tab && sender.tab.id;
+    if (!tabId) {
+      sendResponse({ ok: false, error: "missing sender tab id" });
+      return false;
+    }
+    chrome.scripting
+      .executeScript({
+        target: { tabId },
+        world: "MAIN",
+        args: [String(msg.captureId || "")],
+        func: (captureId) => {
+          const w = window;
+          if (!w.__arisOrigElClick) {
+            w.__arisOrigElClick = HTMLElement.prototype.click;
+          }
+          if (!w.__arisOrigInputClick) {
+            w.__arisOrigInputClick = HTMLInputElement.prototype.click;
+          }
+          if (!w.__arisOrigShowPicker && typeof HTMLInputElement.prototype.showPicker === "function") {
+            w.__arisOrigShowPicker = HTMLInputElement.prototype.showPicker;
+          }
+          if (!w.__arisOrigDispatch) {
+            w.__arisOrigDispatch = EventTarget.prototype.dispatchEvent;
+          }
+          if (!w.__arisOrigOpenPicker && typeof w.showOpenFilePicker === "function") {
+            w.__arisOrigOpenPicker = w.showOpenFilePicker;
+          }
+          w.__arisCaptureId = captureId;
+          w.__arisCaptureExpire = Date.now() + 20000;
+          w.__arisOpenPickerCalled = false;
+          const isTargetFileInput = (el) =>
+            Boolean(
+              el &&
+              el.tagName === "INPUT" &&
+              String(el.type || "").toLowerCase() === "file" &&
+              w.__arisCaptureId === captureId &&
+              Date.now() < w.__arisCaptureExpire
+            );
+          const markCaptured = (el) => {
+            el.setAttribute("data-aris-captured-file-input", captureId);
+            if (!el.isConnected) {
+              el.setAttribute("data-aris-temp-attached", captureId);
+              el.style.cssText =
+                "display:none!important;position:fixed!important;left:-9999px!important;top:-9999px!important;";
+              (document.body || document.documentElement).appendChild(el);
+            }
+          };
+          HTMLElement.prototype.click = function () {
+            if (isTargetFileInput(this)) {
+              markCaptured(this);
+              return;
+            }
+            return w.__arisOrigElClick.apply(this, arguments);
+          };
+          HTMLInputElement.prototype.click = function () {
+            if (isTargetFileInput(this)) {
+              markCaptured(this);
+              return;
+            }
+            return w.__arisOrigInputClick.apply(this, arguments);
+          };
+          if (w.__arisOrigShowPicker) {
+            HTMLInputElement.prototype.showPicker = function () {
+              if (isTargetFileInput(this)) {
+                markCaptured(this);
+                return;
+              }
+              return w.__arisOrigShowPicker.apply(this, arguments);
+            };
+          }
+          if (w.__arisOrigOpenPicker) {
+            w.showOpenFilePicker = function () {
+              if (w.__arisCaptureId === captureId && Date.now() < w.__arisCaptureExpire) {
+                w.__arisOpenPickerCalled = true;
+                return Promise.reject(new DOMException("Intercepted by ARIS relay", "AbortError"));
+              }
+              return w.__arisOrigOpenPicker.apply(this, arguments);
+            };
+          }
+          EventTarget.prototype.dispatchEvent = function (ev) {
+            if (ev && ev.type === "click" && isTargetFileInput(this)) {
+              markCaptured(this);
+              return true;
+            }
+            return w.__arisOrigDispatch.apply(this, arguments);
+          };
+          const restore = () => {
+            if (w.__arisCaptureId === captureId) {
+              if (w.__arisOrigElClick) HTMLElement.prototype.click = w.__arisOrigElClick;
+              if (w.__arisOrigInputClick) HTMLInputElement.prototype.click = w.__arisOrigInputClick;
+              if (w.__arisOrigShowPicker) HTMLInputElement.prototype.showPicker = w.__arisOrigShowPicker;
+              if (w.__arisOrigOpenPicker) w.showOpenFilePicker = w.__arisOrigOpenPicker;
+              if (w.__arisOrigDispatch) EventTarget.prototype.dispatchEvent = w.__arisOrigDispatch;
+              w.__arisCaptureId = null;
+            }
+          };
+          if (w.__arisCaptureTimer) clearTimeout(w.__arisCaptureTimer);
+          w.__arisCaptureTimer = setTimeout(restore, 20000);
+        },
+      })
+      .then(() => sendResponse({ ok: true }))
+      .catch((err) => sendResponse({ ok: false, error: String(err) }));
+    return true;
+  }
+  if (msg && msg.type === "main_world_click_marker") {
+    const tabId = sender && sender.tab && sender.tab.id;
+    if (!tabId) {
+      sendResponse({ ok: false, error: "missing sender tab id" });
+      return false;
+    }
+    chrome.scripting
+      .executeScript({
+        target: { tabId },
+        world: "MAIN",
+        args: [String(msg.marker || "")],
+        func: (marker) => {
+          const findDeep = (root) => {
+            const direct = root.querySelector(`[data-aris-click-marker="${marker}"]`);
+            if (direct) return direct;
+            for (const n of root.querySelectorAll("*")) {
+              if (n.shadowRoot) {
+                const hit = findDeep(n.shadowRoot);
+                if (hit) return hit;
+              }
+            }
+            return null;
+          };
+          const el = findDeep(document);
+          if (!el) return { ok: false, reason: "not_found" };
+          const r = el.getBoundingClientRect();
+          const opts = {
+            bubbles: true,
+            cancelable: true,
+            composed: true,
+            view: window,
+            clientX: r.left + r.width / 2,
+            clientY: r.top + r.height / 2,
+          };
+          try {
+            el.dispatchEvent(new PointerEvent("pointerdown", opts));
+            el.dispatchEvent(new MouseEvent("mousedown", opts));
+            el.dispatchEvent(new PointerEvent("pointerup", opts));
+            el.dispatchEvent(new MouseEvent("mouseup", opts));
+          } catch (_e) {}
+          el.click();
+          return { ok: true, openPickerCalled: Boolean(window.__arisOpenPickerCalled) };
+        },
+      })
+      .then((res) => sendResponse((res && res[0] && res[0].result) || { ok: true }))
+      .catch((err) => sendResponse({ ok: false, error: String(err) }));
+    return true;
+  }
+  if (msg && msg.type === "main_world_fire_file_change") {
+    const tabId = sender && sender.tab && sender.tab.id;
+    if (!tabId) {
+      sendResponse({ ok: false, error: "missing sender tab id" });
+      return false;
+    }
+    chrome.scripting
+      .executeScript({
+        target: { tabId },
+        world: "MAIN",
+        args: [String(msg.marker || "")],
+        func: (marker) => {
+          const findDeep = (root) => {
+            const direct = root.querySelector(`[data-aris-file-target="${marker}"]`);
+            if (direct) return direct;
+            for (const n of root.querySelectorAll("*")) {
+              if (n.shadowRoot) {
+                const hit = findDeep(n.shadowRoot);
+                if (hit) return hit;
+              }
+            }
+            return null;
+          };
+          const el = findDeep(document);
+          if (!el) return { ok: false, reason: "not_found" };
+          const count = el.files ? el.files.length : 0;
+          el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+          return { ok: true, filesCount: count };
+        },
+      })
+      .then((res) => sendResponse((res && res[0] && res[0].result) || { ok: true }))
+      .catch((err) => sendResponse({ ok: false, error: String(err) }));
+    return true;
+  }
+  if (msg && msg.type === "main_world_composer_sync") {
+    const tabId = sender && sender.tab && sender.tab.id;
+    if (!tabId) {
+      sendResponse({ ok: false, error: "missing sender tab id" });
+      return false;
+    }
+    chrome.scripting
+      .executeScript({
+        target: { tabId },
+        world: "MAIN",
+        args: [String(msg.marker || ""), Boolean(msg.pressEnter)],
+        func: (marker, pressEnter) => {
+          const findDeep = (root) => {
+            const direct = root.querySelector(`[data-aris-composer-target="${marker}"]`);
+            if (direct) return direct;
+            for (const n of root.querySelectorAll("*")) {
+              if (n.shadowRoot) {
+                const hit = findDeep(n.shadowRoot);
+                if (hit) return hit;
+              }
+            }
+            return null;
+          };
+          const el = findDeep(document);
+          if (!el) return { ok: false, reason: "not_found" };
+          try {
+            el.dispatchEvent(new InputEvent("input", { bubbles: true, cancelable: true, composed: true, inputType: "insertText" }));
+          } catch (_e) {
+            el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+          }
+          el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+          if (pressEnter) {
+            try { el.focus({ preventScroll: true }); } catch (_e) {}
+            const kopts = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true };
+            el.dispatchEvent(new KeyboardEvent("keydown", kopts));
+            el.dispatchEvent(new KeyboardEvent("keypress", kopts));
+            el.dispatchEvent(new KeyboardEvent("keyup", kopts));
+          }
+          return { ok: true, textLen: (el.innerText || el.value || "").trim().length };
+        },
+      })
+      .then((res) => sendResponse((res && res[0] && res[0].result) || { ok: true }))
+      .catch((err) => sendResponse({ ok: false, error: String(err) }));
+    return true;
+  }
+  if (msg && msg.type === "disarm_file_input_trap") {
+    const tabId = sender && sender.tab && sender.tab.id;
+    if (!tabId) {
+      sendResponse({ ok: true });
+      return false;
+    }
+    chrome.scripting
+      .executeScript({
+        target: { tabId },
+        world: "MAIN",
+        args: [String(msg.captureId || "")],
+        func: (captureId) => {
+          const w = window;
+          if (!captureId || w.__arisCaptureId === captureId) {
+            if (w.__arisOrigElClick) HTMLElement.prototype.click = w.__arisOrigElClick;
+            if (w.__arisOrigInputClick) HTMLInputElement.prototype.click = w.__arisOrigInputClick;
+            if (w.__arisOrigShowPicker) HTMLInputElement.prototype.showPicker = w.__arisOrigShowPicker;
+            if (w.__arisOrigOpenPicker) w.showOpenFilePicker = w.__arisOrigOpenPicker;
+            if (w.__arisOrigDispatch) EventTarget.prototype.dispatchEvent = w.__arisOrigDispatch;
+            w.__arisCaptureId = null;
+            if (w.__arisCaptureTimer) {
+              clearTimeout(w.__arisCaptureTimer);
+              w.__arisCaptureTimer = null;
+            }
+          }
+        },
+      })
+      .then(() => sendResponse({ ok: true }))
+      .catch(() => sendResponse({ ok: true }));
     return true;
   }
   (async () => {

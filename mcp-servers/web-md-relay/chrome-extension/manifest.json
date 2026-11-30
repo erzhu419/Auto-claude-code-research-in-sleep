@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ARIS Web MD Relay",
-  "version": "1.2.0",
+  "version": "1.3.9",
   "description": "Non-intrusive background-tab Markdown relay between local AI agents (Antigravity/Codex) and ChatGPT/Gemini web tabs.",
   "permissions": [
     "tabs",

@@ -2088,4 +2088,37 @@ def test_read_last_v120_scroll_reload_and_last_n_turns_dispatch(
     asyncio.run(scenario())
 
 
+def test_gemini_native_attach_and_inline_guard_extension_contract() -> None:
+    """Guard v1.3.9 Gemini native attachment, uncapped PerformanceObserver, aria-busy fix, and large inline_fallback cap."""
+    ext_dir = RELAY_DIR / "chrome-extension"
+    manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
+    content_js = (ext_dir / "content.js").read_text(encoding="utf-8")
+    bg_js = (ext_dir / "background.js").read_text(encoding="utf-8")
+
+    assert manifest["version"] == "1.3.9"
+
+    # 1. Uncapped PerformanceObserver tracking for Google upload + ProcessFile HTTP 200
+    assert "PerformanceObserver" in content_js
+    assert "push\\.clients6\\.google\\.com\\/upload" in content_js
+    assert "BardFrontendService\\/ProcessFile" in content_js
+    assert "waitGeminiProcessFiles" in content_js
+
+    # 2. MAIN-world click & single file-change dispatch (never double-fires change)
+    assert "main_world_click_marker" in bg_js
+    assert "main_world_fire_file_change" in bg_js
+    assert "main_world_composer_sync" in bg_js
+    assert "Never fire both" in content_js
+
+    # 3. Gemini blank /app zero-state thread bootstrap before Turn 1 native file upload
+    assert "isBlankGeminiApp" in bg_js
+    assert "Initializing new Gemini conversation thread before native file upload" in bg_js
+
+    # 4. Large-manuscript silent inline_fallback guard (>12k chars refuses inline dump)
+    assert "MAX_AUTO_INLINE_FALLBACK_CHARS = 12000" in content_js
+    assert "Refusing silent inline_fallback" in content_js
+
+    # 5. Background-tab stale aria-busy="true" fix in isGenerating("gemini")
+    assert "leaving `aria-busy=\"true\"` permanently" in content_js
+
+
 

@@ -780,12 +780,29 @@
         'mat-icon[fonticon="stop"]',
       ]);
       if (stopBtn) return { active: true, detail: "Gemini generating / thinking (stop button active)" };
-      const spinner = queryFirstVisible([
-        "model-response .avatar_spinner_animation",
-        "model-response mat-progress-bar",
-        "model-response [aria-busy='true']",
-      ]);
-      if (spinner) return { active: true, detail: "Gemini thinking spinner active" };
+      const turns = findAssistantTurnContainers("gemini");
+      const lastTurn = turns.length ? turns[turns.length - 1] : null;
+      const scope = lastTurn || document;
+      const progressBar = queryFirstVisible(["mat-progress-bar"], scope);
+      if (progressBar) return { active: true, detail: "Gemini progress bar active" };
+      const avatarSpinner = queryFirstVisible([".avatar_spinner_animation"], scope);
+      if (avatarSpinner) {
+        const st = getComputedStyle(avatarSpinner);
+        if (st && st.animationName && st.animationName !== "none" && st.animationPlayState !== "paused") {
+          return { active: true, detail: "Gemini avatar spinner animating" };
+        }
+      }
+      // Note: On background tabs Chrome throttles Gemini's `.md-content.animate` fade-in,
+      // leaving `aria-busy="true"` permanently on `.markdown-main-panel` even AFTER the
+      // reply is finished and Stop disappeared! Only treat `aria-busy="true"` as active
+      // when the last turn has NOT yet rendered any answer text.
+      const busyEl = queryFirstVisible(["[aria-busy='true']"], scope);
+      if (busyEl) {
+        const renderedText = lastTurn ? (extractMarkdownFromTurn("gemini", lastTurn) || "").trim() : "";
+        if (!renderedText.length) {
+          return { active: true, detail: "Gemini thinking spinner active (empty turn)" };
+        }
+      }
       return { active: false, detail: "" };
     }
     return { active: false, detail: "" };
@@ -2014,27 +2031,97 @@
     return arr;
   }
 
+  // Staged chunk store for large (>6MB / >30MB PDF) attachments streamed from background.js
+  const stagedAttachmentStore = new Map();
+
+  function stageAttachmentChunk(msg) {
+    const tid = String(msg.transferId || "");
+    const idx = Number(msg.attIndex);
+    if (!tid || !Number.isFinite(idx)) return false;
+    let bucket = stagedAttachmentStore.get(tid);
+    if (!bucket) {
+      bucket = new Map();
+      stagedAttachmentStore.set(tid, bucket);
+    }
+    let rec = bucket.get(idx);
+    if (!rec) {
+      rec = {
+        name: msg.name || "attachment.bin",
+        mimeType: msg.mimeType || "application/octet-stream",
+        sizeBytes: Number(msg.sizeBytes) || 0,
+        totalChunks: Math.max(1, Number(msg.totalChunks) || 1),
+        chunks: new Array(Math.max(1, Number(msg.totalChunks) || 1)),
+      };
+      bucket.set(idx, rec);
+    }
+    const cIdx = Number(msg.chunkIndex) || 0;
+    rec.chunks[cIdx] = base64ToUint8Array(msg.chunkBase64 || "");
+    return true;
+  }
+
+  function clearStagedTransfer(transferId) {
+    if (!transferId) return;
+    stagedAttachmentStore.delete(String(transferId));
+  }
+
+  function buildFileFromAttachment(att) {
+    if (att && att.staged && att.transferId != null) {
+      const bucket = stagedAttachmentStore.get(String(att.transferId));
+      const rec = bucket && bucket.get(Number(att.attIndex));
+      if (!rec) {
+        throw new Error(`Missing staged attachment data for ${att.name}`);
+      }
+      const parts = rec.chunks.filter(Boolean);
+      const blob = new Blob(parts, { type: att.mimeType || rec.mimeType || "application/octet-stream" });
+      return new File([blob], att.name || rec.name, {
+        type: att.mimeType || rec.mimeType || "application/octet-stream",
+        lastModified: Date.now(),
+      });
+    }
+    const bytes = base64ToUint8Array(att.contentBase64 || "");
+    return new File([bytes], att.name, {
+      type: att.mimeType || "text/plain",
+      lastModified: Date.now(),
+    });
+  }
+
   function buildDataTransfer(attachments) {
     const dt = new DataTransfer();
     for (const att of attachments) {
-      const bytes = base64ToUint8Array(att.contentBase64);
-      const file = new File([bytes], att.name, {
-        type: att.mimeType || "text/plain",
-        lastModified: Date.now(),
-      });
-      dt.items.add(file);
+      dt.items.add(buildFileFromAttachment(att));
     }
     return dt;
   }
 
+  function querySelectorAllDeep(selector, root = document) {
+    const out = [];
+    const seen = new Set();
+    const visit = (node) => {
+      if (!node || !node.querySelectorAll) return;
+      for (const el of node.querySelectorAll(selector)) {
+        if (!seen.has(el)) {
+          seen.add(el);
+          out.push(el);
+        }
+      }
+      for (const el of node.querySelectorAll("*")) {
+        if (el.shadowRoot) visit(el.shadowRoot);
+      }
+    };
+    visit(root);
+    return out;
+  }
+
   function findComposerScope(site) {
     const composer = findComposer(site);
-    if (!composer) return document.querySelector("form") || document.body;
-    const form = composer.closest("form, input-container, .input-area-container");
+    if (!composer) return document.querySelector("form, input-area-v2") || document.body;
+    const form = composer.closest(
+      "form, input-area-v2, input-container, .input-area-container, fieldset, .input-area"
+    );
     if (form) return form;
-    // Walk up 5 levels from visible composer without crossing into <main> message list
+    // Walk up 7 levels from visible composer without crossing into <main> message list
     let cur = composer;
-    for (let i = 0; i < 5 && cur.parentElement; i++) {
+    for (let i = 0; i < 7 && cur.parentElement; i++) {
       const p = cur.parentElement;
       if (p.tagName === "MAIN" || p.tagName === "BODY") break;
       if (p.querySelector('button[aria-label="朗读"], button[aria-label="Read aloud"]')) break;
@@ -2043,38 +2130,512 @@
     return cur;
   }
 
-  function hasAttachmentChips(site, filenames) {
+  function isInsideChatHistory(el) {
+    return Boolean(el && el.closest("user-query, model-response, message-content, .conversation-turn, article"));
+  }
+
+  function countAttachmentChips(site, filenames) {
     const composerArea = findComposerScope(site);
-    if (!composerArea) return false;
-    const txt = composerArea.innerText || "";
-    // Check if at least one filename (or basename stem) appears in composer chips
+    const outerArea =
+      site === "gemini"
+        ? (findComposer(site)?.closest("input-container, .input-area-container, fieldset, chat-window-content") || composerArea)
+        : composerArea;
+    if (!outerArea) return 0;
+    const txt = outerArea.innerText || "";
+    const outerAriaText = Array.from(outerArea.querySelectorAll("[aria-label]"))
+      .filter((el) => !isInsideChatHistory(el))
+      .map((el) => el.getAttribute("aria-label") || "")
+      .join(" ");
+    let nameMatches = 0;
     for (const name of filenames) {
       const stem = name.replace(/\.[^.]+$/, "");
-      if (txt.includes(name) || (stem.length >= 4 && txt.includes(stem))) {
-        return true;
+      if (
+        txt.includes(name) ||
+        outerAriaText.includes(name) ||
+        (stem.length >= 4 && (txt.includes(stem) || outerAriaText.includes(stem)))
+      ) {
+        nameMatches += 1;
       }
     }
-    if (
-      composerArea.querySelector(
-        '[data-testid*="file"], [data-testid*="attachment"], uploader-file-preview, .file-preview, button[aria-label*="Remove file" i], button[aria-label*="移除"], button[aria-label*="删除"]'
-      )
-    ) {
-      return true;
+    const chipSel =
+      '[data-testid*="file"], [data-test-id*="file-preview"], [data-test-id*="upload-file-preview"], [data-testid*="attachment"], uploader-file-preview, uploader-file-preview-container, gem-attachment, .file-preview, button[aria-label^="close " i], button[aria-label*="Remove file" i], button[aria-label*="移除"], button[aria-label*="删除"]';
+    const localChips = Array.from(outerArea.querySelectorAll(chipSel)).filter((el) => !isInsideChatHistory(el));
+    let globalChips = 0;
+    if (site === "gemini") {
+      globalChips = Array.from(
+        document.querySelectorAll(
+          'uploader-file-preview, uploader-file-preview-container, gem-attachment, [data-test-id*="file-preview"], button[aria-label^="close " i], button[aria-label*="移除文件"], button[aria-label*="Remove file" i]'
+        )
+      ).filter((el) => !isInsideChatHistory(el) && isVisible(el)).length;
     }
-    return false;
+    return Math.max(nameMatches, localChips.length, globalChips);
+  }
+
+  // Live Gemini upload network tracker via PerformanceObserver — never hits Chrome's
+  // 250-entry performance.getEntriesByType("resource") buffer cap on long-lived tabs.
+  const geminiNetCounters = { uploadStarts: 0, processOk: 0 };
+  if (typeof PerformanceObserver !== "undefined") {
+    try {
+      const obs = new PerformanceObserver((list) => {
+        for (const e of list.getEntries()) {
+          const u = String((e && e.name) || "");
+          if (/push\.clients6\.google\.com\/upload/i.test(u)) {
+            geminiNetCounters.uploadStarts += 1;
+          } else if (/BardFrontendService\/ProcessFile/i.test(u) && (!e.responseStatus || e.responseStatus === 200)) {
+            geminiNetCounters.processOk += 1;
+          }
+        }
+      });
+      obs.observe({ type: "resource", buffered: false });
+    } catch (_e) {}
+  }
+
+  function countGeminiUploadNet() {
+    return {
+      uploadStarts: geminiNetCounters.uploadStarts,
+      processOk: geminiNetCounters.processOk,
+    };
+  }
+
+  function hasAttachmentChips(site, filenames) {
+    return countAttachmentChips(site, filenames) > 0;
   }
 
   function isUploadInProgress(site) {
     const composerArea = findComposerScope(site);
-    if (!composerArea) return false;
-    if (
-      composerArea.querySelector(
-        '[data-testid*="upload-progress"], uploader-file-preview mat-progress-spinner, .file-preview .animate-spin, [role="progressbar"]'
-      )
-    ) {
-      return true;
+    const outerArea =
+      site === "gemini"
+        ? (findComposer(site)?.closest("input-container, .input-area-container, fieldset, chat-window-content") || composerArea)
+        : composerArea;
+    const sel =
+      '[data-testid*="upload-progress"], uploader-file-preview mat-progress-spinner, uploader-file-preview mat-progress-bar, mat-progress-spinner, mat-progress-bar, .file-preview .animate-spin, [role="progressbar"], .upload-progress';
+    if (outerArea) {
+      const hits = Array.from(outerArea.querySelectorAll(sel)).filter((el) => !isInsideChatHistory(el) && isVisible(el));
+      if (hits.length) return true;
+    }
+    if (site === "gemini") {
+      const globalSpinners = Array.from(
+        document.querySelectorAll(
+          "uploader-file-preview mat-progress-spinner, uploader-file-preview mat-progress-bar, uploader-file-preview-container [role='progressbar']"
+        )
+      ).filter((el) => !isInsideChatHistory(el) && isVisible(el));
+      if (globalSpinners.length) return true;
     }
     return false;
+  }
+
+  function simulateUserClick(el) {
+    if (!el) return;
+    try {
+      const r = el.getBoundingClientRect();
+      const opts = {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        view: window,
+        clientX: r.left + r.width / 2,
+        clientY: r.top + r.height / 2,
+      };
+      el.dispatchEvent(new PointerEvent("pointerdown", opts));
+      el.dispatchEvent(new MouseEvent("mousedown", opts));
+      el.dispatchEvent(new PointerEvent("pointerup", opts));
+      el.dispatchEvent(new MouseEvent("mouseup", opts));
+    } catch (_e) {}
+    el.click();
+  }
+
+  async function sendSwMessage(payload) {
+    return new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage(payload, (resp) => {
+          if (chrome.runtime.lastError) {
+            resolve({ ok: false, error: chrome.runtime.lastError.message });
+          } else {
+            resolve(resp || { ok: false });
+          }
+        });
+      } catch (e) {
+        resolve({ ok: false, error: String(e) });
+      }
+    });
+  }
+
+  function findGeminiUploadTriggerButton() {
+    const scope = findComposerScope("gemini") || document;
+    const selectors = [
+      'button[aria-label*="上传和工具"]',
+      'button[aria-label*="上传文件"]',
+      'button[aria-label*="添加文件"]',
+      'button[aria-label*="Open upload" i]',
+      'button[aria-label*="Add files" i]',
+      'button[aria-label*="Upload" i]',
+      'button.upload-card-button',
+      '[data-test-id="upload-file-button"]',
+      'uploader button',
+    ];
+    for (const sel of selectors) {
+      for (const root of [scope, document]) {
+        const el = root.querySelector(sel);
+        if (el && isVisible(el)) return el;
+      }
+    }
+    return null;
+  }
+
+  function findGeminiLocalUploadMenuItem(triggerBtn) {
+    const overlayRoots = Array.from(
+      document.querySelectorAll('.cdk-overlay-container, .cdk-overlay-pane, [role="menu"], .mat-mdc-menu-panel')
+    ).filter((r) => isVisible(r));
+    const searchRoots = [...overlayRoots, document];
+    const pat = /^(上传文件|上传本地文件|从电脑上传|从设备上传|本地文件|照片和文件|添加文件|upload\s+files?|upload\s+from\s+(your\s+)?(computer|device)|add\s+files?)$/i;
+    const loosePat = /(上传文件|上传本地|本地文件|从电脑上传|从设备上传|照片和文件|upload\s+files?|upload\s+from\s+(your\s+)?(computer|device))/i;
+    const candSelector =
+      '[xapfileselectortrigger], [data-test-id*="local-images-files-uploader"], [data-test-id*="local-file"], [data-test-id*="upload-file"], [role="menuitem"], [role="option"], [role="button"], button, .mat-mdc-menu-item, mat-list-item';
+
+    const pickInnermost = (arr) => {
+      if (!arr.length) return null;
+      // Prefer innermost clickable element (e.g. inner <button xapfileselectortrigger> over outer wrapper)
+      const scored = arr.map((el) => {
+        const hasTrigger = el.hasAttribute("xapfileselectortrigger") ? 40 : 0;
+        const tid = (el.getAttribute("data-test-id") || "").toLowerCase();
+        const hasTid = tid.includes("local-images-files-uploader") || tid.includes("local-file") ? 30 : 0;
+        const isBtn = el.tagName === "BUTTON" ? 10 : 0;
+        const isInner = arr.some((other) => other !== el && other.contains(el)) ? 15 : 0;
+        const containsOther = arr.some((other) => other !== el && el.contains(other)) ? -15 : 0;
+        return { el, score: hasTrigger + hasTid + isBtn + isInner + containsOther };
+      });
+      scored.sort((a, b) => b.score - a.score);
+      return scored[0].el;
+    };
+
+    const seenTexts = [];
+    for (const root of searchRoots) {
+      const items = querySelectorAllDeep(candSelector, root).filter((el) => {
+        if (!isVisible(el)) return false;
+        if (triggerBtn && (el === triggerBtn || triggerBtn.contains(el) || el.contains(triggerBtn))) return false;
+        if (isInsideChatHistory(el)) return false;
+        return true;
+      });
+      const tier1 = [];
+      const tier2 = [];
+      const tier3 = [];
+      for (const el of items) {
+        const txt = (el.innerText || el.textContent || "").trim().replace(/\s+/g, " ");
+        const aria = (el.getAttribute("aria-label") || "").trim();
+        const tid = (el.getAttribute("data-test-id") || "").toLowerCase();
+        const hasXap = el.hasAttribute("xapfileselectortrigger");
+        if (root !== document && seenTexts.length < 15 && (txt || aria || tid || hasXap)) {
+          seenTexts.push(`${el.tagName.toLowerCase()}:${txt || aria}${tid ? `[${tid}]` : ""}${hasXap ? "{xap}" : ""}`);
+        }
+        if (hasXap || tid.includes("local-images-files-uploader") || tid.includes("local-file")) {
+          tier1.push(el);
+        } else if (pat.test(txt) || pat.test(aria)) {
+          tier2.push(el);
+        } else if (loosePat.test(txt) || loosePat.test(aria)) {
+          tier3.push(el);
+        }
+      }
+      const chosen = pickInnermost(tier1) || pickInnermost(tier2) || pickInnermost(tier3);
+      if (chosen) {
+        return { el: chosen, seenTexts };
+      }
+    }
+    return { el: null, seenTexts };
+  }
+
+  async function tryGeminiUploadMenuAttach(attachments) {
+    const filenames = attachments.map((a) => a.name);
+    const totalBytes = attachments.reduce((acc, a) => acc + (Number(a.sizeBytes) || 0), 0);
+    const hasNonImage = attachments.some((a) => !/^image\//i.test(a.mimeType || ""));
+    const triggerBtn = findGeminiUploadTriggerButton();
+    const diag = { triggerFound: Boolean(triggerBtn) };
+    if (!triggerBtn) return { ok: false, method: "gemini_menu_no_trigger", debug: JSON.stringify(diag) };
+
+    const summarizeInput = (el, idx) => ({
+      idx,
+      tag: el.tagName.toLowerCase(),
+      name: el.getAttribute("name") || "",
+      id: el.id || "",
+      multiple: Boolean(el.multiple),
+      dir: Boolean(el.webkitdirectory || el.hasAttribute("webkitdirectory")),
+      accept: (el.getAttribute("accept") || "").slice(0, 60),
+      parent: el.parentElement ? `${el.parentElement.tagName.toLowerCase()}.${String(el.parentElement.className || "").slice(0, 30)}` : "",
+      tid: el.getAttribute("data-test-id") || (el.closest("[data-test-id]") ? el.closest("[data-test-id]").getAttribute("data-test-id") : "") || "",
+    });
+
+    const rankGeminiFileInputs = (inputs, trappedEl, freshSet) => {
+      const seen = new Set();
+      const unique = [];
+      for (const el of inputs) {
+        if (!el || seen.has(el)) continue;
+        seen.add(el);
+        unique.push(el);
+      }
+      const score = (el) => {
+        let s = 0;
+        if (trappedEl && el === trappedEl) s += 500;
+        if (freshSet.has(el)) s += 100;
+        if (el.webkitdirectory || el.hasAttribute("webkitdirectory")) s -= 400;
+        const acc = (el.getAttribute("accept") || "").toLowerCase();
+        if (hasNonImage && /^image\//.test(acc) && !acc.includes("pdf") && !acc.includes("txt")) s -= 300;
+        if (acc.includes(".pdf") || acc.includes("application/pdf") || acc.includes(".txt")) s += 80;
+        if (!acc) s += 40;
+        if (el.multiple) s += 20;
+        const ctxTid = ((el.closest("[data-test-id]") && el.closest("[data-test-id]").getAttribute("data-test-id")) || "").toLowerCase();
+        if (ctxTid.includes("local") || ctxTid.includes("upload")) s += 50;
+        if (ctxTid.includes("code") || ctxTid.includes("repo") || ctxTid.includes("folder")) s -= 150;
+        return s;
+      };
+      unique.sort((a, b) => score(b) - score(a));
+      return unique;
+    };
+
+    const dismissGeminiOverlay = async () => {
+      const backdrop = document.querySelector(".cdk-overlay-backdrop-showing, .cdk-overlay-backdrop");
+      if (backdrop && isVisible(backdrop)) {
+        const bm = `bd_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        backdrop.setAttribute("data-aris-click-marker", bm);
+        const res = await sendSwMessage({ type: "main_world_click_marker", marker: bm });
+        try { backdrop.removeAttribute("data-aris-click-marker"); } catch (_e) {}
+        if (!res || !res.ok) {
+          simulateUserClick(backdrop);
+        }
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
+        await sleep(250);
+      }
+    };
+
+    const assignAndDispatchOnInput = async (inputEl, batchAtts, captureId) => {
+      const marker = `ft_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const dt = buildDataTransfer(batchAtts);
+      inputEl.setAttribute("data-aris-file-target", marker);
+      try {
+        inputEl.files = dt.files;
+        const assignedCount = inputEl.files ? inputEl.files.length : 0;
+        // Fire strictly ONCE in MAIN world (Angular Zone.js); fallback to ISOLATED only if MAIN failed.
+        // Never fire both — firing change twice causes Gemini to upload every file twice!
+        const mwRes = await sendSwMessage({ type: "main_world_fire_file_change", marker });
+        if (!mwRes || !mwRes.ok) {
+          inputEl.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+        }
+        return { assignedCount, mwRes };
+      } finally {
+        try { inputEl.removeAttribute("data-aris-file-target"); } catch (_e) {}
+        if (captureId && inputEl.getAttribute("data-aris-captured-file-input") === captureId) {
+          try { inputEl.removeAttribute("data-aris-captured-file-input"); } catch (_e) {}
+        }
+      }
+    };
+
+    const netBeforeAll = countGeminiUploadNet();
+
+    const waitChipOrUpload = async (timeoutMs, netBefore) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const netNow = countGeminiUploadNet();
+        if (
+          hasAttachmentChips("gemini", filenames) ||
+          isUploadInProgress("gemini") ||
+          netNow.uploadStarts > netBefore.uploadStarts ||
+          netNow.processOk > netBefore.processOk
+        ) {
+          return true;
+        }
+        await sleep(250);
+      }
+      const netEnd = countGeminiUploadNet();
+      return (
+        hasAttachmentChips("gemini", filenames) ||
+        isUploadInProgress("gemini") ||
+        netEnd.uploadStarts > netBefore.uploadStarts ||
+        netEnd.processOk > netBefore.processOk
+      );
+    };
+
+    const waitGeminiProcessFiles = async (targetProcessOk, budgetMs) => {
+      const deadline = Date.now() + budgetMs;
+      const startTs = Date.now();
+      while (Date.now() < deadline) {
+        const cur = countGeminiUploadNet();
+        if (cur.processOk >= targetProcessOk) {
+          return true;
+        }
+        // If chips are visible and zero uploadStarts happened after 6s, don't stall forever
+        if (
+          Date.now() - startTs > 6000 &&
+          cur.uploadStarts === netBeforeAll.uploadStarts &&
+          hasAttachmentChips("gemini", filenames) &&
+          !isUploadInProgress("gemini")
+        ) {
+          return true;
+        }
+        await sleep(300);
+      }
+      return countGeminiUploadNet().processOk >= targetProcessOk;
+    };
+
+    const attachBatchOnce = async (batchAtts) => {
+      const captureId = `cap_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const beforeInputs = new Set(querySelectorAllDeep('input[type="file"]'));
+      const armRes = await sendSwMessage({ type: "arm_file_input_trap", captureId });
+      diag.armOk = Boolean(armRes && armRes.ok);
+      if (armRes && armRes.error) diag.armErr = armRes.error;
+      try {
+        // Click upload trigger in MAIN world (Zone.js-safe) with fallback to ISOLATED click
+        const trigMarker = `tr_${captureId}`;
+        triggerBtn.setAttribute("data-aris-click-marker", trigMarker);
+        const trigMw = await sendSwMessage({ type: "main_world_click_marker", marker: trigMarker });
+        try { triggerBtn.removeAttribute("data-aris-click-marker"); } catch (_e) {}
+        if (!trigMw || !trigMw.ok) {
+          simulateUserClick(triggerBtn);
+        }
+        await sleep(500);
+
+        const afterOpenInputs = querySelectorAllDeep('input[type="file"]').filter((el) => !beforeInputs.has(el));
+        diag.afterOpenInputsCount = afterOpenInputs.length;
+
+        let captured = querySelectorAllDeep(`input[data-aris-captured-file-input="${captureId}"]`)[0] || null;
+        if (captured) {
+          diag.captureStage = "after_open_trap";
+        }
+
+        if (!captured) {
+          let menuItem = null;
+          let lastSeen = [];
+          for (let i = 0; i < 10; i++) {
+            const found = findGeminiLocalUploadMenuItem(triggerBtn);
+            lastSeen = found.seenTexts;
+            if (found.el) {
+              menuItem = found.el;
+              break;
+            }
+            await sleep(200);
+          }
+          diag.menuFound = Boolean(menuItem);
+          diag.menuOverlayItems = lastSeen.slice(0, 10);
+          if (menuItem) {
+            diag.menuText = (menuItem.innerText || menuItem.getAttribute("aria-label") || "").trim().slice(0, 40);
+            diag.menuTag = menuItem.tagName.toLowerCase();
+            // Click menu item from MAIN world so Angular/xapfileselectortrigger runs natively inside Zone.js
+            const itemMarker = `mi_${captureId}`;
+            menuItem.setAttribute("data-aris-click-marker", itemMarker);
+            const itemMw = await sendSwMessage({ type: "main_world_click_marker", marker: itemMarker });
+            try { menuItem.removeAttribute("data-aris-click-marker"); } catch (_e) {}
+            diag.menuMwClick = itemMw || null;
+            if (!itemMw || !itemMw.ok) {
+              simulateUserClick(menuItem);
+            }
+            for (let i = 0; i < 15; i++) {
+              await sleep(200);
+              captured = querySelectorAllDeep(`input[data-aris-captured-file-input="${captureId}"]`)[0] || null;
+              if (captured) {
+                diag.captureStage = "after_menu_trap";
+                break;
+              }
+            }
+          }
+        }
+
+        const allInputsNow = querySelectorAllDeep('input[type="file"]');
+        const freshSet = new Set(allInputsNow.filter((el) => !beforeInputs.has(el)));
+        for (const el of afterOpenInputs) freshSet.add(el);
+        const candidates = rankGeminiFileInputs(
+          [captured, ...Array.from(freshSet), ...allInputsNow].filter(Boolean),
+          captured,
+          freshSet
+        );
+        diag.candidateInputs = candidates.slice(0, 6).map((el, i) => summarizeInput(el, i));
+
+        if (!candidates.length) {
+          diag.totalFileInputsNow = 0;
+          document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
+          return { ok: false, inputMultiple: true, chipConfirmed: false };
+        }
+
+        diag.triedInputs = [];
+        for (let ci = 0; ci < candidates.length; ci++) {
+          const inp = candidates[ci];
+          // Skip directory-only inputs
+          if (inp.webkitdirectory || inp.hasAttribute("webkitdirectory")) continue;
+          const canMulti = Boolean(inp.multiple) || batchAtts.length === 1;
+          const toSend = canMulti ? batchAtts : [batchAtts[0]];
+          const stageName = captured && inp === captured ? (diag.captureStage || "trap") : `candidate_${ci}`;
+          const netBeforeTry = countGeminiUploadNet();
+          const { assignedCount, mwRes } = await assignAndDispatchOnInput(inp, toSend, captureId);
+          diag.triedInputs.push({
+            ci,
+            stage: stageName,
+            assignedCount,
+            mwOk: Boolean(mwRes && mwRes.ok),
+            mwFiles: mwRes ? mwRes.filesCount : null,
+            accept: (inp.getAttribute("accept") || "").slice(0, 40),
+          });
+          if (assignedCount <= 0) continue;
+
+          // Wait up to 5s (10s for trap-captured input) for chip, spinner, OR real Google upload HTTP request
+          const appeared = await waitChipOrUpload(captured && inp === captured ? 10000 : 5000, netBeforeTry);
+          if (appeared) {
+            diag.matchedInputIdx = ci;
+            diag.captureStage = stageName;
+            // Cleanly dismiss leftover menu backdrop ONLY after chip/upload started
+            await dismissGeminiOverlay();
+            if (inp.getAttribute("data-aris-temp-attached") === captureId) {
+              const refEl = inp;
+              setTimeout(() => {
+                try { if (refEl.parentNode) refEl.parentNode.removeChild(refEl); } catch (_e) {}
+              }, 8000);
+            }
+            return { ok: true, inputMultiple: canMulti, sentCount: toSend.length, chipConfirmed: true };
+          }
+        }
+
+        // Cleanly dismiss overlay before returning failure so fallback paste/drop sees a clean composer
+        await dismissGeminiOverlay();
+        return { ok: false, inputMultiple: true, chipConfirmed: false };
+      } finally {
+        await sendSwMessage({ type: "disarm_file_input_trap", captureId });
+      }
+    };
+
+    const first = await attachBatchOnce(attachments);
+    if (!first.ok) {
+      diag.chipsAfterWait = countAttachmentChips("gemini", filenames);
+      const toastEl = document.querySelector('[role="alert"], [role="status"], .mat-mdc-snack-bar-label, simple-snack-bar');
+      if (toastEl && (toastEl.innerText || "").trim()) {
+        diag.toast = (toastEl.innerText || "").trim().slice(0, 120);
+      }
+      return { ok: false, method: "gemini_menu_no_chip", debug: JSON.stringify(diag) };
+    }
+
+    // If the input did not have `multiple`, upload remaining files sequentially
+    if (!first.inputMultiple && attachments.length > 1) {
+      for (let i = 1; i < attachments.length; i++) {
+        await sleep(500);
+        const nxt = await attachBatchOnce([attachments[i]]);
+        if (!nxt.ok) {
+          return { ok: false, method: `gemini_menu_file_${i}_failed`, debug: JSON.stringify(diag) };
+        }
+      }
+    }
+
+    // Wait for Google ProcessFile 200 OK for all uploaded files + spinners to clear
+    const netBudgetMs = Math.max(45000, Math.min(300000, 45000 + Math.ceil((Number(totalBytes) || 0) / (512 * 1024)) * 1000));
+    await waitGeminiProcessFiles(netBeforeAll.processOk + attachments.length, netBudgetMs);
+    await waitUploadFinish("gemini", totalBytes, attachments.length);
+    const netAfterAll = countGeminiUploadNet();
+    const processedDelta = netAfterAll.processOk - netBeforeAll.processOk;
+    if (hasAttachmentChips("gemini", filenames) || processedDelta >= attachments.length) {
+      // Brief settle so Angular updates send-button state after final ProcessFile 200
+      await sleep(500);
+      return { ok: true, method: "gemini_menu_file_input" };
+    }
+    diag.chipsAfterWait = countAttachmentChips("gemini", filenames);
+    diag.processedDelta = processedDelta;
+    const toastEl = document.querySelector('[role="alert"], [role="status"], .mat-mdc-snack-bar-label, simple-snack-bar');
+    if (toastEl && (toastEl.innerText || "").trim()) {
+      diag.toast = (toastEl.innerText || "").trim().slice(0, 120);
+    }
+    return { ok: false, method: "gemini_menu_no_chip", debug: JSON.stringify(diag) };
   }
 
   async function tryAttachFiles(site, attachments) {
@@ -2082,19 +2643,20 @@
       return { ok: true, method: "none" };
     }
     const filenames = attachments.map((a) => a.name);
+    const totalBytes = attachments.reduce((acc, a) => acc + (Number(a.sizeBytes) || 0), 0);
 
-    // Strategy 1: direct <input type="file">
+    // Strategy 1: direct <input type="file"> (including Shadow DOM)
     // Prefer the general-purpose file input (e.g. aria-label="附加文件", accept=null)
     // located nearest to the VISIBLE composer (ChatGPT mounts a hidden duplicate composer too!).
     const composer = findComposer(site);
     const composerContainer = findComposerScope(site);
 
-    const fileInputs = Array.from(document.querySelectorAll('input[type="file"]'));
+    const fileInputs = querySelectorAllDeep('input[type="file"]');
     const scoreFileInput = (inp) => {
       let score = 0;
       const inVisibleComposer = composerContainer && composerContainer.contains(inp);
       if (inVisibleComposer) score -= 100;
-      else if (inp.closest("form, input-container, .input-area-container")) score -= 20;
+      else if (inp.closest("form, input-area-v2, input-container, .input-area-container")) score -= 20;
       const accept = (inp.getAttribute("accept") || "").toLowerCase();
       const label = (inp.getAttribute("aria-label") || "").toLowerCase();
       if (!accept) score -= 40;
@@ -2105,21 +2667,61 @@
     fileInputs.sort((a, b) => scoreFileInput(a) - scoreFileInput(b));
 
     for (const input of fileInputs) {
-      // Never dump a .md file into an image-only camera/photo input
+      // Never dump a .md/.pdf file into a directory-only or image-only camera/photo input
+      if (input.webkitdirectory || input.hasAttribute("webkitdirectory")) {
+        continue;
+      }
       const acc = (input.getAttribute("accept") || "").toLowerCase();
       if (/^image\//.test(acc) && attachments.some((a) => !/^image\//i.test(a.mimeType || ""))) {
         continue;
       }
       try {
+        const gemNetBefore = site === "gemini" ? countGeminiUploadNet() : null;
         const dt = buildDataTransfer(attachments);
         input.files = dt.files;
-        input.dispatchEvent(new Event("input", { bubbles: true }));
-        input.dispatchEvent(new Event("change", { bubbles: true }));
-        for (let i = 0; i < 12; i++) {
+        if (site === "gemini") {
+          const s1Marker = `s1_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+          input.setAttribute("data-aris-file-target", s1Marker);
+          let mwOk = false;
+          try {
+            const mwRes = await sendSwMessage({ type: "main_world_fire_file_change", marker: s1Marker });
+            mwOk = Boolean(mwRes && mwRes.ok);
+          } finally {
+            try { input.removeAttribute("data-aris-file-target"); } catch (_e) {}
+          }
+          if (!mwOk) {
+            input.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+          }
+        } else {
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+          input.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+        for (let i = 0; i < 16; i++) {
           await sleep(250);
-          if (hasAttachmentChips(site, filenames)) {
-            await waitUploadFinish(site);
-            return { ok: true, method: "file_input" };
+          const gemNetNow = gemNetBefore ? countGeminiUploadNet() : null;
+          const gemNetHit = Boolean(
+            gemNetNow &&
+              (gemNetNow.uploadStarts > gemNetBefore.uploadStarts || gemNetNow.processOk > gemNetBefore.processOk)
+          );
+          if (hasAttachmentChips(site, filenames) || isUploadInProgress(site) || gemNetHit) {
+            if (site === "gemini" && gemNetBefore) {
+              const netBudgetMs = Math.max(45000, Math.min(300000, 45000 + Math.ceil((Number(totalBytes) || 0) / (512 * 1024)) * 1000));
+              const dl = Date.now() + netBudgetMs;
+              while (Date.now() < dl) {
+                if (countGeminiUploadNet().processOk >= gemNetBefore.processOk + attachments.length) break;
+                if (hasAttachmentChips(site, filenames) && !isUploadInProgress(site) && countGeminiUploadNet().uploadStarts === gemNetBefore.uploadStarts && Date.now() > dl - netBudgetMs + 6000) break;
+                await sleep(300);
+              }
+            }
+            await waitUploadFinish(site, totalBytes, attachments.length);
+            const gemProcessDone = Boolean(
+              gemNetBefore && countGeminiUploadNet().processOk >= gemNetBefore.processOk + attachments.length
+            );
+            if (hasAttachmentChips(site, filenames) || gemProcessDone) {
+              if (site === "gemini") await sleep(400);
+              return { ok: true, method: "file_input" };
+            }
+            break;
           }
         }
       } catch (_e) {
@@ -2127,7 +2729,21 @@
       }
     }
 
-    // Strategy 2 on Gemini: synthetic ClipboardEvent('paste') works natively and avoids 9s drag-drop probe
+    // Strategy 2 on Gemini: open "上传和工具 → 上传文件" with MAIN-world click trap (zero OS picker, supports >30MB PDFs!)
+    let geminiDiag = "";
+    if (site === "gemini") {
+      try {
+        const gemRes = await tryGeminiUploadMenuAttach(attachments);
+        if (gemRes.ok) {
+          return gemRes;
+        }
+        geminiDiag = ` [${gemRes.method}: ${gemRes.debug || ""}]`;
+      } catch (e) {
+        geminiDiag = ` [gemini_exc: ${String(e)}]`;
+      }
+    }
+
+    // Strategy 3 on Gemini: synthetic ClipboardEvent('paste')
     if (site === "gemini" && composer) {
       try {
         const dt = buildDataTransfer(attachments);
@@ -2140,7 +2756,7 @@
         for (let i = 0; i < 12; i++) {
           await sleep(250);
           if (hasAttachmentChips(site, filenames)) {
-            await waitUploadFinish(site);
+            await waitUploadFinish(site, totalBytes, attachments.length);
             return { ok: true, method: "synthetic_paste" };
           }
         }
@@ -2149,12 +2765,13 @@
       }
     }
 
-    // Strategy 2 (ChatGPT) / Strategy 3 (Gemini): synthetic DragEvent drop on composer / dropzone (zero file-picker popup)
+    // Strategy 4: synthetic DragEvent drop on composer / dropzone (zero file-picker popup)
     const dropTargets = [
       composer && composer.closest("form"),
-      composer && composer.closest("input-container, .input-area-container, [xapfileselectortrigger]"),
+      composer && composer.closest("input-area-v2, input-container, .input-area-container, [xapfileselectortrigger], uploader"),
       composer,
-      document.querySelector("main"),
+      document.querySelector("chat-window, bard-sidenav-content, main"),
+      document.body,
     ].filter(Boolean);
 
     for (const target of dropTargets) {
@@ -2166,7 +2783,7 @@
         for (let i = 0; i < 12; i++) {
           await sleep(250);
           if (hasAttachmentChips(site, filenames)) {
-            await waitUploadFinish(site);
+            await waitUploadFinish(site, totalBytes, attachments.length);
             return { ok: true, method: "drag_drop" };
           }
         }
@@ -2175,8 +2792,8 @@
       }
     }
 
-    // Strategy 3: synthetic ClipboardEvent('paste') on composer (does NOT touch OS clipboard)
-    if (composer) {
+    // Strategy 5: synthetic ClipboardEvent('paste') on composer (does NOT touch OS clipboard)
+    if (composer && site !== "gemini") {
       try {
         const dt = buildDataTransfer(attachments);
         const pasteEv = new ClipboardEvent("paste", {
@@ -2188,7 +2805,7 @@
         for (let i = 0; i < 10; i++) {
           await sleep(250);
           if (hasAttachmentChips(site, filenames)) {
-            await waitUploadFinish(site);
+            await waitUploadFinish(site, totalBytes, attachments.length);
             return { ok: true, method: "synthetic_paste" };
           }
         }
@@ -2197,17 +2814,25 @@
       }
     }
 
-    return { ok: false, method: "none" };
+    return { ok: false, method: "none", debug: geminiDiag };
   }
 
-  async function waitUploadFinish(site) {
-    const deadline = Date.now() + 25000;
+  async function waitUploadFinish(site, totalBytes = 0, _expectedCount = 1) {
+    // Allow generous upload window for large (>30MB / multi-PDF) uploads: 45s base up to 5 min
+    const budgetMs = Math.max(45000, Math.min(300000, 45000 + Math.ceil((Number(totalBytes) || 0) / (512 * 1024)) * 1000));
+    const deadline = Date.now() + budgetMs;
+    // Brief initial grace period so Angular/React mounts progress spinners
+    await sleep(600);
+    let clearStreak = 0;
     while (Date.now() < deadline) {
       if (!isUploadInProgress(site)) {
-        await sleep(400);
-        if (!isUploadInProgress(site)) return;
+        clearStreak += 1;
+        if (clearStreak >= 3) return;
+        await sleep(450);
+      } else {
+        clearStreak = 0;
+        await sleep(500);
       }
-      await sleep(350);
     }
   }
 
@@ -2265,21 +2890,113 @@
     if (!btn) return false;
     if (btn.disabled) return false;
     if (btn.getAttribute("aria-disabled") === "true") return false;
+    if (btn.classList && (btn.classList.contains("disabled") || btn.classList.contains("mat-mdc-button-disabled"))) {
+      return false;
+    }
+    try {
+      if (getComputedStyle(btn).pointerEvents === "none") return false;
+    } catch (_e) {}
     return true;
   }
 
-  async function clickSend(site, composer) {
-    // Wait up to 8s for upload/input state to enable send button
-    for (let i = 0; i < 32; i++) {
-      const btn = findSendButton(site);
-      if (btn && isButtonEnabled(btn)) {
-        btn.click();
-        return true;
+  async function syncComposerMainWorld(composer, pressEnter = false) {
+    if (!composer) return { ok: false };
+    const marker = `cs_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    composer.setAttribute("data-aris-composer-target", marker);
+    try {
+      return await sendSwMessage({ type: "main_world_composer_sync", marker, pressEnter });
+    } finally {
+      try { composer.removeAttribute("data-aris-composer-target"); } catch (_e) {}
+    }
+  }
+
+  async function clickSend(site, composer, hasAttachments = false, attachmentNames = []) {
+    const beforeUrl = location.href;
+    const beforeTurns = findAssistantTurnContainers(site).length;
+    const beforeUserCount = site === "gemini" ? document.querySelectorAll("user-query").length : 0;
+
+    const didSubmissionStart = () => {
+      if (isGenerating(site).active) return true;
+      if (location.href !== beforeUrl) return true;
+      if (findAssistantTurnContainers(site).length > beforeTurns) return true;
+      if (site === "gemini" && document.querySelectorAll("user-query").length > beforeUserCount) return true;
+      const curText = composer ? (composer.innerText || composer.value || "").trim() : "";
+      const curChips = attachmentNames.length ? countAttachmentChips(site, attachmentNames) : 0;
+      if (curText.length === 0 && curChips === 0) return true;
+      return false;
+    };
+
+    const waitSubmissionStart = async (waitMs) => {
+      const dl = Date.now() + waitMs;
+      while (Date.now() < dl) {
+        if (didSubmissionStart()) return true;
+        await sleep(250);
       }
-      await sleep(250);
+      return didSubmissionStart();
+    };
+
+    const clickSendBtnOnce = async (btn, attemptIdx = 0) => {
+      if (site === "gemini") {
+        // Dismiss any stray CDK overlay backdrop before clicking Send
+        const bd = document.querySelector(".cdk-overlay-backdrop-showing, .cdk-overlay-backdrop");
+        if (bd && isVisible(bd)) {
+          const bm = `sbd_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+          bd.setAttribute("data-aris-click-marker", bm);
+          await sendSwMessage({ type: "main_world_click_marker", marker: bm });
+          try { bd.removeAttribute("data-aris-click-marker"); } catch (_e) {}
+          await sleep(250);
+        }
+        const targetEl = attemptIdx >= 1 ? (btn.closest("gem-icon-button") || btn) : btn;
+        const sm = `snd_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        targetEl.setAttribute("data-aris-click-marker", sm);
+        const mwRes = await sendSwMessage({ type: "main_world_click_marker", marker: sm });
+        try { targetEl.removeAttribute("data-aris-click-marker"); } catch (_e) {}
+        if (!mwRes || !mwRes.ok) {
+          simulateUserClick(targetEl);
+        }
+      } else {
+        btn.click();
+      }
+    };
+
+    // Wait up to 8s (or 30s when large attachments were just uploaded) for send button to enable
+    const maxLoops = hasAttachments ? 120 : 32;
+    const maxAttempts = site === "gemini" ? 4 : 1;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      let clickedBtn = false;
+      for (let i = 0; i < maxLoops; i++) {
+        const btn = findSendButton(site);
+        if (btn && isButtonEnabled(btn) && !isUploadInProgress(site)) {
+          await clickSendBtnOnce(btn, attempt);
+          clickedBtn = true;
+          break;
+        }
+        await sleep(250);
+      }
+      if (site !== "gemini") {
+        if (clickedBtn) return true;
+        break;
+      }
+      if (clickedBtn) {
+        // Verify Gemini actually started submitting; if not, re-sync Quill in MAIN world and retry!
+        if (await waitSubmissionStart(3500)) {
+          return true;
+        }
+        if (composer) {
+          await syncComposerMainWorld(composer, attempt >= maxAttempts - 2);
+          if (await waitSubmissionStart(2000)) {
+            return true;
+          }
+        }
+        await sleep(800);
+      }
     }
     // Fallback: Enter key event directly on composer (does not steal OS focus)
     if (composer) {
+      if (site === "gemini") {
+        await syncComposerMainWorld(composer, true);
+        if (await waitSubmissionStart(3000)) return true;
+      }
       composer.dispatchEvent(
         new KeyboardEvent("keydown", {
           key: "Enter",
@@ -2290,7 +3007,7 @@
           cancelable: true,
         })
       );
-      return true;
+      return site !== "gemini" ? true : await waitSubmissionStart(2000);
     }
     return false;
   }
@@ -2317,6 +3034,18 @@
 
       if (action === "ping") {
         sendResponse({ ok: true, site, url: location.href, title: document.title });
+        return;
+      }
+
+      if (action === "stage_attachment_chunk") {
+        const ok = stageAttachmentChunk(msg);
+        sendResponse({ ok });
+        return;
+      }
+
+      if (action === "clear_staged_attachments") {
+        clearStagedTransfer(msg.transferId);
+        sendResponse({ ok: true });
         return;
       }
 
@@ -2403,6 +3132,97 @@
             }
           : null;
         const limitReason = detectThreadLengthLimit(site);
+        const genDiag = isGenerating(site);
+        const sendBtnEl = findSendButton(site);
+        let sendBtnInfo = null;
+        if (sendBtnEl) {
+          const r = sendBtnEl.getBoundingClientRect();
+          const cx = r.left + r.width / 2;
+          const cy = r.top + r.height / 2;
+          const stack = (document.elementsFromPoint ? document.elementsFromPoint(cx, cy) : [])
+            .slice(0, 5)
+            .map((e) => `${e.tagName.toLowerCase()}.${String(e.className || "").slice(0, 40)}`);
+          sendBtnInfo = {
+            tag: sendBtnEl.tagName.toLowerCase(),
+            cls: String(sendBtnEl.className || "").slice(0, 120),
+            ariaLabel: sendBtnEl.getAttribute("aria-label"),
+            disabled: Boolean(sendBtnEl.disabled),
+            ariaDisabled: sendBtnEl.getAttribute("aria-disabled"),
+            enabledCheck: isButtonEnabled(sendBtnEl),
+            pointerEvents: getComputedStyle(sendBtnEl).pointerEvents,
+            rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) },
+            topAtCenter: stack,
+            wrapperHtml: ((sendBtnEl.closest("gem-icon-button") || sendBtnEl).outerHTML || "").slice(0, 900),
+          };
+        }
+        const genSelectors = [
+          'button[aria-label*="Stop" i]',
+          'button[aria-label*="停止"]',
+          "button.stop-button",
+          'mat-icon[fonticon="stop"]',
+          "model-response .avatar_spinner_animation",
+          "model-response mat-progress-bar",
+          "model-response [aria-busy='true']",
+        ];
+        const genMatched = [];
+        for (const sel of genSelectors) {
+          for (const el of document.querySelectorAll(sel)) {
+            if (isVisible(el)) {
+              const st = getComputedStyle(el);
+              genMatched.push({
+                sel,
+                tag: el.tagName.toLowerCase(),
+                cls: String(el.className || "").slice(0, 100),
+                ariaBusy: el.getAttribute("aria-busy"),
+                opacity: st.opacity,
+                anim: st.animationName,
+              });
+              break;
+            }
+          }
+        }
+        const filePreviews = Array.from(
+          document.querySelectorAll('uploader-file-preview, uploader-file-preview-container, [data-test-id*="file-preview"]')
+        ).slice(0, 6).map((el) => {
+          const descIds = Array.from(el.querySelectorAll("[aria-describedby]"))
+            .map((n) => n.getAttribute("aria-describedby"))
+            .filter(Boolean);
+          const descTexts = descIds
+            .map((id) => {
+              const d = document.getElementById(id);
+              return d ? (d.innerText || d.textContent || "").trim() : "";
+            })
+            .filter(Boolean);
+          return {
+            tag: el.tagName.toLowerCase(),
+            cls: String(el.className || "").slice(0, 100),
+            text: (el.innerText || "").replace(/\s+/g, " ").trim().slice(0, 120),
+            visible: isVisible(el),
+            descTexts,
+            html: (el.outerHTML || "").slice(0, 1000),
+          };
+        });
+        const recentNet = (performance && performance.getEntriesByType
+          ? performance.getEntriesByType("resource")
+          : []
+        )
+          .filter((e) => /upload|StreamGenerate|BardFrontendService|content-push|batchexecute/i.test(e.name || ""))
+          .slice(-15)
+          .map((e) => ({
+            url: String(e.name || "").slice(0, 160),
+            status: e.responseStatus,
+            durMs: Math.round(e.duration || 0),
+            tSec: Math.round((e.startTime || 0) / 100) / 10,
+          }));
+        const cdkOverlays = Array.from(
+          document.querySelectorAll(".cdk-overlay-pane, .cdk-overlay-backdrop, .cdk-overlay-backdrop-showing")
+        ).filter((el) => isVisible(el)).slice(0, 6).map((el) => ({
+          cls: String(el.className || "").slice(0, 100),
+          text: (el.innerText || "").replace(/\s+/g, " ").trim().slice(0, 80),
+        }));
+        const toasts = Array.from(
+          document.querySelectorAll('[role="alert"], [role="status"], .mat-mdc-snack-bar-label, simple-snack-bar')
+        ).map((el) => (el.innerText || "").trim()).filter(Boolean).slice(0, 5);
         sendResponse({
           ok: true,
           site,
@@ -2415,6 +3235,17 @@
           detectedAssistantTurns: detectedTurns.length,
           composerFound: Boolean(composerEl),
           composerClass: composerEl ? String(composerEl.className || "").slice(0, 60) : null,
+          composerText: composerEl ? (composerEl.innerText || composerEl.value || "").slice(0, 120) : null,
+          composerDebug: {
+            generating: genDiag,
+            genMatched,
+            uploadInProgress: isUploadInProgress(site),
+            sendBtn: sendBtnInfo,
+            filePreviews,
+            recentNet,
+            cdkOverlays,
+            toasts,
+          },
           turnTree,
           mainTag: root.tagName.toLowerCase(),
           dataTestIds: collectAttrCounts("data-testid"),
@@ -2806,24 +3637,47 @@
 
         if (attachments.length) {
           const attRes = await tryAttachFiles(site, attachments);
+          const totalInlineChars = attachments.reduce(
+            (acc, a) => acc + (typeof a.textContent === "string" ? a.textContent.length : 0),
+            0
+          );
+          const MAX_AUTO_INLINE_FALLBACK_CHARS = 12000;
           if (attRes.ok) {
             deliveryMode = `attach:${attRes.method}`;
-          } else if (mode === "auto" && attachments.every((a) => typeof a.textContent === "string")) {
+          } else if (
+            mode === "auto" &&
+            attachments.every((a) => typeof a.textContent === "string") &&
+            totalInlineChars <= MAX_AUTO_INLINE_FALLBACK_CHARS
+          ) {
             finalPrompt = inlineBundlePrompt(finalPrompt, attachments);
             deliveryMode = "inline_fallback";
           } else {
+            const sizeHint =
+              mode === "auto" && totalInlineChars > MAX_AUTO_INLINE_FALLBACK_CHARS
+                ? ` Refusing silent inline_fallback because text payload is ${totalInlineChars} chars (> ${MAX_AUTO_INLINE_FALLBACK_CHARS}) which would flood/stall the chat box.`
+                : "";
             sendResponse({
               ok: false,
-              error: `Failed to attach files in ${site} composer (mode=${mode}). Try mode='inline' for text .md files or check tab UI.`,
+              error: `Failed to attach files in ${site} composer (mode=${mode}).${attRes.debug || ""}${sizeHint}`,
               site,
             });
             return;
           }
         }
 
-        setComposerText(site, composer, finalPrompt);
-        await sleep(350);
-        const clicked = await clickSend(site, composer);
+        const activeComposer = findComposer(site) || composer;
+        setComposerText(site, activeComposer, finalPrompt);
+        if (site === "gemini") {
+          await syncComposerMainWorld(activeComposer, false);
+        }
+        await sleep(400);
+        const clicked = await clickSend(
+          site,
+          activeComposer,
+          attachments.length > 0 && deliveryMode !== "inline_fallback",
+          attachments.map((a) => a.name)
+        );
+        if (msg.transferId) clearStagedTransfer(msg.transferId);
         if (!clicked) {
           sendResponse({ ok: false, error: `Could not trigger Send button on ${site}`, site });
           return;

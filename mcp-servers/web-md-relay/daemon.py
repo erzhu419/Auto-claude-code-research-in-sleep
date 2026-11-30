@@ -52,8 +52,10 @@ JOBS_DIR = STATE_DIR / "jobs"
 LOG_FILE = STATE_DIR / "daemon.log"
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-MAX_HTTP_BODY = 128 * 1024 * 1024  # 128 MB
-MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024  # 25 MB per file
+MAX_HTTP_BODY = 256 * 1024 * 1024  # 256 MB
+MAX_ATTACHMENT_BYTES = 150 * 1024 * 1024  # 150 MB per file (supports >30MB Gemini PDFs)
+INLINE_B64_THRESHOLD_BYTES = 2 * 1024 * 1024  # Files >2MB stream over localhost HTTP instead of WS JSON
+STAGED_ATTACHMENT_TTL_SEC = 7200.0  # Keep staged attachment paths addressable for 2 hours
 ALLOWED_WS_ORIGINS_PREFIX = ("chrome-extension://", "extension://")
 
 
@@ -145,27 +147,48 @@ def guess_mime(path: Path) -> str:
     return mime or "application/octet-stream"
 
 
-def load_attachments(paths: list[str]) -> list[dict[str, Any]]:
+def load_attachments(
+    paths: list[str],
+    *,
+    inline_mode: bool = False,
+    stage_fn: Any | None = None,
+) -> list[dict[str, Any]]:
     attachments: list[dict[str, Any]] = []
     for raw in paths:
         p = normalize_local_path(raw)
         if not p.is_file():
             raise FileNotFoundError(f"attachment not found: {raw} (resolved: {p})")
-        data = p.read_bytes()
-        if len(data) > MAX_ATTACHMENT_BYTES:
+        size = p.stat().st_size
+        if size > MAX_ATTACHMENT_BYTES:
             raise ValueError(
                 f"attachment exceeds {MAX_ATTACHMENT_BYTES // (1024 * 1024)} MB limit: {p.name}"
             )
-        text_preview = None
-        if p.suffix.lower() in {".md", ".markdown", ".txt", ".json", ".yaml", ".yml", ".tex", ".py", ".csv"}:
-            text_preview = data.decode("utf-8", errors="replace")
+        mime = guess_mime(p)
+        is_text_ext = p.suffix.lower() in {".md", ".markdown", ".txt", ".json", ".yaml", ".yml", ".tex", ".py", ".csv"}
+        if not inline_mode and stage_fn is not None and size > INLINE_B64_THRESHOLD_BYTES:
+            att_id = stage_fn(p, mime, size)
+            attachments.append(
+                {
+                    "name": p.name,
+                    "sourcePath": str(p),
+                    "mimeType": mime,
+                    "sizeBytes": size,
+                    "attId": att_id,
+                    "contentBase64": None,
+                    "textContent": None,
+                }
+            )
+            continue
+        data = p.read_bytes()
+        text_preview = data.decode("utf-8", errors="replace") if is_text_ext else None
         attachments.append(
             {
                 "name": p.name,
                 "sourcePath": str(p),
-                "mimeType": guess_mime(p),
+                "mimeType": mime,
                 "sizeBytes": len(data),
-                "contentBase64": base64.b64encode(data).decode("ascii"),
+                "attId": None,
+                "contentBase64": None if inline_mode else base64.b64encode(data).decode("ascii"),
                 "textContent": text_preview,
             }
         )
@@ -563,6 +586,34 @@ class RelayHub:
         self._pending_rpc: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._job_tasks: dict[str, asyncio.Task[None]] = {}
         self._job_clients: dict[str, str] = {}
+        self._staged_attachments: dict[str, dict[str, Any]] = {}
+
+    def stage_attachment(self, path: Path, mime_type: str, size_bytes: int) -> str:
+        now = time.time()
+        expired = [
+            k for k, v in self._staged_attachments.items()
+            if now - float(v.get("created_at") or 0.0) > STAGED_ATTACHMENT_TTL_SEC
+        ]
+        for k in expired:
+            self._staged_attachments.pop(k, None)
+        att_id = uuid.uuid4().hex[:20]
+        self._staged_attachments[att_id] = {
+            "path": path,
+            "name": path.name,
+            "mimeType": mime_type,
+            "sizeBytes": size_bytes,
+            "created_at": now,
+        }
+        return att_id
+
+    def get_staged_attachment(self, att_id: str) -> dict[str, Any] | None:
+        entry = self._staged_attachments.get(att_id)
+        if not entry:
+            return None
+        if time.time() - float(entry.get("created_at") or 0.0) > STAGED_ATTACHMENT_TTL_SEC:
+            self._staged_attachments.pop(att_id, None)
+            return None
+        return entry
 
     def _load_profile_cooldowns(self) -> dict[str, dict[str, Any]]:
         if PROFILE_COOLDOWNS_FILE.is_file():
@@ -1923,7 +1974,11 @@ class RelayHub:
 
         prompt = str(req.get("prompt") or "")
         if kind == "send":
-            attachments = load_attachments(md_files)
+            attachments = load_attachments(
+                md_files,
+                inline_mode=(mode == "inline"),
+                stage_fn=self.stage_attachment,
+            )
             if not prompt.strip() and not attachments:
                 raise ValueError("send requires a non-empty prompt and/or at least one file in md_files")
             if not prompt.strip() and attachments:
@@ -2013,12 +2068,15 @@ class RelayHub:
                 # Strip textContent before sending over WS unless auto fallback needs it
                 wire_atts = []
                 for a in job._payload_attachments:
-                    item = {
+                    item: dict[str, Any] = {
                         "name": a["name"],
                         "mimeType": a["mimeType"],
                         "sizeBytes": a["sizeBytes"],
-                        "contentBase64": a["contentBase64"],
                     }
+                    if a.get("attId"):
+                        item["attId"] = a["attId"]
+                    elif a.get("contentBase64") is not None:
+                        item["contentBase64"] = a["contentBase64"]
                     if job.mode == "auto" and a.get("textContent") is not None:
                         item["textContent"] = a["textContent"]
                     wire_atts.append(item)
@@ -2373,6 +2431,35 @@ class RelayServer:
             if query.get("refresh", ["0"])[0] == "1":
                 await self.hub.refresh_tabs()
             await write_http_response(writer, 200, "OK", self.hub.status_snapshot())
+            return
+
+        if method == "GET" and path.startswith("/api/attachment/"):
+            att_id = path[len("/api/attachment/"):].strip("/")
+            entry = self.hub.get_staged_attachment(att_id)
+            if not entry:
+                await write_http_response(writer, 404, "Not Found", {"error": f"attachment not found: {att_id}"})
+                return
+            p: Path = entry["path"]
+            if not p.is_file():
+                await write_http_response(writer, 404, "Not Found", {"error": f"file missing on disk: {p.name}"})
+                return
+            size = p.stat().st_size
+            hdr = (
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: application/octet-stream\r\n"
+                f"Content-Length: {size}\r\n"
+                "Cache-Control: no-store\r\n"
+                "Connection: close\r\n\r\n"
+            )
+            writer.write(hdr.encode("utf-8"))
+            await writer.drain()
+            with p.open("rb") as fh:
+                while True:
+                    chunk = fh.read(256 * 1024)
+                    if not chunk:
+                        break
+                    writer.write(chunk)
+                    await writer.drain()
             return
 
         if method == "GET" and path == "/api/tabs":
