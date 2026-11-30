@@ -2001,4 +2001,91 @@ def test_read_last_all_turns_and_turn_index_dispatch(
     asyncio.run(scenario())
 
 
+def test_read_last_v120_scroll_reload_and_last_n_turns_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify v1.2.0 last_n_turns, reload, scroll_to_bottom, turns_count, and scroll_debug roundtrip."""
+    monkeypatch.setattr(daemon, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(daemon, "JOBS_DIR", tmp_path / "state" / "jobs")
+    monkeypatch.setattr(daemon, "BINDINGS_FILE", tmp_path / "state" / "bindings.json")
+    daemon.ensure_state_dir()
+
+    token = "tok-v120-scroll"
+    hub = daemon.RelayHub(token=token)
+    server = daemon.RelayServer(hub=hub, host="127.0.0.1", port=0)
+
+    async def scenario() -> None:
+        await server.start()
+        port = server.port
+        ext_r, ext_w, st = await ws_connect("127.0.0.1", port, f"/ws?token={token}")
+        assert st == 101
+        await ws_send_masked_text(
+            ext_w,
+            json.dumps(
+                {
+                    "type": "hello",
+                    "version": "1.2.0",
+                    "tabs": [{"tab_id": 88, "site": "chatgpt", "url": "https://chatgpt.com/c/v120", "title": "V120 Chat", "active": False}],
+                }
+            ),
+        )
+        await ws_recv_server_text(ext_r)
+        hub._upsert_binding("v120-chat", site="chatgpt", tab_id=88, thread_url="https://chatgpt.com/c/v120")
+
+        out_md = tmp_path / "last3.md"
+        job = await hub.submit_job(
+            {
+                "alias": "v120-chat",
+                "output_md": str(out_md),
+                "last_n_turns": 3,
+                "reload": True,
+                "scroll_to_bottom": True,
+            },
+            kind="read_last",
+        )
+        run_msg = await asyncio.wait_for(ws_recv_server_text(ext_r), timeout=3.0)
+        assert run_msg["kind"] == "read_last"
+        assert run_msg["last_n_turns"] == 3
+        assert run_msg["reload"] is True
+        assert run_msg["scroll_to_bottom"] is True
+
+        await ws_send_masked_text(
+            ext_w,
+            json.dumps(
+                {
+                    "type": "job_event",
+                    "job_id": job.job_id,
+                    "event": "completed",
+                    "site": "chatgpt",
+                    "tab_id": 88,
+                    "thread_url": "https://chatgpt.com/c/v120",
+                    "markdown": "# V120 Chat\n\n## User (Turn 1)\n\nQ1\n\n## Assistant (Turn 1)\n\nA1",
+                    "turns_count": 3,
+                    "user_turns_count": 3,
+                    "assistant_turns_count": 3,
+                    "reloaded": True,
+                    "scroll_debug": {"mode": "last_n_turns_3", "scrollSteps": 2, "totalDiscovered": 3},
+                }
+            ),
+        )
+        done = await hub.wait_job(job.job_id, wait_seconds=5.0)
+        assert done.state == "done"
+        assert done.last_n_turns == 3
+        assert done.reload is True
+        assert done.reloaded is True
+        assert done.turns_count == 3
+        assert done.user_turns_count == 3
+        assert done.assistant_turns_count == 3
+        assert done.scroll_debug == {"mode": "last_n_turns_3", "scrollSteps": 2, "totalDiscovered": 3}
+        meta = json.loads(Path(done.meta_path).read_text(encoding="utf-8"))
+        assert meta["turns_count"] == 3
+        assert meta["reloaded"] is True
+        assert meta["scroll_debug"]["mode"] == "last_n_turns_3"
+
+        ext_w.close()
+        await server.stop()
+
+    asyncio.run(scenario())
+
+
 

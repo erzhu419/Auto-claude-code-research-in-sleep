@@ -128,6 +128,10 @@ def cmd_send(args: argparse.Namespace) -> int:
 
 
 def cmd_read_last(args: argparse.Namespace) -> int:
+    need_long_wait = bool(
+        args.download_attachments or args.all_turns or args.reload or (args.last_n_turns is not None and args.last_n_turns > 1)
+    )
+    default_wait = 60 if (args.all_turns or args.reload) else (35 if need_long_wait else 20)
     payload = {
         "output_md": str(Path(args.output_md).expanduser().resolve()),
         "alias": args.alias,
@@ -138,11 +142,15 @@ def cmd_read_last(args: argparse.Namespace) -> int:
         "download_attachments": args.download_attachments,
         "attachments_dir": str(Path(args.attachments_dir).expanduser().resolve()) if args.attachments_dir else None,
         "all_turns": True if args.all_turns else None,
+        "last_n_turns": args.last_n_turns,
         "turn_index": args.turn_index,
-        "wait_seconds": 30 if (args.download_attachments or args.all_turns) else 20,
+        "reload": True if args.reload else None,
+        "scroll_to_bottom": False if args.no_scroll else None,
+        "wait_seconds": args.wait_seconds if args.wait_seconds is not None else default_wait,
     }
     payload = {k: v for k, v in payload.items() if v is not None}
-    job = client_lib.api_request("POST", "/api/read_last", payload=payload, timeout=90.0 if args.download_attachments else 35.0)
+    http_timeout = max(45.0, float(payload["wait_seconds"]) + 45.0)
+    job = client_lib.api_request("POST", "/api/read_last", payload=payload, timeout=http_timeout)
     _print(job)
     return 0 if job.get("state") == "done" else 1
 
@@ -277,8 +285,12 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--frontmatter", action="store_true")
     sp.add_argument("--download-attachments", action="store_true", help="Also download output attachments from latest reply")
     sp.add_argument("--attachments-dir", help="Target directory for downloaded attachments")
-    sp.add_argument("--all-turns", action="store_true", help="Export the entire conversation (all user + assistant turns and inline SVGs)")
+    sp.add_argument("--all-turns", action="store_true", help="Scroll-scan and export the entire conversation (all user + assistant turns and inline SVGs)")
+    sp.add_argument("--last-n-turns", type=int, help="Export the latest N user+assistant exchanges in chronological order (fast bottom-up virtualized scan)")
     sp.add_argument("--turn-index", type=int, help="Optional assistant turn index (0-based or negative) to export")
+    sp.add_argument("--reload", action="store_true", help="Silently reload tab in background before reading so new remote turns sync")
+    sp.add_argument("--no-scroll", action="store_true", help="Disable automatic scroll-to-bottom before reading")
+    sp.add_argument("--wait-seconds", type=float, default=None, help="Override read_last wait timeout seconds")
     sp.set_defaults(func=cmd_read_last)
 
     sp = sub.add_parser("poll", help="Poll job status")

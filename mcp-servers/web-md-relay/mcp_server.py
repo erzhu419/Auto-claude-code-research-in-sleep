@@ -197,13 +197,25 @@ TOOLS: list[dict[str, Any]] = [
                 "attachments_dir": {"type": "string"},
                 "all_turns": {
                     "type": "boolean",
-                    "description": "If true, export EVERY user and assistant turn in the entire conversation in chronological order (with all inline SVG diagrams extracted into attachments_dir).",
+                    "description": "If true, scroll-scan and export EVERY user and assistant turn in the entire conversation in chronological order (including ChatGPT virtualized turns and all inline SVG diagrams into attachments_dir).",
+                },
+                "last_n_turns": {
+                    "type": "integer",
+                    "description": "Export the latest N user+assistant exchanges in chronological order (fast bottom-up virtualized scroll scan with all inline SVG diagrams).",
                 },
                 "turn_index": {
                     "type": "integer",
-                    "description": "Optional 0-based (or negative, e.g. -1) assistant turn index to export instead of only the latest reply.",
+                    "description": "Optional 0-based (or negative, e.g. -1, -2) assistant turn index to export instead of only the latest reply.",
                 },
-                "wait_seconds": {"type": "number", "description": "Seconds to wait for extraction (default 15; use 30 when download_attachments=true)."},
+                "reload": {
+                    "type": "boolean",
+                    "description": "If true, silently reload the Chrome tab in the background before reading so turns sent from another device/window are freshly synced.",
+                },
+                "scroll_to_bottom": {
+                    "type": "boolean",
+                    "description": "Automatically scroll virtualized conversations to the true bottom before extracting the latest reply (default true).",
+                },
+                "wait_seconds": {"type": "number", "description": "Seconds to wait for extraction (default 20; use 45-60 when all_turns=true, reload=true, or download_attachments=true)."},
             },
             "required": ["output_md"],
             "additionalProperties": False,
@@ -350,10 +362,16 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
 
         if name == "web_relay_read_last":
             payload = dict(args)
-            wait_sec = float(payload.setdefault("wait_seconds", 15.0) or 15.0)
+            need_long = bool(
+                payload.get("all_turns")
+                or payload.get("reload")
+                or (payload.get("last_n_turns") is not None and int(payload["last_n_turns"]) > 1)
+            )
+            default_wait = 60.0 if (payload.get("all_turns") or payload.get("reload")) else (35.0 if need_long else 20.0)
+            wait_sec = float(payload.setdefault("wait_seconds", default_wait) or default_wait)
             return _tool_ok(
                 client_lib.api_request(
-                    "POST", "/api/read_last", payload=payload, timeout=max(30.0, wait_sec + 15.0)
+                    "POST", "/api/read_last", payload=payload, timeout=max(45.0, wait_sec + 35.0)
                 )
             )
 

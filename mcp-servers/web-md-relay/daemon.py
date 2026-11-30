@@ -439,7 +439,15 @@ class RelayJob:
     download_attachments: bool = False
     attachments_dir: str | None = None
     all_turns: bool = False
+    last_n_turns: int | None = None
     turn_index: int | None = None
+    reload: bool = False
+    scroll_to_bottom: bool = True
+    turns_count: int | None = None
+    user_turns_count: int | None = None
+    assistant_turns_count: int | None = None
+    scroll_debug: dict[str, Any] | None = None
+    reloaded: bool = False
     tab_id: int | None = None
     thread_url: str | None = None
     site: str | None = None
@@ -499,7 +507,15 @@ class RelayJob:
             "download_attachments": self.download_attachments,
             "attachments_dir": self.attachments_dir,
             "all_turns": self.all_turns,
+            "last_n_turns": self.last_n_turns,
             "turn_index": self.turn_index,
+            "reload": self.reload,
+            "scroll_to_bottom": self.scroll_to_bottom,
+            "turns_count": self.turns_count,
+            "user_turns_count": self.user_turns_count,
+            "assistant_turns_count": self.assistant_turns_count,
+            "scroll_debug": self.scroll_debug,
+            "reloaded": self.reloaded,
             "downloaded_attachments": self.downloaded_attachments,
             "output_md": self.output_md,
             "meta_path": self.meta_path,
@@ -1314,6 +1330,25 @@ class RelayHub:
                 job.current_chars = msg["current_chars"]
             self._notify_job(job)
         elif ev == "completed":
+            if msg.get("turns_count") is not None:
+                try:
+                    job.turns_count = int(msg["turns_count"])
+                except (TypeError, ValueError):
+                    pass
+            if msg.get("user_turns_count") is not None:
+                try:
+                    job.user_turns_count = int(msg["user_turns_count"])
+                except (TypeError, ValueError):
+                    pass
+            if msg.get("assistant_turns_count") is not None:
+                try:
+                    job.assistant_turns_count = int(msg["assistant_turns_count"])
+                except (TypeError, ValueError):
+                    pass
+            if isinstance(msg.get("scroll_debug"), dict):
+                job.scroll_debug = msg["scroll_debug"]
+            if msg.get("reloaded") is not None:
+                job.reloaded = bool(msg["reloaded"])
             markdown = str(msg.get("markdown") or "").strip()
             if not markdown:
                 job.state = "error"
@@ -1782,6 +1817,16 @@ class RelayHub:
         }
         if thoughts:
             meta["thoughts_chars"] = len(thoughts)
+        if job.turns_count is not None:
+            meta["turns_count"] = job.turns_count
+        if job.user_turns_count is not None:
+            meta["user_turns_count"] = job.user_turns_count
+        if job.assistant_turns_count is not None:
+            meta["assistant_turns_count"] = job.assistant_turns_count
+        if job.scroll_debug is not None:
+            meta["scroll_debug"] = job.scroll_debug
+        if job.reloaded:
+            meta["reloaded"] = True
         if download_debug:
             meta["download_debug"] = download_debug
         atomic_write_text(meta_path, json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
@@ -1927,7 +1972,10 @@ class RelayHub:
             download_attachments=bool(req.get("download_attachments", False)),
             attachments_dir=resolved_att_dir,
             all_turns=bool(req.get("all_turns", False)),
+            last_n_turns=(int(req["last_n_turns"]) if req.get("last_n_turns") is not None else None),
             turn_index=(int(req["turn_index"]) if req.get("turn_index") is not None else None),
+            reload=bool(req.get("reload", False)),
+            scroll_to_bottom=bool(req.get("scroll_to_bottom", True)),
             site=target.get("site"),
             tab_id=target.get("tab_id"),
             thread_url=target.get("thread_url"),
@@ -1985,7 +2033,10 @@ class RelayHub:
                     "attachments": wire_atts,
                     "download_attachments": job.download_attachments,
                     "all_turns": job.all_turns,
+                    "last_n_turns": job.last_n_turns,
                     "turn_index": job.turn_index,
+                    "reload": job.reload,
+                    "scroll_to_bottom": job.scroll_to_bottom,
                     "timeout_sec": job.timeout_sec,
                     "stable_sec": job.stable_sec,
                 }

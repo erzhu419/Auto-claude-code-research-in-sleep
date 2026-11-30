@@ -7,7 +7,7 @@
  */
 
 const DEFAULT_PORT = 18765;
-const EXT_VERSION = "1.1.0";
+const EXT_VERSION = "1.2.0";
 const SITE_HOME = {
   chatgpt: "https://chatgpt.com/",
   gemini: "https://gemini.google.com/app",
@@ -805,12 +805,66 @@ async function runRelayJob(msg) {
 
     await ensureContentScript(tab.tab_id);
 
-    // ── Mode 1: read_last (extract latest existing reply — or full conversation when all_turns=true — without sending) ──
+    // ── Mode 1: read_last (extract latest existing reply — or multi-turn / full conversation — without sending) ──
     if (msg.kind === "read_last") {
+      let didReload = Boolean(tab.discarded);
+      if (msg.reload && !tab.discarded) {
+        emit({
+          event: "progress",
+          state: "generating",
+          detail: "Reloading tab silently in background to sync latest messages",
+          tab_id: tab.tab_id,
+          site: tab.site,
+          thread_url: tab.url,
+        });
+        await chrome.tabs.reload(tab.tab_id);
+        await waitTabComplete(tab.tab_id, 30000);
+        await ensureContentScript(tab.tab_id);
+        didReload = true;
+      }
+      if (didReload) {
+        // Wait for SPA thread hydration so assistant turns are mounted before scrolling/extracting
+        const hydrateDeadline = Date.now() + 18000;
+        let sawComposerAt = 0;
+        while (!ctx.cancelled && Date.now() < hydrateDeadline) {
+          try {
+            const st = await chrome.tabs.sendMessage(tab.tab_id, { action: "check_state" });
+            if (st && st.waiting_human) break;
+            if (st && Number(st.assistant_count || 0) > 0) {
+              await sleep(600);
+              break;
+            }
+            if (st && st.composer_ready) {
+              if (!sawComposerAt) sawComposerAt = Date.now();
+              else if (Date.now() - sawComposerAt > 6000) break;
+            }
+          } catch (_e) {
+            await ensureContentScript(tab.tab_id);
+          }
+          await sleep(500);
+        }
+      }
+      if (ctx.cancelled) return;
+
+      if (msg.all_turns || (msg.last_n_turns != null && Number(msg.last_n_turns) > 1)) {
+        emit({
+          event: "progress",
+          state: "generating",
+          detail: msg.all_turns
+            ? "Scanning virtualized conversation turns top-to-bottom"
+            : `Scanning latest ${msg.last_n_turns} conversation turns`,
+          tab_id: tab.tab_id,
+          site: tab.site,
+          thread_url: tab.url,
+        });
+      }
+
       const res = await chrome.tabs.sendMessage(tab.tab_id, {
         action: "read_last",
         all_turns: Boolean(msg.all_turns),
+        last_n_turns: msg.last_n_turns !== undefined ? msg.last_n_turns : null,
         turn_index: msg.turn_index !== undefined ? msg.turn_index : null,
+        scroll_to_bottom: msg.scroll_to_bottom !== undefined ? Boolean(msg.scroll_to_bottom) : true,
       });
       if (!res || !res.ok) {
         if (res && res.waiting_human) {
@@ -864,6 +918,11 @@ async function runRelayJob(msg) {
         downgrade_notice: res.downgrade_notice || null,
         thread_limit_reached: Boolean(res.thread_limit_reached),
         suggested_new_thread_url: res.suggested_new_thread_url || null,
+        turns_count: res.turns_count != null ? res.turns_count : null,
+        user_turns_count: res.user_turns_count != null ? res.user_turns_count : null,
+        assistant_turns_count: res.assistant_turns_count != null ? res.assistant_turns_count : null,
+        scroll_debug: res.scroll_debug || null,
+        reloaded: didReload,
         delivery_mode: "read_last",
       });
       return;

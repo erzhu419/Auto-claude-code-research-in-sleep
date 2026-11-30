@@ -1131,6 +1131,653 @@
     return md;
   }
 
+  function findConversationScrollContainer(site) {
+    const main = findActiveMain(site);
+    const turns = findAssistantTurnContainers(site);
+    const isScrollable = (el) => {
+      if (!el) return false;
+      if (el === document.scrollingElement || el === document.documentElement || el === document.body) {
+        return el.scrollHeight > (el.clientHeight || window.innerHeight || 0) + 40;
+      }
+      const st = window.getComputedStyle(el);
+      if (!st) return false;
+      const oy = (st.overflowY || "").toLowerCase();
+      if (!(oy === "auto" || oy === "scroll" || oy === "overlay")) return false;
+      return el.scrollHeight > el.clientHeight + 40 && el.clientHeight >= 180;
+    };
+
+    const candidates = [];
+    const seen = new Set();
+    const consider = (el) => {
+      if (!el || seen.has(el)) return;
+      seen.add(el);
+      if (!isScrollable(el)) return;
+      if (turns.length && !turns.every((t) => el.contains(t))) return;
+      candidates.push(el);
+    };
+
+    // 1. Collect ALL scrollable ancestors from the last mounted turn up to documentElement
+    if (turns.length) {
+      let cur = turns[turns.length - 1].parentElement;
+      while (cur) {
+        consider(cur);
+        cur = cur.parentElement;
+      }
+    }
+
+    // 2. Also inspect <main> and its direct scrollable containers + document.scrollingElement
+    if (main && main.querySelectorAll) {
+      consider(main);
+      for (const el of main.querySelectorAll("div, section")) {
+        consider(el);
+      }
+    }
+    consider(document.scrollingElement || document.documentElement);
+
+    if (candidates.length) {
+      // Pick the scroller enclosing ALL mounted turns with the largest scrollable span (scrollHeight - clientHeight)
+      candidates.sort((a, b) => {
+        const spanA = a.scrollHeight - (a.clientHeight || window.innerHeight || 0);
+        const spanB = b.scrollHeight - (b.clientHeight || window.innerHeight || 0);
+        if (spanB !== spanA) return spanB - spanA;
+        return b.scrollHeight - a.scrollHeight;
+      });
+      return candidates[0];
+    }
+
+    return document.scrollingElement || document.documentElement || document.body;
+  }
+
+  function clickScrollToBottomButton(site) {
+    const scopes = [findActiveMain(site), document];
+    for (const scope of scopes) {
+      if (!scope || !scope.querySelectorAll) continue;
+      for (const btn of scope.querySelectorAll("button[aria-label], button[data-testid]")) {
+        if (!isVisible(btn) || btn.disabled) continue;
+        const lbl = (btn.getAttribute("aria-label") || "").trim();
+        const tid = (btn.getAttribute("data-testid") || "").trim();
+        if (
+          /^(scroll to bottom|滚动到底部|回到底部|跳到底部)$/i.test(lbl) ||
+          /scroll.*bottom/i.test(tid)
+        ) {
+          try {
+            btn.click();
+            return true;
+          } catch (_e) {}
+        }
+      }
+    }
+    return false;
+  }
+
+  function dispatchScrollEvent(scroller) {
+    try {
+      scroller.dispatchEvent(new Event("scroll", { bubbles: true }));
+    } catch (_e) {}
+    try {
+      window.dispatchEvent(new Event("scroll"));
+    } catch (_e) {}
+  }
+
+  async function scrollConversationToBottom(site, maxPasses) {
+    const passes = Number(maxPasses) || 8;
+    let scroller = findConversationScrollContainer(site);
+    let clickedBtn = false;
+    let lastSig = "";
+    let stableCount = 0;
+
+    for (let i = 0; i < passes; i++) {
+      if (clickScrollToBottomButton(site)) {
+        clickedBtn = true;
+        await sleep(320);
+      }
+      scroller = findConversationScrollContainer(site);
+      if (scroller) {
+        const targetTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+        if (Math.abs(scroller.scrollTop - targetTop) > 4) {
+          scroller.scrollTop = scroller.scrollHeight;
+          dispatchScrollEvent(scroller);
+        }
+      }
+      await sleep(320);
+      const turns = findAssistantTurnContainers(site);
+      const lastTurn = turns.length ? turns[turns.length - 1] : null;
+      const sig = `${scroller ? scroller.scrollHeight : 0}|${turns.length}|${
+        lastTurn ? simpleHash((lastTurn.innerText || "").slice(0, 400)) : ""
+      }`;
+      const atBottom =
+        !scroller || scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 24;
+      if (sig === lastSig && atBottom) {
+        stableCount += 1;
+        if (stableCount >= 2) break;
+      } else {
+        stableCount = 0;
+        lastSig = sig;
+      }
+    }
+    return {
+      scrollerTag: scroller ? `${scroller.tagName.toLowerCase()}` : "none",
+      scrollHeight: scroller ? scroller.scrollHeight : 0,
+      scrollTop: scroller ? scroller.scrollTop : 0,
+      clickedBtn,
+    };
+  }
+
+  function normalizeForFingerprint(md) {
+    return String(md || "")
+      .replace(/\{\{ARIS_SVG_LINK:[^}]+\}\}/g, "<SVG>")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function buildExchangeFingerprint(userMd, asstMd) {
+    const u = normalizeForFingerprint(userMd);
+    const a = normalizeForFingerprint(asstMd);
+    return simpleHash(`${u.slice(0, 260)}||${a.slice(0, 320)}||${a.slice(-180)}`);
+  }
+
+  function extractMountedExchanges(site) {
+    const exchanges = [];
+
+    if (site === "chatgpt") {
+      const main = findActiveMain("chatgpt");
+      // Case A: Legacy explicit data-message-author-role DOM
+      const roleNodes = Array.from(
+        main.querySelectorAll('[data-message-author-role="user"], [data-message-author-role="assistant"]')
+      );
+      if (roleNodes.length) {
+        let pendingUser = null;
+        for (const el of roleNodes) {
+          const role = el.getAttribute("data-message-author-role");
+          if (role === "user") {
+            if (pendingUser) {
+              const key = buildExchangeFingerprint(pendingUser.md, "");
+              exchanges.push({
+                key,
+                userMd: pendingUser.md,
+                asstMd: "",
+                userSvgs: pendingUser.svgs,
+                asstSvgs: [],
+                thoughts: "",
+                modelSlug: null,
+                thinkingSec: null,
+                charLen: pendingUser.md.length,
+              });
+            }
+            const uSvgs = [];
+            const uMd = extractUserTurnMarkdown(site, el, uSvgs, 200);
+            pendingUser = uMd ? { md: uMd, svgs: uSvgs } : null;
+          } else {
+            const ext = extractTurnContent(site, el, { collectSvgs: true, maxInlineSvgs: 200 });
+            const uMd = pendingUser ? pendingUser.md : "";
+            const uSvgs = pendingUser ? pendingUser.svgs : [];
+            pendingUser = null;
+            const aMd = ext.markdown || "";
+            if (!uMd && !aMd) continue;
+            const thoughts = extractThoughtsFromTurn(site, el);
+            exchanges.push({
+              key: buildExchangeFingerprint(uMd, aMd),
+              userMd: uMd,
+              asstMd: aMd,
+              userSvgs: uSvgs,
+              asstSvgs: ext.inlineSvgs || [],
+              thoughts,
+              modelSlug: extractTurnModelSlug(site, el),
+              thinkingSec: extractThinkingDurationSec(site, el, thoughts),
+              charLen: uMd.length + aMd.length,
+            });
+          }
+        }
+        if (pendingUser) {
+          exchanges.push({
+            key: buildExchangeFingerprint(pendingUser.md, ""),
+            userMd: pendingUser.md,
+            asstMd: "",
+            userSvgs: pendingUser.svgs,
+            asstSvgs: [],
+            thoughts: "",
+            modelSlug: null,
+            thinkingSec: null,
+            charLen: pendingUser.md.length,
+          });
+        }
+        return exchanges;
+      }
+
+      // Case B: 2026 ChatGPT selectorless / activityStack DOM
+      // Each container from findAssistantTurnContainers() wraps [userBlock, thoughtBlock?, assistantBlock]
+      // inside div[data-spacing="activity"], guaranteeing 100% parity with single-turn extractTurnContent()!
+      const assistantEls = findAssistantTurnContainers("chatgpt");
+      const allByBars = findChatGPTAllTurnsByActionBar();
+      const orphanUserEls = allByBars
+        .filter((t) => t.role === "user")
+        .map((t) => t.el)
+        .filter((uEl) => !assistantEls.some((aEl) => aEl === uEl || aEl.contains(uEl)));
+
+      const pairedOrphans = new Set();
+      for (const turnEl of assistantEls) {
+        let userMd = "";
+        const userSvgs = [];
+        const activityStack = turnEl.querySelector('[data-spacing="activity"]');
+        if (activityStack && activityStack.children.length > 0) {
+          const uParts = [];
+          for (const child of Array.from(activityStack.children)) {
+            if (isChatGPTUserBlock(child)) {
+              const part = extractUserTurnMarkdown(site, child, userSvgs, 200);
+              if (part) uParts.push(part);
+            }
+          }
+          userMd = uParts.join("\n\n").trim();
+        }
+        if (!userMd && orphanUserEls.length) {
+          // Find the closest preceding orphan user block in document order
+          let bestPrev = null;
+          for (const uEl of orphanUserEls) {
+            if (pairedOrphans.has(uEl)) continue;
+            if (uEl.compareDocumentPosition && (uEl.compareDocumentPosition(turnEl) & Node.DOCUMENT_POSITION_FOLLOWING)) {
+              bestPrev = uEl;
+            }
+          }
+          if (bestPrev) {
+            pairedOrphans.add(bestPrev);
+            userMd = extractUserTurnMarkdown(site, bestPrev, userSvgs, 200);
+          }
+        }
+        const ext = extractTurnContent(site, turnEl, { collectSvgs: true, maxInlineSvgs: 200 });
+        const asstMd = ext.markdown || "";
+        if (!userMd && !asstMd) continue;
+        const thoughts = extractThoughtsFromTurn(site, turnEl);
+        exchanges.push({
+          key: buildExchangeFingerprint(userMd, asstMd),
+          userMd,
+          asstMd,
+          userSvgs,
+          asstSvgs: ext.inlineSvgs || [],
+          thoughts,
+          modelSlug: extractTurnModelSlug(site, turnEl),
+          thinkingSec: extractThinkingDurationSec(site, turnEl, thoughts),
+          charLen: userMd.length + asstMd.length,
+        });
+      }
+      return exchanges;
+    }
+
+    if (site === "gemini") {
+      const both = Array.from(document.querySelectorAll("user-query, model-response"));
+      if (both.length) {
+        let pendingUser = null;
+        for (const el of both) {
+          const isUser = el.tagName.toUpperCase() === "USER-QUERY";
+          if (isUser) {
+            if (pendingUser) {
+              exchanges.push({
+                key: buildExchangeFingerprint(pendingUser.md, ""),
+                userMd: pendingUser.md,
+                asstMd: "",
+                userSvgs: pendingUser.svgs,
+                asstSvgs: [],
+                thoughts: "",
+                modelSlug: null,
+                thinkingSec: null,
+                charLen: pendingUser.md.length,
+              });
+            }
+            const uSvgs = [];
+            const uMd = extractUserTurnMarkdown(site, el, uSvgs, 200);
+            pendingUser = uMd ? { md: uMd, svgs: uSvgs } : null;
+          } else {
+            const ext = extractTurnContent(site, el, { collectSvgs: true, maxInlineSvgs: 200 });
+            const uMd = pendingUser ? pendingUser.md : "";
+            const uSvgs = pendingUser ? pendingUser.svgs : [];
+            pendingUser = null;
+            const aMd = ext.markdown || "";
+            if (!uMd && !aMd) continue;
+            const thoughts = extractThoughtsFromTurn(site, el);
+            exchanges.push({
+              key: buildExchangeFingerprint(uMd, aMd),
+              userMd: uMd,
+              asstMd: aMd,
+              userSvgs: uSvgs,
+              asstSvgs: ext.inlineSvgs || [],
+              thoughts,
+              modelSlug: null,
+              thinkingSec: null,
+              charLen: uMd.length + aMd.length,
+            });
+          }
+        }
+        if (pendingUser) {
+          exchanges.push({
+            key: buildExchangeFingerprint(pendingUser.md, ""),
+            userMd: pendingUser.md,
+            asstMd: "",
+            userSvgs: pendingUser.svgs,
+            asstSvgs: [],
+            thoughts: "",
+            modelSlug: null,
+            thinkingSec: null,
+            charLen: pendingUser.md.length,
+          });
+        }
+        return exchanges;
+      }
+      for (const el of findAssistantTurnContainers(site)) {
+        const ext = extractTurnContent(site, el, { collectSvgs: true, maxInlineSvgs: 200 });
+        if (!ext.markdown) continue;
+        const thoughts = extractThoughtsFromTurn(site, el);
+        exchanges.push({
+          key: buildExchangeFingerprint("", ext.markdown),
+          userMd: "",
+          asstMd: ext.markdown,
+          userSvgs: [],
+          asstSvgs: ext.inlineSvgs || [],
+          thoughts,
+          modelSlug: null,
+          thinkingSec: null,
+          charLen: ext.markdown.length,
+        });
+      }
+    }
+
+    return exchanges;
+  }
+
+  function mergeExchangesSnapshot(orderedKeys, byKey, snapshot, direction) {
+    if (!snapshot || !snapshot.length) return 0;
+    let added = 0;
+
+    // First, upgrade any existing entry if the new viewport mounted a fuller copy
+    for (const ex of snapshot) {
+      const prev = byKey.get(ex.key);
+      if (prev) {
+        const prevSvgs = (prev.userSvgs || []).length + (prev.asstSvgs || []).length;
+        const nextSvgs = (ex.userSvgs || []).length + (ex.asstSvgs || []).length;
+        if (ex.charLen > prev.charLen || nextSvgs > prevSvgs) {
+          byKey.set(ex.key, ex);
+        }
+      }
+    }
+
+    if (orderedKeys.length === 0) {
+      for (const ex of snapshot) {
+        if (!byKey.has(ex.key)) {
+          byKey.set(ex.key, ex);
+          orderedKeys.push(ex.key);
+          added += 1;
+        }
+      }
+      return added;
+    }
+
+    if (direction === "up") {
+      // Snapshot is top-to-bottom; find the FIRST key already known to anchor prepending cleanly
+      let firstKnownSnapIdx = -1;
+      let firstKnownOrdIdx = -1;
+      for (let i = 0; i < snapshot.length; i++) {
+        const ordIdx = orderedKeys.indexOf(snapshot[i].key);
+        if (ordIdx !== -1) {
+          firstKnownSnapIdx = i;
+          firstKnownOrdIdx = ordIdx;
+          break;
+        }
+      }
+      if (firstKnownSnapIdx === -1) {
+        // No overlap (large jump upward): prepend the entire snapshot at index 0 in DOM order
+        const fresh = [];
+        for (const ex of snapshot) {
+          if (!byKey.has(ex.key)) {
+            byKey.set(ex.key, ex);
+            fresh.push(ex.key);
+            added += 1;
+          }
+        }
+        if (fresh.length) orderedKeys.splice(0, 0, ...fresh);
+        return added;
+      }
+      // Insert everything before firstKnownSnapIdx right before firstKnownOrdIdx
+      const beforeFresh = [];
+      for (let i = 0; i < firstKnownSnapIdx; i++) {
+        const ex = snapshot[i];
+        if (!byKey.has(ex.key)) {
+          byKey.set(ex.key, ex);
+          beforeFresh.push(ex.key);
+          added += 1;
+        }
+      }
+      if (beforeFresh.length) {
+        orderedKeys.splice(firstKnownOrdIdx, 0, ...beforeFresh);
+      }
+      // Also merge any new keys appearing between/after known keys
+      let anchorOrdIdx = orderedKeys.indexOf(snapshot[firstKnownSnapIdx].key);
+      for (let i = firstKnownSnapIdx + 1; i < snapshot.length; i++) {
+        const ex = snapshot[i];
+        const existingIdx = orderedKeys.indexOf(ex.key);
+        if (existingIdx !== -1) {
+          anchorOrdIdx = existingIdx;
+        } else {
+          byKey.set(ex.key, ex);
+          anchorOrdIdx += 1;
+          orderedKeys.splice(anchorOrdIdx, 0, ex.key);
+          added += 1;
+        }
+      }
+      return added;
+    }
+
+    // Default direction === "down" (top-to-bottom sweep)
+    let anchorOrdIdx = -1;
+    for (let i = 0; i < snapshot.length; i++) {
+      const ex = snapshot[i];
+      const existingIdx = orderedKeys.indexOf(ex.key);
+      if (existingIdx !== -1) {
+        anchorOrdIdx = existingIdx;
+      } else {
+        byKey.set(ex.key, ex);
+        if (anchorOrdIdx !== -1) {
+          anchorOrdIdx += 1;
+          orderedKeys.splice(anchorOrdIdx, 0, ex.key);
+        } else {
+          // Check if a LATER item in this snapshot is already known; if so, insert before it
+          let nextKnownOrd = -1;
+          for (let j = i + 1; j < snapshot.length; j++) {
+            const idx = orderedKeys.indexOf(snapshot[j].key);
+            if (idx !== -1) {
+              nextKnownOrd = idx;
+              break;
+            }
+          }
+          if (nextKnownOrd !== -1) {
+            orderedKeys.splice(nextKnownOrd, 0, ex.key);
+            anchorOrdIdx = nextKnownOrd;
+          } else {
+            orderedKeys.push(ex.key);
+            anchorOrdIdx = orderedKeys.length - 1;
+          }
+        }
+        added += 1;
+      }
+    }
+    return added;
+  }
+
+  function sanitizeSvgSlugForMerge(label) {
+    if (!label) return "";
+    return String(label)
+      .replace(/[^\w\u4e00-\u9fff-]+/g, "_")
+      .replace(/^_+|_+$/g, "")
+      .slice(0, 40);
+  }
+
+  function finalizeExchangesOutput(selectedExchanges, maxTotalSvgs) {
+    const limit = Number(maxTotalSvgs) || 500;
+    const finalSvgs = [];
+    const sections = [];
+    let userCount = 0;
+    let asstCount = 0;
+    let nextSvgIdx = 1;
+
+    const rewriteExchangeText = (text, localSvgs) => {
+      let out = text || "";
+      for (const svg of localSvgs || []) {
+        if (!svg || !svg.placeholder) continue;
+        if (finalSvgs.length >= limit) continue;
+        const newIdx = nextSvgIdx++;
+        const slug = sanitizeSvgSlugForMerge(svg.alt || "");
+        const newFilename = `svg_${String(newIdx).padStart(2, "0")}${slug ? "_" + slug : ""}.svg`;
+        const newPlaceholder = `{{ARIS_SVG_LINK:${newFilename}}}`;
+        if (out.includes(svg.placeholder)) {
+          out = out.split(svg.placeholder).join(newPlaceholder);
+        }
+        finalSvgs.push(
+          Object.assign({}, svg, {
+            index: newIdx,
+            filename: newFilename,
+            placeholder: newPlaceholder,
+          })
+        );
+      }
+      return out;
+    };
+
+    for (let i = 0; i < selectedExchanges.length; i++) {
+      const ex = selectedExchanges[i];
+      const turnNum = i + 1;
+      const parts = [];
+      if (ex.userMd) {
+        const uFixed = rewriteExchangeText(ex.userMd, ex.userSvgs);
+        userCount += 1;
+        parts.push(`## User (Turn ${turnNum})\n\n${uFixed}`);
+      }
+      if (ex.asstMd) {
+        const aFixed = rewriteExchangeText(ex.asstMd, ex.asstSvgs);
+        asstCount += 1;
+        parts.push(`## Assistant (Turn ${turnNum})\n\n${aFixed}`);
+      }
+      if (parts.length) {
+        sections.push(parts.join("\n\n"));
+      }
+    }
+
+    const rawTitle = (document.title || "").replace(/\s*[-|–—]\s*(ChatGPT|Google Gemini)$/i, "").trim();
+    const header = rawTitle && !/^(ChatGPT|Google Gemini)$/i.test(rawTitle) ? `# ${rawTitle}\n\n` : "";
+    const fullMd = header + sections.join("\n\n---\n\n");
+    return {
+      markdown: fullMd,
+      inlineSvgs: finalSvgs,
+      turnsCount: selectedExchanges.length,
+      userTurnsCount: userCount,
+      assistantTurnsCount: asstCount,
+    };
+  }
+
+  async function scanVirtualizedExchanges(site, opts) {
+    const allTurns = Boolean(opts && opts.allTurns);
+    const lastNTurns = opts && opts.lastNTurns != null ? Math.max(1, Number(opts.lastNTurns)) : null;
+    const orderedKeys = [];
+    const byKey = new Map();
+    let scroller = findConversationScrollContainer(site);
+    let scrollSteps = 0;
+
+    if (allTurns) {
+      // Scroll cleanly to the very top (repeating while ChatGPT lazy-prepends earlier turns)
+      for (let up = 0; up < 8; up++) {
+        scroller = findConversationScrollContainer(site);
+        if (!scroller) break;
+        scroller.scrollTop = 0;
+        dispatchScrollEvent(scroller);
+        await sleep(340);
+        if (scroller.scrollTop <= 5) {
+          // Confirm no new prepended history shifted scrollTop away from 0
+          await sleep(220);
+          if (scroller.scrollTop <= 5) break;
+        }
+      }
+
+      mergeExchangesSnapshot(orderedKeys, byKey, extractMountedExchanges(site), "down");
+
+      let stalledSteps = 0;
+      const maxSteps = 150;
+      for (let step = 0; step < maxSteps; step++) {
+        scroller = findConversationScrollContainer(site);
+        if (!scroller) break;
+        const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+        if (scroller.scrollTop >= maxTop - 8) {
+          break;
+        }
+        const delta = Math.max(360, Math.floor((scroller.clientHeight || 700) * 0.7));
+        const prevTop = scroller.scrollTop;
+        scroller.scrollTop = Math.min(maxTop, prevTop + delta);
+        dispatchScrollEvent(scroller);
+        scrollSteps += 1;
+        await sleep(300);
+
+        mergeExchangesSnapshot(orderedKeys, byKey, extractMountedExchanges(site), "down");
+
+        if (Math.abs(scroller.scrollTop - prevTop) < 3) {
+          stalledSteps += 1;
+          if (stalledSteps >= 3) break;
+        } else {
+          stalledSteps = 0;
+        }
+      }
+
+      // Final settle at true bottom to ensure latest turn + SVGs are 100% mounted
+      await scrollConversationToBottom(site, 4);
+      mergeExchangesSnapshot(orderedKeys, byKey, extractMountedExchanges(site), "down");
+    } else if (lastNTurns != null) {
+      // Fast bottom-up scan: start at true bottom, walk upward ONLY until >= lastNTurns exchanges captured!
+      await scrollConversationToBottom(site, 6);
+      mergeExchangesSnapshot(orderedKeys, byKey, extractMountedExchanges(site), "up");
+
+      let stalledSteps = 0;
+      const maxUpSteps = 60;
+      for (let step = 0; step < maxUpSteps; step++) {
+        const asstCount = orderedKeys.filter((k) => byKey.get(k) && byKey.get(k).asstMd).length;
+        if (asstCount >= lastNTurns) break;
+        scroller = findConversationScrollContainer(site);
+        if (!scroller || scroller.scrollTop <= 2) break;
+
+        const delta = Math.max(360, Math.floor((scroller.clientHeight || 700) * 0.7));
+        const prevTop = scroller.scrollTop;
+        scroller.scrollTop = Math.max(0, prevTop - delta);
+        dispatchScrollEvent(scroller);
+        scrollSteps += 1;
+        await sleep(320);
+
+        mergeExchangesSnapshot(orderedKeys, byKey, extractMountedExchanges(site), "up");
+
+        if (Math.abs(scroller.scrollTop - prevTop) < 3) {
+          stalledSteps += 1;
+          if (stalledSteps >= 3) break;
+        } else {
+          stalledSteps = 0;
+        }
+      }
+
+      // Park back at the bottom so the tab stays synchronized on the latest turn
+      if (scrollSteps > 0) {
+        await scrollConversationToBottom(site, 4);
+      }
+    }
+
+    let selected = orderedKeys.map((k) => byKey.get(k)).filter(Boolean);
+    if (!allTurns && lastNTurns != null && selected.length > lastNTurns) {
+      selected = selected.slice(selected.length - lastNTurns);
+    }
+
+    return {
+      exchanges: selected,
+      scrollDebug: {
+        mode: allTurns ? "all_turns_sweep" : `last_n_turns_${lastNTurns}`,
+        scrollSteps,
+        totalDiscovered: orderedKeys.length,
+        exportedExchanges: selected.length,
+        scrollerTag: scroller ? scroller.tagName.toLowerCase() : "none",
+        scrollHeight: scroller ? scroller.scrollHeight : 0,
+      },
+    };
+  }
+
   function extractTurnContent(site, turnEl, opts) {
     if (!turnEl) return { markdown: "", inlineSvgs: [] };
     const extractor = window.ARIS_MD_EXTRACT;
@@ -1938,6 +2585,77 @@
           sendResponse({ ok: false, waiting_human: gate, site, url: location.href });
           return;
         }
+
+        const wantAllTurns = Boolean(msg.all_turns);
+        const rawLastN = msg.last_n_turns !== undefined && msg.last_n_turns !== null ? Number(msg.last_n_turns) : null;
+        const wantLastN = rawLastN !== null && Number.isInteger(rawLastN) && rawLastN >= 1 ? rawLastN : null;
+        if (rawLastN !== null && wantLastN === null) {
+          sendResponse({ ok: false, error: `Invalid last_n_turns: ${msg.last_n_turns}`, site, url: location.href });
+          return;
+        }
+        const wantScrollToBottom = msg.scroll_to_bottom !== false;
+
+        // Multi-turn virtualized scan mode (`all_turns=true` or `last_n_turns >= 1`)
+        if (wantAllTurns || wantLastN !== null) {
+          const scan = await scanVirtualizedExchanges(site, {
+            allTurns: wantAllTurns,
+            lastNTurns: wantLastN,
+          });
+          if (!scan.exchanges.length) {
+            sendResponse({
+              ok: false,
+              error: "No non-empty turns extracted from conversation.",
+              scroll_debug: scan.scrollDebug,
+              site,
+              url: location.href,
+            });
+            return;
+          }
+          const finalized = finalizeExchangesOutput(scan.exchanges, wantAllTurns ? 500 : 300);
+          const newestEx = scan.exchanges[scan.exchanges.length - 1];
+          const turnsNow = findAssistantTurnContainers(site);
+          const lastEl = turnsNow.length ? turnsNow[turnsNow.length - 1] : null;
+          sendResponse({
+            ok: true,
+            site,
+            url: location.href,
+            title: document.title,
+            model_label: detectModelLabel(site),
+            turn_model_slug: (newestEx && newestEx.modelSlug) || (lastEl ? extractTurnModelSlug(site, lastEl) : null),
+            thinking_sec:
+              newestEx && newestEx.thinkingSec != null
+                ? newestEx.thinkingSec
+                : lastEl
+                ? extractThinkingDurationSec(site, lastEl, newestEx ? newestEx.thoughts : "")
+                : null,
+            downgrade_notice: detectRateLimitOrDowngradeNotice(site),
+            thread_limit_reached: Boolean(limitReason),
+            thread_limit_reason: limitReason,
+            suggested_new_thread_url: deriveNewChatUrl(site, location.href),
+            markdown: finalized.markdown,
+            inline_svgs: finalized.inlineSvgs,
+            turns_count: finalized.turnsCount,
+            user_turns_count: finalized.userTurnsCount,
+            assistant_turns_count: finalized.assistantTurnsCount,
+            scroll_debug: scan.scrollDebug,
+            thoughts: (newestEx && newestEx.thoughts) || "",
+          });
+          return;
+        }
+
+        // Single-turn mode: auto-scroll to true bottom first (unless explicit non-negative turn_index or scroll_to_bottom=false)
+        const hasExplicitIndex = msg.turn_index !== undefined && msg.turn_index !== null;
+        const parsedIdx = hasExplicitIndex ? Number(msg.turn_index) : null;
+        if (hasExplicitIndex && !Number.isInteger(parsedIdx)) {
+          sendResponse({ ok: false, error: `Invalid turn_index: ${msg.turn_index}`, site, url: location.href });
+          return;
+        }
+
+        let scrollDebug = null;
+        if (wantScrollToBottom && (!hasExplicitIndex || parsedIdx < 0)) {
+          scrollDebug = await scrollConversationToBottom(site, 6);
+        }
+
         const turns = findAssistantTurnContainers(site);
         if (!turns.length) {
           sendResponse({
@@ -1947,6 +2665,7 @@
             thread_limit_reason: limitReason,
             suggested_new_thread_url: deriveNewChatUrl(site, location.href),
             model_label: detectModelLabel(site),
+            scroll_debug: scrollDebug,
             site,
             url: location.href,
           });
@@ -1956,73 +2675,60 @@
         const last = turns[turns.length - 1];
         const thoughts = extractThoughtsFromTurn(site, last);
 
-        if (msg.all_turns) {
-          const allTurns = findAllConversationTurns(site);
-          const sharedSvgs = [];
-          const sections = [];
-          let userIdx = 0;
-          let asstIdx = 0;
-          for (const item of allTurns) {
-            if (item.role === "user") {
-              const umd = extractUserTurnMarkdown(site, item.el, sharedSvgs, 300);
-              if (umd) {
-                userIdx += 1;
-                sections.push(`## User (Turn ${userIdx})\n\n${umd}`);
-              }
-            } else {
-              const ext = extractTurnContent(site, item.el, {
-                collectSvgs: true,
-                svgCollector: sharedSvgs,
-                maxInlineSvgs: 300,
-              });
-              if (ext.markdown) {
-                asstIdx += 1;
-                sections.push(`## Assistant (Turn ${asstIdx})\n\n${ext.markdown}`);
-              }
-            }
-          }
-          if (!sections.length) {
-            sendResponse({ ok: false, error: "No non-empty turns extracted from conversation.", site, url: location.href });
+        // If caller asked for a negative turn_index deeper than currently mounted virtualized turns (e.g. -5),
+        // seamlessly scan upward to retrieve that exact historical assistant reply!
+        if (hasExplicitIndex && parsedIdx < 0 && Math.abs(parsedIdx) > turns.length) {
+          const needN = Math.abs(parsedIdx);
+          const scan = await scanVirtualizedExchanges(site, { allTurns: false, lastNTurns: needN });
+          const asstExs = scan.exchanges.filter((ex) => ex.asstMd);
+          if (asstExs.length < needN) {
+            sendResponse({
+              ok: false,
+              error: `turn_index ${msg.turn_index} out of range (discovered assistant turns: ${asstExs.length})`,
+              scroll_debug: scan.scrollDebug,
+              site,
+              url: location.href,
+            });
             return;
           }
-          const rawTitle = (document.title || "").replace(/\s*[-|–—]\s*(ChatGPT|Google Gemini)$/i, "").trim();
-          const header =
-            rawTitle && !/^(ChatGPT|Google Gemini)$/i.test(rawTitle) ? `# ${rawTitle}\n\n` : "";
-          const fullMd = header + sections.join("\n\n---\n\n");
+          const picked = asstExs[asstExs.length - needN];
+          const fin = finalizeExchangesOutput([Object.assign({}, picked, { userMd: "", userSvgs: [] })], 200);
+          // Strip synthetic "## Assistant (Turn 1)" header for single-turn compatibility
+          const singleMd = fin.markdown
+            .replace(/^# [^\n]+\n\n/, "")
+            .replace(/^## Assistant \(Turn \d+\)\n\n/, "")
+            .trim();
           sendResponse({
             ok: true,
             site,
             url: location.href,
             title: document.title,
             model_label: detectModelLabel(site),
-            turn_model_slug: extractTurnModelSlug(site, last),
-            thinking_sec: extractThinkingDurationSec(site, last, thoughts),
+            turn_model_slug: picked.modelSlug || null,
+            thinking_sec: picked.thinkingSec != null ? picked.thinkingSec : null,
             downgrade_notice: detectRateLimitOrDowngradeNotice(site),
             thread_limit_reached: Boolean(limitReason),
             thread_limit_reason: limitReason,
             suggested_new_thread_url: deriveNewChatUrl(site, location.href),
-            markdown: fullMd,
-            inline_svgs: sharedSvgs,
-            turns_count: sections.length,
-            user_turns_count: userIdx,
-            assistant_turns_count: asstIdx,
-            thoughts,
+            markdown: singleMd,
+            inline_svgs: fin.inlineSvgs,
+            turns_count: 1,
+            assistant_turns_count: asstExs.length,
+            scroll_debug: scan.scrollDebug,
+            thoughts: picked.thoughts || "",
           });
           return;
         }
 
         let targetTurn = last;
-        if (msg.turn_index !== undefined && msg.turn_index !== null) {
-          let idx = Number(msg.turn_index);
-          if (!Number.isInteger(idx)) {
-            sendResponse({ ok: false, error: `Invalid turn_index: ${msg.turn_index}`, site, url: location.href });
-            return;
-          }
+        if (hasExplicitIndex) {
+          let idx = parsedIdx;
           if (idx < 0) idx = turns.length + idx;
           if (idx < 0 || idx >= turns.length) {
             sendResponse({
               ok: false,
-              error: `turn_index ${msg.turn_index} out of range (assistant turns: ${turns.length})`,
+              error: `turn_index ${msg.turn_index} out of range (mounted assistant turns: ${turns.length})`,
+              scroll_debug: scrollDebug,
               site,
               url: location.href,
             });
@@ -2036,7 +2742,7 @@
         const inlineSvgs = extracted.inlineSvgs || [];
         const targetThoughts = targetTurn === last ? thoughts : extractThoughtsFromTurn(site, targetTurn);
         if (!md) {
-          sendResponse({ ok: false, error: "Selected assistant reply is empty.", site, url: location.href });
+          sendResponse({ ok: false, error: "Selected assistant reply is empty.", scroll_debug: scrollDebug, site, url: location.href });
           return;
         }
         sendResponse({
@@ -2053,7 +2759,9 @@
           suggested_new_thread_url: deriveNewChatUrl(site, location.href),
           markdown: md,
           inline_svgs: inlineSvgs,
+          turns_count: 1,
           assistant_turns_count: turns.length,
+          scroll_debug: scrollDebug,
           thoughts: targetThoughts,
         });
         return;
