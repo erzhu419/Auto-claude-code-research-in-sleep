@@ -248,6 +248,7 @@ C:\Users\<你的Windows用户名>\.gemini\config\mcp_config.json
   python3 ~/.aris/relay-dir/loop_controller.py check-pre-experiment "<项目WSL路径>" --experiment-tier confirmation
   ```
 - **三段式防循环 P0 熔断升级（Carbon ≤2 → Neon Harness `Codex gpt-6.2-astra @ ultra` ≤2 → `6 Pro` 架构会诊/人工暂停）**：代码闭环中若同一个 P0、同类 Bug 或打地鼠循环 P0 经 **Carbon 2 次修复仍未清零**，`loop_controller.py` 自动切到 `codex_astra_ultra` 阶段——停止让 Carbon 死磕，由 **Neon 出完整根因方案与边界契约 harness `Codex gpt-6.2-astra (ultra, workspace-write)`** 精准干活；若连 **Astra 连续 2 轮也未能清零**，自动触发 `architectural_escalation` + `strategic_fork` 熔断暂停，停止盲目硬改，转交 `ChatGPT Web 6 Pro` 做架构会诊或等待用户拍板。
+- **本地代码效率退化自动支线（基础测试/操作 `≥ 20 分钟` 自动插入 `cProfile` → 分析 → 等价优化 → 回归原循环）**：严格仅统计**本地代码基础测试/基本操作耗时**（不含 AI 改代码、Codex 或网页端审稿等待时间，也不含计划内的多小时全量确认实验）。一旦单次基础测试耗时达到 `1200s`（20 分钟，可通过 `--perf-detour-threshold-seconds` 调整，10 分钟且较基线膨胀 `≥ 3×` 时提前预警），`loop_controller.py` 自动触发 `perf_detour_required` 支线并给出 `cProfile` + `loop_controller.py profile-summary` 热点汇总命令；Neon 在严格保证数学/测试等价性（严禁删测试、降精度、偷工减料）前提下完成剖析、优化与提速复测，随后自动回到原研发循环继续推进（连续 2 次支线仍超阈值则升级为算法/向量化/`scheduler` 集群迁移或人工记录 `--perf-irreducible-reason`，防死循环）。
 
 ### 7.3 可选：论文概念图 API 配置（仅 `paper-writing-relay` 渠道 C 需要）
 如果你希望在写论文时额外调用第三方兼容 OpenAI 接口的生图模型，请在 WSL 中手动创建仅本机可见的凭证文件（**切勿提交到 Git**）：

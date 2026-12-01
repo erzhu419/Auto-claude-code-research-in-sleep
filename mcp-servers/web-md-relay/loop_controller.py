@@ -28,6 +28,7 @@ import hashlib
 import io
 import json
 import os
+import pstats
 import re
 import subprocess
 import sys
@@ -69,6 +70,10 @@ DEFAULT_CARBON_P0_ESCALATION_ATTEMPTS = 2
 DEFAULT_ASTRA_P0_ESCALATION_ATTEMPTS = 2
 DEFAULT_ESCALATION_CODEX_MODEL = "gpt-6.2-astra"
 DEFAULT_ESCALATION_CODEX_EFFORT = "ultra"
+DEFAULT_PERF_DETOUR_THRESHOLD_SECONDS = 1200.0  # 20 min local code test/op wall-clock cap (excluding AI/web review time)
+DEFAULT_PERF_WARNING_SECONDS = 600.0            # 10 min + >=3x baseline early bloat warning
+DEFAULT_PERF_BLOAT_RATIO = 3.0
+DEFAULT_MAX_PERF_DETOUR_ATTEMPTS = 2
 _P0_FAMILY_STOPWORDS = {
     "fix", "bug", "bugs", "error", "errors", "issue", "issues", "fail", "failed",
     "failing", "failure", "broken", "check", "checks", "test", "tests", "round",
@@ -144,6 +149,10 @@ CODE_LOOP_DEFAULTS: dict[str, Any] = {
         "astra_p0_escalation_attempts": DEFAULT_ASTRA_P0_ESCALATION_ATTEMPTS,
         "escalation_codex_model": DEFAULT_ESCALATION_CODEX_MODEL,
         "escalation_codex_effort": DEFAULT_ESCALATION_CODEX_EFFORT,
+        "perf_detour_threshold_seconds": DEFAULT_PERF_DETOUR_THRESHOLD_SECONDS,
+        "perf_warning_seconds": DEFAULT_PERF_WARNING_SECONDS,
+        "perf_bloat_ratio": DEFAULT_PERF_BLOAT_RATIO,
+        "max_perf_detour_attempts": DEFAULT_MAX_PERF_DETOUR_ATTEMPTS,
     },
     "principles": {
         "pi_final_authority": True,
@@ -736,6 +745,46 @@ def build_round_prompt_injection(
                 "  ```",
                 "",
             ])
+        perf_det = evaluate_perf_detour(st, batch_dir=batch_info["paths"]["batch_dir"])
+        if perf_det.get("stage") == "perf_detour_required":
+            latest_s = float(perf_det.get("latest_local_test_seconds") or 0.0)
+            thresh_s = float(perf_det.get("threshold_seconds") or DEFAULT_PERF_DETOUR_THRESHOLD_SECONDS)
+            ratio_str = (
+                f", `{perf_det['bloat_ratio']:.2f}x` vs baseline `{perf_det['baseline_local_test_seconds']:.1f}s`"
+                if perf_det.get("bloat_ratio") is not None and perf_det.get("baseline_local_test_seconds") is not None
+                else ""
+            )
+            lines.extend([
+                "## 0.6 MANDATORY PERFORMANCE OPTIMIZATION DETOUR (`cProfile` -> Analyze -> Optimize -> Resume Main Loop)",
+                f"- **Trigger**: Local code test/basic op wall-clock reached **`{latest_s:.1f}s` (`{latest_s / 60.0:.1f} min`)** >= threshold **`{thresh_s:.0f}s` (`{thresh_s / 60.0:.1f} min`)**{ratio_str} (local code execution ONLY; excludes AI coding, Codex, Web review, or planned full confirmation sweeps). Detour attempts used: `{perf_det.get('detour_attempts_used')}/{perf_det.get('max_detour_attempts')}`.",
+                "- **Temporary Interrupt-and-Resume Protocol (DO NOT drift off `workflow/ROADMAP.md`)**:",
+                "  1. **Insert `cProfile`**: Profile the slow local test/operation (or a representative bounded slice if full run > 20 min) and save Top-30 `cumtime` + `tottime` stats into this batch directory. Also compare wall-clock vs CPU `tottime` to catch I/O, disk/IPC, lock, subprocess, or GPU-sync waits (use `py-spy`/`perf`/`torch.profiler` for non-Python hotspots).",
+                "  2. **Analyze Hotspots (Neon)**: Pinpoint true root bottlenecks (O(N^2) loops, redundant recomputation / missing cache, excessive `deepcopy`/serialization, unvectorized Python loops, GC/allocation churn, or lock/I/O thrashing).",
+                "  3. **Equivalence-Preserving Optimization**: Optimize hotspots via Carbon `/swarm`, Neon direct edit, or `Neon Harness -> Codex gpt-6.2-astra @ ultra` (for deep numerical/algorithmic bottlenecks). **STRICT SCIENTIFIC INTEGRITY BAN**: NEVER speed up by deleting tests, shrinking test coverage/seeds/horizons without approval, loosening tolerances, or short-circuiting real computation.",
+                "  4. **Verify Equivalence & Record Speedup**: Re-run the exact same local test + full regression suite, confirm zero behavioral/numerical regressions, and record `--perf-detour-applied --perf-before-seconds <old> --local-test-seconds <new> --perf-profile-file <path>` in `record-round`.",
+                "  5. **Resume Original Loop**: Immediately continue the interrupted main research/code loop step.",
+                "- **Ready-to-Run `cProfile` Command**:",
+                "  ```bash",
+                f"  {perf_det.get('profile_command')}",
+                "  ```",
+                "",
+            ])
+        elif perf_det.get("stage") == "perf_escalation":
+            latest_s = float(perf_det.get("latest_local_test_seconds") or 0.0)
+            thresh_s = float(perf_det.get("threshold_seconds") or DEFAULT_PERF_DETOUR_THRESHOLD_SECONDS)
+            lines.extend([
+                "## 0.6 PERFORMANCE DETOUR ESCALATION (Stop Repeating `cProfile` — Algorithmic / Hardware Escalation)",
+                f"- **Cap Reached**: Local code test/op is STILL `{latest_s:.1f}s` (`{latest_s / 60.0:.1f} min`) >= `{thresh_s:.0f}s` after `{perf_det.get('detour_attempts_used')}/{perf_det.get('max_detour_attempts')}` optimization detour(s).",
+                "- **Required Action**: Do NOT loop trivial micro-optimizations again. Escalate to algorithmic redesign / NumPy-Cython-Numba-C++ vectorization (`Neon Harness -> Codex gpt-6.2-astra @ ultra`), offload heavy workload to remote `scheduler` GPU/CPU cluster, OR if profiling proves remaining cost is mathematically irreducible at current scale, document it with `--perf-irreducible-reason` (or raise `--perf-detour-threshold-seconds`) and resume the main loop.",
+                "",
+            ])
+        elif perf_det.get("stage") == "perf_warning":
+            latest_s = float(perf_det.get("latest_local_test_seconds") or 0.0)
+            lines.extend([
+                "## 0.6 PERFORMANCE BLOAT EARLY WARNING",
+                f"- **Warning**: Local code test/op wall-clock grew to `{latest_s:.1f}s` (`{latest_s / 60.0:.1f} min`, `{perf_det.get('bloat_ratio'):.2f}x` vs baseline `{perf_det.get('baseline_local_test_seconds'):.1f}s`). Check for unintended algorithmic/serialization overhead before it crosses the `{float(perf_det.get('threshold_seconds') or DEFAULT_PERF_DETOUR_THRESHOLD_SECONDS) / 60.0:.0f}`-min mandatory `cProfile` detour threshold.",
+                "",
+            ])
         lines.append("## 1. Mandatory Previous-Issue Resolution Check (Injected into Codex & Web Pro Prompts)")
         if prev_issues:
             lines.append(
@@ -1136,6 +1185,167 @@ def evaluate_p0_escalation(st: dict[str, Any]) -> dict[str, Any]:
     return base_res
 
 
+def evaluate_perf_detour(
+    st: dict[str, Any],
+    *,
+    batch_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Detect local code performance degradation (>= 20 min wall-clock on basic local test/op) and trigger temporary cProfile detour.
+
+    Measures strictly local code execution / basic test / smoke operation wall-clock seconds
+    (NEVER AI coding, Codex CLI, Web review wait, or planned multi-hour full confirmation sweeps).
+    Stages:
+      - `normal`: local execution speed within budget (or explicitly waived as irreducible).
+      - `perf_warning`: early bloat warning (>= 10 min AND >= 3x baseline slowdown).
+      - `perf_detour_required`: local test/op >= threshold (default 1200s = 20 min); temporarily insert
+        `cProfile` -> analyze -> equivalence-preserving optimization -> verify speedup -> resume main loop.
+      - `perf_escalation`: >= 2 consecutive optimization detours still >= threshold; stop repeating
+        `cProfile` and escalate to algorithmic/vectorization/hardware (`scheduler`) or `gpt-6.2-astra @ ultra`.
+    """
+    loop_type = st.get("loop_type")
+    term = st.get("termination") or {}
+    raw_thresh = term.get("perf_detour_threshold_seconds")
+    threshold_s = DEFAULT_PERF_DETOUR_THRESHOLD_SECONDS if raw_thresh is None else max(0.0, float(raw_thresh))
+    raw_warn = term.get("perf_warning_seconds")
+    warning_s = DEFAULT_PERF_WARNING_SECONDS if raw_warn is None else max(0.0, float(raw_warn))
+    bloat_ratio_thresh = max(1.1, float(term.get("perf_bloat_ratio") or DEFAULT_PERF_BLOAT_RATIO))
+    max_attempts = max(1, int(term.get("max_perf_detour_attempts") or DEFAULT_MAX_PERF_DETOUR_ATTEMPTS))
+
+    base_res: dict[str, Any] = {
+        "triggered": False,
+        "stage": "normal",
+        "loop_type": loop_type,
+        "threshold_seconds": threshold_s,
+        "warning_seconds": warning_s,
+        "bloat_ratio_threshold": bloat_ratio_thresh,
+        "max_detour_attempts": max_attempts,
+        "baseline_local_test_seconds": None,
+        "latest_local_test_seconds": None,
+        "latest_local_test_cmd": None,
+        "bloat_ratio": None,
+        "detour_attempts_used": 0,
+        "triggers": [],
+        "reasons": [],
+        "irreducible_waived": False,
+        "profile_command": None,
+        "resume_main_loop": True,
+    }
+    if loop_type != "code" or threshold_s <= 0.0:
+        return base_res
+
+    rounds = list(st.get("rounds") or [])
+    if not rounds:
+        return base_res
+
+    timed_rounds: list[tuple[int, float, dict[str, Any]]] = []
+    for idx, r in enumerate(rounds):
+        val = r.get("local_test_seconds")
+        if val is not None:
+            try:
+                sec = float(val)
+            except (TypeError, ValueError):
+                continue
+            if sec > 0.0:
+                timed_rounds.append((idx, sec, r))
+    if not timed_rounds:
+        return base_res
+
+    baseline_s = timed_rounds[0][1]
+    latest_idx, latest_s, latest_rec = timed_rounds[-1]
+    latest_cmd = str(latest_rec.get("local_test_cmd") or "").strip() or None
+    bloat_ratio = round(latest_s / baseline_s, 2) if baseline_s > 0.0 else None
+
+    # Check if latest slow round (or a subsequent round) explicitly waived with irreducible rationale
+    irreducible_reason = str(latest_rec.get("perf_irreducible_reason") or "").strip()
+    if not irreducible_reason:
+        for r in rounds[latest_idx + 1:]:
+            if str(r.get("perf_irreducible_reason") or "").strip():
+                irreducible_reason = str(r.get("perf_irreducible_reason")).strip()
+                break
+
+    # Count consecutive trailing perf detour attempts since last fast (< threshold) timed round
+    detour_attempts_used = 0
+    for r in reversed(rounds):
+        val = r.get("local_test_seconds")
+        if val is not None:
+            try:
+                sec = float(val)
+            except (TypeError, ValueError):
+                sec = -1.0
+            if 0.0 < sec < threshold_s:
+                break
+        if bool(r.get("perf_detour_applied")):
+            detour_attempts_used += 1
+
+    base_res["baseline_local_test_seconds"] = round(baseline_s, 2)
+    base_res["latest_local_test_seconds"] = round(latest_s, 2)
+    base_res["latest_local_test_cmd"] = latest_cmd
+    base_res["bloat_ratio"] = bloat_ratio
+    base_res["detour_attempts_used"] = detour_attempts_used
+
+    if latest_s < threshold_s:
+        if warning_s > 0.0 and latest_s >= warning_s and bloat_ratio is not None and bloat_ratio >= bloat_ratio_thresh:
+            base_res["stage"] = "perf_warning"
+            base_res["triggers"] = ["progressive_local_test_bloat"]
+            base_res["reasons"] = [
+                f"Local test/op wall-clock grew to {latest_s:.1f}s ({latest_s / 60.0:.1f} min, "
+                f"{bloat_ratio:.2f}x baseline {baseline_s:.1f}s) — approaching {threshold_s / 60.0:.0f}-min detour cap"
+            ]
+        return base_res
+
+    if irreducible_reason:
+        base_res["irreducible_waived"] = True
+        base_res["reasons"] = [f"Irreducible runtime waived with documented rationale: {irreducible_reason}"]
+        return base_res
+
+    out_dir = str(batch_dir or "<active_batch_dir>")
+    target_hint = latest_cmd or "-m pytest <slow_local_test_target>"
+    if target_hint.startswith("python ") or target_hint.startswith("python3 "):
+        target_hint = target_hint.split(" ", 1)[1].strip()
+    elif target_hint.startswith("pytest"):
+        target_hint = "-m " + target_hint
+    prof_path = f"{out_dir}/perf_profile.prof"
+    top_path = f"{out_dir}/perf_cprofile_top.txt"
+    prof_cmd = (
+        f'python3 -m cProfile -o "{prof_path}" {target_hint} && '
+        f'python3 "$HOME/.aris/relay-dir/loop_controller.py" profile-summary "{prof_path}" --top 30 -o "{top_path}"'
+    )
+
+    triggers = ["local_test_time_exceeded"]
+    if bloat_ratio is not None and bloat_ratio >= bloat_ratio_thresh:
+        triggers.append("progressive_local_test_bloat")
+    reasons = [
+        f"Local code test/basic op wall-clock reached {latest_s:.1f}s ({latest_s / 60.0:.1f} min) "
+        f">= {threshold_s:.0f}s ({threshold_s / 60.0:.1f} min) threshold"
+        + (f" ({bloat_ratio:.2f}x vs baseline {baseline_s:.1f}s)" if bloat_ratio is not None else "")
+    ]
+
+    if detour_attempts_used >= max_attempts:
+        triggers.append("perf_detour_cap_exceeded")
+        reasons.append(
+            f"{detour_attempts_used} optimization detour(s) already applied (>= {max_attempts}) without dropping "
+            f"below {threshold_s / 60.0:.0f} min — escalate to algorithmic/vectorization/hardware (`scheduler`) "
+            "or Neon-harnessed Codex gpt-6.2-astra (ultra), or document --perf-irreducible-reason."
+        )
+        base_res.update({
+            "triggered": True,
+            "stage": "perf_escalation",
+            "triggers": triggers,
+            "reasons": reasons,
+            "profile_command": prof_cmd,
+        })
+        return base_res
+
+    base_res.update({
+        "triggered": True,
+        "stage": "perf_detour_required",
+        "triggers": triggers,
+        "reasons": reasons,
+        "profile_command": prof_cmd,
+    })
+    return base_res
+
+
 def evaluate_termination(st: dict[str, Any], round_rec: dict[str, Any]) -> tuple[bool, list[str], str]:
     """Evaluate 4-condition dual-model convergence gate & strict evidence/revision binding (R1-05, R1-18).
 
@@ -1457,6 +1667,12 @@ def _record_round_core(
     tier1_verdict: str | None = None,
     tier2_verdict: str | None = None,
     fixer: str | None = None,
+    local_test_seconds: float | None = None,
+    local_test_cmd: str | None = None,
+    perf_detour_applied: bool = False,
+    perf_before_seconds: float | None = None,
+    perf_profile_file: str | None = None,
+    perf_irreducible_reason: str | None = None,
     summary: str = "",
 ) -> dict[str, Any]:
     lt = _resolve_loop_type(root, loop_type)
@@ -1650,16 +1866,33 @@ def _record_round_core(
         }
         if fixer:
             rec["fixer"] = str(fixer).strip().lower()
+        if local_test_seconds is not None:
+            rec["local_test_seconds"] = round(max(0.0, float(local_test_seconds)), 3)
+        if local_test_cmd:
+            rec["local_test_cmd"] = str(local_test_cmd).strip()
+        if perf_detour_applied:
+            rec["perf_detour_applied"] = True
+        if perf_before_seconds is not None:
+            rec["perf_before_seconds"] = round(max(0.0, float(perf_before_seconds)), 3)
+            if local_test_seconds is not None and float(local_test_seconds) > 0.0 and float(perf_before_seconds) > 0.0:
+                rec["perf_speedup_x"] = round(float(perf_before_seconds) / float(local_test_seconds), 2)
+        if perf_profile_file:
+            rec["perf_profile_file"] = str(perf_profile_file).strip()
+        if perf_irreducible_reason:
+            rec["perf_irreducible_reason"] = str(perf_irreducible_reason).strip()
         existing_rounds.append(rec)
         st["rounds"] = existing_rounds
         st["rounds_since_human_ack"] = int(st.get("rounds_since_human_ack") or 0) + 1
 
         p0_escalation = evaluate_p0_escalation(st)
         rec["p0_escalation_stage"] = p0_escalation.get("stage", "normal")
+        perf_detour = evaluate_perf_detour(st, batch_dir=(wf_dir / locked_batch) if locked_batch else None)
+        rec["perf_detour_stage"] = perf_detour.get("stage", "normal")
         should_continue, stop_reasons, next_status = evaluate_termination(st, rec)
         st["status"] = next_status
         st["last_stop_reasons"] = stop_reasons
         st["p0_escalation"] = p0_escalation
+        st["perf_detour"] = perf_detour
         save_state(root, st)
         st_after = json.loads(json.dumps(st))
 
@@ -1680,6 +1913,7 @@ def _record_round_core(
         "status": st_after["status"],
         "remaining_open_issues": st_after["open_issues"],
         "p0_escalation": st_after.get("p0_escalation") or evaluate_p0_escalation(st_after),
+        "perf_detour": st_after.get("perf_detour") or evaluate_perf_detour(st_after),
     }
 
 
@@ -1824,6 +2058,8 @@ def cmd_configure(args: argparse.Namespace) -> int:
         base["termination"]["min_rounds_for_completion"] = max(1, int(args.min_rounds))
     if getattr(args, "remind_after_rounds", None) is not None:
         base["termination"]["remind_after_rounds"] = max(0, int(args.remind_after_rounds))
+    if getattr(args, "perf_detour_threshold_seconds", None) is not None and args.loop_type == "code":
+        base["termination"]["perf_detour_threshold_seconds"] = max(0.0, float(args.perf_detour_threshold_seconds))
     if args.stop_when_zero_p1:
         base["termination"]["require_zero_p1"] = True
     if args.require_evidence:
@@ -1929,6 +2165,12 @@ def cmd_record_round(args: argparse.Namespace) -> int:
         tier1_verdict=args.tier1_verdict,
         tier2_verdict=args.tier2_verdict,
         fixer=args.fixer,
+        local_test_seconds=args.local_test_seconds,
+        local_test_cmd=args.local_test_cmd,
+        perf_detour_applied=bool(args.perf_detour_applied),
+        perf_before_seconds=args.perf_before_seconds,
+        perf_profile_file=args.perf_profile_file,
+        perf_irreducible_reason=args.perf_irreducible_reason,
         summary=args.summary or "",
     )
     print(json.dumps(out, ensure_ascii=False, indent=2))
@@ -2382,6 +2624,13 @@ def cmd_while_loop(args: argparse.Namespace) -> int:
             tests_verified=vp.get("tests_verified"),
             tier1_verdict=vp.get("tier1_verdict"),
             tier2_verdict=vp.get("tier2_verdict"),
+            fixer=vp.get("fixer"),
+            local_test_seconds=vp.get("local_test_seconds"),
+            local_test_cmd=vp.get("local_test_cmd"),
+            perf_detour_applied=bool(vp.get("perf_detour_applied", False)),
+            perf_before_seconds=vp.get("perf_before_seconds"),
+            perf_profile_file=vp.get("perf_profile_file"),
+            perf_irreducible_reason=vp.get("perf_irreducible_reason"),
             summary=str(vp.get("summary") or ""),
         )
         history.append({
@@ -2702,6 +2951,48 @@ def cmd_check_pre_experiment(args: argparse.Namespace) -> int:
     return 0 if res["allowed"] else 2
 
 
+def cmd_profile_summary(args: argparse.Namespace) -> int:
+    """Format a Python cProfile .prof file into Top-N cumtime & tottime tables (stdlib pstats)."""
+    prof_path = daemon.normalize_local_path(args.prof_file)
+    if not prof_path.is_file():
+        raise FileNotFoundError(f"cProfile file not found: {prof_path}")
+    top_n = max(1, int(args.top))
+    buf = io.StringIO()
+    stats = pstats.Stats(str(prof_path), stream=buf)
+    stats.strip_dirs()
+    buf.write(f"=== cProfile Summary: {prof_path.name} (top {top_n} by cumtime) ===\n")
+    stats.sort_stats("cumtime").print_stats(top_n)
+    buf.write(f"\n=== cProfile Summary: {prof_path.name} (top {top_n} by tottime) ===\n")
+    stats.sort_stats("tottime").print_stats(top_n)
+    if args.callers:
+        buf.write(f"\n=== Top {min(15, top_n)} Callers (cumtime) ===\n")
+        stats.sort_stats("cumtime").print_callers(min(15, top_n))
+    report = buf.getvalue()
+    if args.out:
+        out_path = daemon.normalize_local_path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        daemon.atomic_write_text(out_path, report)
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "prof_file": str(prof_path),
+                    "out_file": str(daemon.normalize_local_path(args.out)) if args.out else None,
+                    "total_calls": int(stats.total_calls),
+                    "prim_calls": int(stats.prim_calls),
+                    "total_tt_seconds": round(float(stats.total_tt), 4),
+                    "top": top_n,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+    else:
+        sys.stdout.write(report)
+    return 0
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     root = daemon.normalize_local_path(args.project_root)
     st_code = load_state(root, "code")
@@ -2715,6 +3006,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                 "roadmap_md": str(root / "workflow" / "ROADMAP.md"),
                 "active_state": st_active or None,
                 "p0_escalation": evaluate_p0_escalation(st_active) if st_active else None,
+                "perf_detour": evaluate_perf_detour(st_active) if st_active else None,
                 "code_loop_configured": bool(st_code),
                 "paper_loop_configured": bool(st_paper),
             },
@@ -2765,6 +3057,7 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--max-rounds", type=int)
     sp.add_argument("--min-rounds", type=int, help="Minimum rounds before completion gate can pass (default 1)")
     sp.add_argument("--remind-after-rounds", type=int, help="Pause & remind human after exceeding N continuous rounds (default 4; 0 disables)")
+    sp.add_argument("--perf-detour-threshold-seconds", type=float, help="Local code test/op wall-clock threshold in seconds triggering temporary cProfile detour (default 1200 = 20 min; 0 disables)")
     sp.add_argument("--stop-verdict", action="append")
     sp.add_argument("--stop-when-zero-p1", action="store_true")
     sp.add_argument("--require-evidence", action="store_true", help="Require verified commit+evidence+tests+dual approval (default on for code loop)")
@@ -2856,6 +3149,12 @@ def main(argv: list[str] | None = None) -> int:
         choices=["carbon", "codex_astra_ultra", "neon"],
         help="Optional fixer attribution for this round (speeds up Stage-2 Astra circuit breaker tracking)",
     )
+    sp.add_argument("--local-test-seconds", type=float, help="Wall-clock seconds of basic local code test/op (EXCLUDING AI coding, Codex, Web review, or planned full confirmation sweeps)")
+    sp.add_argument("--local-test-cmd", help="Optional slow local test/op command target recorded for cProfile detour hints")
+    sp.add_argument("--perf-detour-applied", action="store_true", help="Record that this round executed the temporary cProfile -> analyze -> optimize detour")
+    sp.add_argument("--perf-before-seconds", type=float, help="Pre-optimization local test wall-clock seconds (paired with --perf-detour-applied)")
+    sp.add_argument("--perf-profile-file", help="Path to saved cProfile summary/report artifact")
+    sp.add_argument("--perf-irreducible-reason", help="Explicit written rationale if cProfile proved remaining runtime >= threshold is irreducible")
     sp.add_argument("--summary")
     sp.set_defaults(func=cmd_record_round)
 
@@ -2886,6 +3185,14 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--base-commit", help="Optional explicit base commit SHA for diff line counting")
     sp.add_argument("--threshold", type=int, default=PRE_EXPERIMENT_CODE_LINE_THRESHOLD, help="Changed code-line threshold requiring post-build audit (default 300)")
     sp.set_defaults(func=cmd_check_pre_experiment)
+
+    sp = sub.add_parser("profile-summary", help="Summarize a Python cProfile .prof file into Top-N cumtime & tottime hotspot tables")
+    sp.add_argument("prof_file", help="Path to .prof file generated by python3 -m cProfile -o ...")
+    sp.add_argument("--top", type=int, default=30, help="Number of top functions to display per sort key (default 30)")
+    sp.add_argument("--callers", action="store_true", help="Also include caller breakdown for top cumtime functions")
+    sp.add_argument("-o", "--out", help="Optional output file path to save the formatted hotspot report")
+    sp.add_argument("--json", action="store_true", help="Print compact JSON stats to stdout instead of full table")
+    sp.set_defaults(func=cmd_profile_summary)
 
     sp = sub.add_parser("status", help="Show code & paper loop configurations, round counts, and open issues")
     sp.add_argument("project_root")

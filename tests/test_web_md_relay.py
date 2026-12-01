@@ -2753,6 +2753,211 @@ def test_p0_stage2_astra_circuit_breaker_and_strategic_fork(
     assert "--fixer codex_astra_ultra" in skill_text
 
 
+def test_perf_detour_cprofile_trigger_optimize_resume_and_escalation(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify >=20 min local test/op triggers temporary cProfile detour, real profile-summary works, speedup resumes loop, and 2 failed detours escalate cleanly."""
+    import cProfile
+    import loop_controller
+
+    # 1. Baseline -> early bloat warning -> >=20 min detour -> real cProfile summary -> optimized speedup -> clean resume
+    proj = tmp_path / "perf_detour_proj"
+    proj.mkdir()
+    assert loop_controller.main([
+        "configure", str(proj), "--loop-type", "code",
+        "--remind-after-rounds", "0", "--max-rounds", "10",
+    ]) == 0
+    capsys.readouterr()
+
+    # R1: fast baseline (120s)
+    assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "p1", "--skip-codex-probe"]) == 0
+    capsys.readouterr()
+    assert loop_controller.main([
+        "record-round", str(proj), "--loop-type", "code",
+        "--verdict", "needs_targeted_fix", "--p0-count", "0", "--p1-count", "1",
+        "--local-test-seconds", "120", "--local-test-cmd", "pytest tests/test_core.py",
+    ]) == 0
+    r1 = json.loads(capsys.readouterr().out)
+    assert r1["perf_detour"]["stage"] == "normal"
+    assert r1["perf_detour"]["triggered"] is False
+    assert r1["perf_detour"]["baseline_local_test_seconds"] == 120.0
+    assert r1["perf_detour"]["bloat_ratio"] == 1.0
+
+    # R2: progressive bloat warning (720s = 12 min, 6.0x baseline >= 3x & >= 600s, < 1200s)
+    assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "p2", "--skip-codex-probe"]) == 0
+    capsys.readouterr()
+    assert loop_controller.main([
+        "record-round", str(proj), "--loop-type", "code",
+        "--verdict", "needs_targeted_fix", "--p0-count", "0", "--p1-count", "1",
+        "--local-test-seconds", "720", "--local-test-cmd", "pytest tests/test_core.py",
+    ]) == 0
+    r2 = json.loads(capsys.readouterr().out)
+    assert r2["perf_detour"]["stage"] == "perf_warning"
+    assert r2["perf_detour"]["triggered"] is False
+    assert "progressive_local_test_bloat" in r2["perf_detour"]["triggers"]
+
+    assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "p3", "--skip-codex-probe"]) == 0
+    nr3 = json.loads(capsys.readouterr().out)
+    assert "PERFORMANCE BLOAT EARLY WARNING" in Path(nr3["prompt_injection_md"]).read_text(encoding="utf-8")
+
+    # R3: crosses 20 min cap (1380s = 23 min >= 1200s) -> MANDATORY temporary perf detour (loop stays active!)
+    assert loop_controller.main([
+        "record-round", str(proj), "--loop-type", "code",
+        "--verdict", "needs_targeted_fix", "--p0-count", "0", "--p1-count", "1",
+        "--local-test-seconds", "1380", "--local-test-cmd", "pytest tests/test_core.py",
+    ]) == 0
+    r3 = json.loads(capsys.readouterr().out)
+    pd3 = r3["perf_detour"]
+    assert pd3["triggered"] is True
+    assert pd3["stage"] == "perf_detour_required"
+    assert pd3["bloat_ratio"] == 11.5
+    assert pd3["detour_attempts_used"] == 0
+    assert "local_test_time_exceeded" in pd3["triggers"]
+    assert "python3 -m cProfile -o" in pd3["profile_command"]
+    assert "profile-summary" in pd3["profile_command"]
+    assert r3["status"] == "active"
+    assert r3["should_continue"] is True
+
+    # status surfaces perf_detour cleanly
+    assert loop_controller.main(["status", str(proj), "--loop-type", "code"]) == 0
+    st3 = json.loads(capsys.readouterr().out)
+    assert st3["perf_detour"]["stage"] == "perf_detour_required"
+
+    # Opening R4 injects mandatory cProfile detour banner + scientific integrity ban
+    assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "p4_detour", "--skip-codex-probe"]) == 0
+    nr4 = json.loads(capsys.readouterr().out)
+    ptxt4 = Path(nr4["prompt_injection_md"]).read_text(encoding="utf-8")
+    assert "MANDATORY PERFORMANCE OPTIMIZATION DETOUR" in ptxt4
+    assert "STRICT SCIENTIFIC INTEGRITY BAN" in ptxt4
+    assert "profile-summary" in ptxt4
+
+    # Real cProfile + loop_controller profile-summary end-to-end check
+    prof_file = Path(nr4["batch"]["paths"]["batch_dir"]) / "perf_profile.prof"
+    top_txt = Path(nr4["batch"]["paths"]["batch_dir"]) / "perf_cprofile_top.txt"
+    pr = cProfile.Profile()
+    pr.enable()
+    _dummy_acc = sum(i * i for i in range(5000))
+    pr.disable()
+    assert _dummy_acc > 0
+    pr.dump_stats(str(prof_file))
+
+    assert loop_controller.main([
+        "profile-summary", str(prof_file), "--top", "10", "--callers", "-o", str(top_txt), "--json",
+    ]) == 0
+    ps_out = json.loads(capsys.readouterr().out)
+    assert ps_out["ok"] is True
+    assert ps_out["total_calls"] > 0
+    top_content = top_txt.read_text(encoding="utf-8")
+    assert "by cumtime" in top_content
+    assert "by tottime" in top_content
+    assert "Callers" in top_content
+
+    # R4: after cProfile optimization drops runtime from 1380s -> 45s -> resets to normal & resumes main loop!
+    assert loop_controller.main([
+        "record-round", str(proj), "--loop-type", "code",
+        "--verdict", "needs_targeted_fix", "--p0-count", "0", "--p1-count", "1",
+        "--perf-detour-applied", "--perf-before-seconds", "1380",
+        "--local-test-seconds", "45", "--perf-profile-file", str(top_txt),
+    ]) == 0
+    r4 = json.loads(capsys.readouterr().out)
+    assert r4["perf_detour"]["triggered"] is False
+    assert r4["perf_detour"]["stage"] == "normal"
+    assert r4["perf_detour"]["detour_attempts_used"] == 0
+    assert r4["round_record"]["perf_speedup_x"] == 30.67
+    assert r4["status"] == "active"
+
+    # 2. Anti-bypass (omitting timing does not clear detour), 2-attempt cap (perf_escalation), and irreducible waiver
+    proj2 = tmp_path / "perf_escalation_proj"
+    proj2.mkdir()
+    assert loop_controller.main([
+        "configure", str(proj2), "--loop-type", "code",
+        "--remind-after-rounds", "0", "--max-rounds", "10",
+    ]) == 0
+    capsys.readouterr()
+
+    # R1: 1500s -> detour required
+    assert loop_controller.main(["next-round", str(proj2), "--loop-type", "code", "--slug", "e1", "--skip-codex-probe"]) == 0
+    capsys.readouterr()
+    assert loop_controller.main([
+        "record-round", str(proj2), "--loop-type", "code",
+        "--verdict", "needs_targeted_fix", "--p0-count", "0", "--p1-count", "1",
+        "--local-test-seconds", "1500",
+    ]) == 0
+    assert json.loads(capsys.readouterr().out)["perf_detour"]["stage"] == "perf_detour_required"
+
+    # R2: omits --local-test-seconds -> STILL perf_detour_required (no silent bypass!)
+    assert loop_controller.main(["next-round", str(proj2), "--loop-type", "code", "--slug", "e2", "--skip-codex-probe"]) == 0
+    capsys.readouterr()
+    assert loop_controller.main([
+        "record-round", str(proj2), "--loop-type", "code",
+        "--verdict", "needs_targeted_fix", "--p0-count", "0", "--p1-count", "1",
+    ]) == 0
+    assert json.loads(capsys.readouterr().out)["perf_detour"]["stage"] == "perf_detour_required"
+
+    # R3: 1st detour still >= 1200s -> attempts=1, still perf_detour_required
+    assert loop_controller.main(["next-round", str(proj2), "--loop-type", "code", "--slug", "e3", "--skip-codex-probe"]) == 0
+    capsys.readouterr()
+    assert loop_controller.main([
+        "record-round", str(proj2), "--loop-type", "code",
+        "--verdict", "needs_targeted_fix", "--p0-count", "0", "--p1-count", "1",
+        "--perf-detour-applied", "--perf-before-seconds", "1500", "--local-test-seconds", "1300",
+    ]) == 0
+    e3 = json.loads(capsys.readouterr().out)["perf_detour"]
+    assert e3["stage"] == "perf_detour_required"
+    assert e3["detour_attempts_used"] == 1
+
+    # R4: 2nd detour still >= 1200s -> trips perf_escalation (anti-loop cap!)
+    assert loop_controller.main(["next-round", str(proj2), "--loop-type", "code", "--slug", "e4", "--skip-codex-probe"]) == 0
+    capsys.readouterr()
+    assert loop_controller.main([
+        "record-round", str(proj2), "--loop-type", "code",
+        "--verdict", "needs_targeted_fix", "--p0-count", "0", "--p1-count", "1",
+        "--perf-detour-applied", "--perf-before-seconds", "1300", "--local-test-seconds", "1250",
+    ]) == 0
+    e4 = json.loads(capsys.readouterr().out)["perf_detour"]
+    assert e4["stage"] == "perf_escalation"
+    assert e4["detour_attempts_used"] == 2
+    assert "perf_detour_cap_exceeded" in e4["triggers"]
+
+    assert loop_controller.main(["next-round", str(proj2), "--loop-type", "code", "--slug", "e5", "--skip-codex-probe"]) == 0
+    nr_e5 = json.loads(capsys.readouterr().out)
+    assert "PERFORMANCE DETOUR ESCALATION" in Path(nr_e5["prompt_injection_md"]).read_text(encoding="utf-8")
+
+    # R5: explicit irreducible rationale waives detour cleanly
+    assert loop_controller.main([
+        "record-round", str(proj2), "--loop-type", "code",
+        "--verdict", "needs_targeted_fix", "--p0-count", "0", "--p1-count", "1",
+        "--local-test-seconds", "1250",
+        "--perf-irreducible-reason", "Exact dense O(N^3) kernel verified by cProfile; offloaded full sweeps to GPU scheduler",
+    ]) == 0
+    e5 = json.loads(capsys.readouterr().out)["perf_detour"]
+    assert e5["irreducible_waived"] is True
+    assert e5["triggered"] is False
+    assert e5["stage"] == "normal"
+
+    # 3. Custom threshold & Paper Loop exclusion
+    st_custom = {
+        "loop_type": "code",
+        "termination": {"perf_detour_threshold_seconds": 300.0},
+        "rounds": [{"round": 1, "local_test_seconds": 310.0}],
+    }
+    assert loop_controller.evaluate_perf_detour(st_custom)["stage"] == "perf_detour_required"
+
+    st_disabled = dict(st_custom, termination={"perf_detour_threshold_seconds": 0.0})
+    assert loop_controller.evaluate_perf_detour(st_disabled)["stage"] == "normal"
+
+    st_paper = dict(st_custom, loop_type="paper", rounds=[{"round": 1, "local_test_seconds": 5000.0}])
+    assert loop_controller.evaluate_perf_detour(st_paper)["triggered"] is False
+    assert loop_controller.evaluate_perf_detour(st_paper)["stage"] == "normal"
+
+    # 4. Skill doc parity check
+    skill_text = (REPO_ROOT / "skills" / "research-relay-workflow" / "SKILL.md").read_text(encoding="utf-8")
+    assert "2D. Auto Performance Optimization Detour" in skill_text
+    assert "profile-summary" in skill_text
+    assert "--local-test-seconds" in skill_text
+
+
+
 
 
 

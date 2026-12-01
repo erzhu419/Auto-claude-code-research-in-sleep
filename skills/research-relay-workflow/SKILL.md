@@ -170,6 +170,28 @@ wsl -- bash -lc 'python3 ~/.claude/skills/scheduler/scheduler.py wait-for --sign
 ```
 Antigravity sleeps at **ZERO LLM turns** and wakes automatically when all tasks finish (`exit 0` = all terminal, `1` = timeout, `2` = no match), verifies auto-pulled `--result-dir` artifacts, and continues straight to Decision 2A (Review Router)!
 
+### 2D. Auto Performance Optimization Detour (`>= 20 min` Local Code Test/Op -> Temporary `cProfile` -> Optimize -> Resume Main Loop)
+
+Codebases frequently accumulate silent efficiency debt across iterative research rounds (O(N²) loops, repeated recomputation/missing caches, excessive `deepcopy`/serialization, unvectorized Python inner loops, lock/I/O thrashing). To prevent basic iteration from grinding to a halt:
+
+- **Strict Timing Scope (WHAT COUNTS vs WHAT DOES NOT)**:
+  - **COUNTS**: Wall-clock runtime of a **single basic local code test, smoke suite, or core local operation** (e.g., `pytest`, single-seed smoke check, local simulator/evaluator step).
+  - **EXCLUDED**: AI coding/thinking time, Codex CLI audit time, ChatGPT/Gemini Web review wait time, or explicitly planned multi-hour full confirmation sweeps / remote GPU training runs.
+- **Dual Trigger (Live In-Round + Programmatic `loop_controller.py`)**:
+  - **Live In-Round Trigger**: If ANY basic local code test/op takes **`>= 20 minutes` (`1200s`)** wall-clock during a round, **immediately pause feature/fix iteration and insert a Temporary Performance Detour** before continuing.
+  - **Programmatic Cross-Round Tracking**: Log `--local-test-seconds <sec>` (and optional `--local-test-cmd "<cmd>"`) on `loop_controller.py record-round` (Code Loop only; Paper Loop excluded). Crossing `>= 1200s` (configurable via `--perf-detour-threshold-seconds`) automatically triggers `perf_detour.stage == "perf_detour_required"` and injects the `## 0.6` detour banner + ready-to-run `cProfile` command into `00_round_prompt_injection.md` (with early bloat warning at `>= 600s` & `>= 3x` baseline).
+- **5-Step Temporary Detour Protocol (Interrupt -> Optimize -> Resume Original Loop)**:
+  1. **Insert `cProfile`**: Profile the slow local test/op (or a representative bounded slice if full run > 20 min) into the active batch dir and extract Top-30 `cumtime` + `tottime` hotspots:
+     ```bash
+     wsl -- bash -lc 'python3 -m cProfile -o "<batch_dir>/perf_profile.prof" <slow_local_cmd> && python3 "$HOME/.aris/relay-dir/loop_controller.py" profile-summary "<batch_dir>/perf_profile.prof" --top 30 --callers -o "<batch_dir>/perf_cprofile_top.txt"'
+     ```
+     If wall-clock >> CPU `tottime`, also inspect blocking I/O, disk/IPC, lock contention, subprocess spawn overhead, or GPU sync waits (`py-spy` / `perf` / `torch.profiler` for non-Python hotspots).
+  2. **Analyze Hotspots (Neon)**: Inspect `perf_cprofile_top.txt` (`cumtime`, `tottime`, `ncalls`, callers) to isolate the top 1–3 structural bottlenecks rather than guessing.
+  3. **Equivalence-Preserving Optimization**: Fix bottlenecks via Neon direct edit, Carbon `/swarm`, or `Neon Harness -> Codex gpt-6.2-astra @ ultra` (for deep numerical/algorithmic bottlenecks). **STRICT SCIENTIFIC INTEGRITY BAN**: NEVER "speed up" by deleting tests, shrinking coverage/seeds/horizons without approval, relaxing numerical tolerances, or short-circuiting real computation!
+  4. **Verify Equivalence & Record Speedup**: Re-run the exact same timed local test + full regression suite; confirm 0 behavioral/numerical regressions and record `--perf-detour-applied --perf-before-seconds <old> --local-test-seconds <new> --perf-profile-file "<batch_dir>/perf_cprofile_top.txt"` on `record-round`.
+  5. **Resume Original Loop**: Once runtime drops back under threshold, immediately resume the interrupted main research/code loop step along `workflow/ROADMAP.md` with zero drift.
+- **Anti-Loop Cap (`max_perf_detour_attempts = 2`)**: If **2 consecutive** optimization detours still leave runtime `>= 1200s` (`perf_detour.stage == "perf_escalation"`), STOP repeating trivial `cProfile` loops — escalate to algorithmic/vectorization/Cython-Numba redesign (`Neon Harness -> Codex gpt-6.2-astra @ ultra`), offload to remote `scheduler` GPU/CPU cluster, OR if profiling proves remaining cost is mathematically irreducible at current scale, document it with `--perf-irreducible-reason "..."` (or raise `--perf-detour-threshold-seconds`) and resume the main loop.
+
 ## 3. True `while`-Loop Orchestration, Zero-Turn Web Wait & Anti-Interrupt Rules
 
 A research campaign is a self-propelled **`while should_continue:` loop**, NOT a fixed linear todo list:
