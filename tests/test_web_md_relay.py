@@ -88,7 +88,7 @@ def test_normalize_local_path_wsl_and_windows() -> None:
         pytest.skip("WSL path conversion runs on POSIX")
     assert str(daemon.normalize_local_path(r"\\wsl.localhost\Ubuntu-22.04\tmp\demo.md")) == "/tmp/demo.md"
     assert str(daemon.normalize_local_path(r"\\wsl$\Ubuntu-22.04\tmp\demo.md")) == "/tmp/demo.md"
-    assert str(daemon.normalize_local_path(r"C:\Users\erzhu\report.md")) == "/mnt/c/Users/erzhu/report.md"
+    assert str(daemon.normalize_local_path(r"C:\Users\alice\report.md")) == "/mnt/c/Users/alice/report.md"
     assert str(daemon.normalize_local_path("/tmp/plain.md")) == "/tmp/plain.md"
     with pytest.raises(ValueError):
         daemon.normalize_local_path("relative/path.md")
@@ -680,9 +680,9 @@ def test_codex_wsl_bridge_rewrite_and_workflow_init(tmp_path: Path) -> None:
     import codex_wsl_bridge
     import workflow_init
 
-    raw = '\ufeff{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"codex","arguments":{"prompt":"hi","cwd":"\\\\\\\\wsl.localhost\\\\Ubuntu-22.04\\\\home\\\\erzhu419\\\\mine_code\\\\Demo"}}}'
+    raw = '\ufeff{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"codex","arguments":{"prompt":"hi","cwd":"\\\\\\\\wsl.localhost\\\\Ubuntu-22.04\\\\home\\\\alice\\\\workspace\\\\Demo"}}}'
     rewritten = json.loads(codex_wsl_bridge.rewrite_request(raw))
-    assert rewritten["params"]["arguments"]["cwd"] == "/home/erzhu419/mine_code/Demo"
+    assert rewritten["params"]["arguments"]["cwd"] == "/home/alice/workspace/Demo"
 
     proj = tmp_path / "demo_project"
     proj.mkdir()
@@ -722,9 +722,9 @@ def test_thread_limit_detection_and_rollover_flow(tmp_path: Path, monkeypatch: p
     """Verify Project URL derivation, thread_limit_reached propagation, and model-checked rollover."""
     assert (
         daemon.derive_new_thread_url(
-            "https://chatgpt.com/g/g-p-6a181ff4-assumption-agent/c/6afe9742-old", "chatgpt"
+            "https://chatgpt.com/g/g-p-demo0001-sample-proj/c/6afe9742-old", "chatgpt"
         )
-        == "https://chatgpt.com/g/g-p-6a181ff4-assumption-agent/project"
+        == "https://chatgpt.com/g/g-p-demo0001-sample-proj/project"
     )
     assert daemon.derive_new_thread_url("https://chatgpt.com/c/abc123", "chatgpt") == "https://chatgpt.com/"
     assert (
@@ -742,8 +742,8 @@ def test_thread_limit_detection_and_rollover_flow(tmp_path: Path, monkeypatch: p
     hub = daemon.RelayHub(token=token)
     server = daemon.RelayServer(hub=hub, host="127.0.0.1", port=0)
 
-    old_url = "https://chatgpt.com/g/g-p-6a181ff4-assumption-agent/c/6afe9742-old"
-    proj_url = "https://chatgpt.com/g/g-p-6a181ff4-assumption-agent/project"
+    old_url = "https://chatgpt.com/g/g-p-demo0001-sample-proj/c/6afe9742-old"
+    proj_url = "https://chatgpt.com/g/g-p-demo0001-sample-proj/project"
     hub._upsert_binding(
         "hegel",
         site="chatgpt",
@@ -1087,8 +1087,8 @@ def test_loop_controller_code_and_paper_modes(tmp_path: Path, capsys: pytest.Cap
 
 def test_build_project_alias_and_new_thread_auto_bind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify standardized <project>-<code|paper>-<gpt|gemini> alias naming and auto-bind defaults."""
-    assert daemon.build_project_alias("/home/erzhu419/mine_code/Asumption Agent", "chatgpt", "code") == "Asumption-Agent-code-gpt"
-    assert daemon.build_project_alias("/home/erzhu419/mine_code/Asumption Agent", "gemini", "paper") == "Asumption-Agent-paper-gemini"
+    assert daemon.build_project_alias("/home/alice/workspace/Demo Project", "chatgpt", "code") == "Demo-Project-code-gpt"
+    assert daemon.build_project_alias("/home/alice/workspace/Demo Project", "gemini", "paper") == "Demo-Project-paper-gemini"
     assert (
         daemon.build_project_alias("Auto-claude-code-research-in-sleep", "gemini", "paper")
         == "Auto-claude-code-research-in-sleep-paper-gemini"
@@ -1145,7 +1145,7 @@ def test_build_project_alias_and_new_thread_auto_bind(tmp_path: Path, monkeypatc
         t = asyncio.create_task(mock_ext())
         res = await hub.create_and_bind_thread(
             site="gemini",
-            project_name="/home/erzhu419/mine_code/Auto-claude-code-research-in-sleep",
+            project_name="/home/alice/workspace/Auto-claude-code-research-in-sleep",
             task_type="paper",
         )
         assert res["ok"] is True
@@ -1585,24 +1585,24 @@ def test_auto_nav_never_hijacks_permanent_conversation_binding(
     daemon.ensure_state_dir()
 
     hub = daemon.RelayHub(token="tok-nav")
-    kg_url = "https://chatgpt.com/c/6b0aeb89-6474-83e8-8cb3-9c68d4c79c1f"
-    hegel_url = "https://chatgpt.com/g/g-p-6a181ff4711481919edaaf9d9983a369/c/6b09517c-a834-83ec-b8c2-69310c2930b3"
+    kg_url = "https://chatgpt.com/c/00000001-6474-83e8-8cb3-9c68d4c79c1f"
+    other_url = "https://chatgpt.com/g/g-p-demo0001000000000000000000000000/c/00000002-a834-83ec-b8c2-69310c2930b3"
 
     # 1. Permanent binding must NOT be hijacked by another chat URL
-    hub._upsert_binding("KG_op-bmp-review-gpt", site="chatgpt", tab_id=10, thread_url=kg_url, model_label="6 Pro")
+    hub._upsert_binding("demo-review-gpt", site="chatgpt", tab_id=10, thread_url=kg_url, model_label="6 Pro")
     job = daemon.RelayJob(
         job_id="nav1", kind="send", state="generating",
         created_at=time.time(), updated_at=time.time(),
-        target={"alias": "KG_op-bmp-review-gpt", "site": "chatgpt", "tab_id": 10},
+        target={"alias": "demo-review-gpt", "site": "chatgpt", "tab_id": 10},
         prompt="p", mode="auto", attachment_paths=[], output_md=str(tmp_path / "out.md"),
         timeout_sec=1800.0, stable_sec=6.0, site="chatgpt", tab_id=10, thread_url=kg_url,
     )
     hub.jobs["nav1"] = job
     asyncio.run(hub._on_job_event({
         "type": "job_event", "job_id": "nav1", "event": "progress", "state": "generating",
-        "site": "chatgpt", "tab_id": 10, "thread_url": hegel_url, "title": "Hegel",
+        "site": "chatgpt", "tab_id": 10, "thread_url": other_url, "title": "OtherChat",
     }))
-    assert hub.bindings["KG_op-bmp-review-gpt"]["thread_url"] == kg_url
+    assert hub.bindings["demo-review-gpt"]["thread_url"] == kg_url
 
     # 2. Temporary local-chatgpt URL MUST still upgrade cleanly to permanent server URL
     hub._upsert_binding(
@@ -1647,11 +1647,11 @@ def test_paper_loop_dual_track_config_and_read_only_truth_audit_guard(
                 "--manuscript-format",
                 "docx",
                 "--target-venue",
-                "中南大学博士学位论文",
+                "中文博士学位论文",
                 "--expert-anchor",
-                "/docs/马金洺.pdf",
+                "/docs/exemplar_1.pdf",
                 "--expert-anchor",
-                "/docs/刘鹏杰.pdf",
+                "/docs/exemplar_2.pdf",
                 "--offline-anchor",
                 "/docs/offline_1.pdf",
                 "--offline-anchor",

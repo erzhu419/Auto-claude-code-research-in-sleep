@@ -1,5 +1,8 @@
 # Auto-claude-code-research-in-sleep (ARIS ⚔️🌙)
 
+> [!TIP]
+> **Looking for our custom Antigravity Multi-Model Relay Kit** (Chrome Web Relay extension `web-md-relay`, Codex multi-account router, 3 relay skills `gpt-web-review` / `research-relay-workflow` / `paper-writing-relay`, and one-click Windows/WSL installer)? See the standalone guide 👉 **[RELAY_KIT_GUIDE_CN.md](RELAY_KIT_GUIDE_CN.md)** (everything below is the upstream ARIS documentation).
+
 <p align="center">
   <a href="https://huggingface.co/papers/2605.03042">
     <img src="docs/hf_daily_paper_1.svg" alt="Hugging Face Daily Paper · #1 Paper of the Day" width="360">

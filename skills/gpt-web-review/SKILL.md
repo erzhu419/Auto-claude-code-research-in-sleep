@@ -78,7 +78,7 @@ Use this skill for **fast, single-shot web review** of a local document or just-
    - ChatGPT `6 Pro` deep reviews often run 10–35 minutes; looping `web_relay_poll(wait_seconds=20)` wastes 30–100+ LLM turns and risks hitting turn limits!
    - Instead, right after `web_relay_send` returns `job_id`, launch **ONE** background `run_command` (`WaitMsBeforeAsync=5000`, `NotificationTimeoutSeconds=2450`) and **END YOUR TURN (call no more tools)** so Antigravity sleeps at **ZERO LLM turns** and automatically wakes you the instant the job completes (or hits `waiting_human`):
      ```bash
-     wsl -d Ubuntu-22.04 -- python3 /home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/mcp-servers/web-md-relay/relay_cli.py poll <job_id> --wait --exit-on-human
+     wsl -- bash -lc 'python3 "$HOME/.aris/relay-dir/relay_cli.py" poll <job_id> --wait --exit-on-human'
      ```
    - When woken by task completion:
      - Exit code `2` (`state == "waiting_human"`): pause and tell the user what Chrome needs (login / verification), then resume waiting once they confirm.
@@ -125,17 +125,17 @@ Use this skill for **fast, single-shot web review** of a local document or just-
 If `web_relay_*` MCP tools are unavailable in the current conversation, run the 100%-equivalent WSL CLI via `run_command`:
 
 ```bash
-RELAY_DIR="/home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/mcp-servers/web-md-relay"
+RELAY_DIR="$HOME/.aris/relay-dir"
 
 # 1. Check Chrome extension connection
-wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/relay_cli.py" status
+python3 "$RELAY_DIR/relay_cli.py" status
 
 # 2. Silently open & bind a clean GPT-6 Pro (max) tab
-wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/relay_cli.py" new-thread \
+python3 "$RELAY_DIR/relay_cli.py" new-thread \
   --site chatgpt --alias "<project>-review-gpt" --model "6 Pro" --effort max --force-bind
 
 # 3. Upload local file(s), wait for completion, save reply .md, and auto-download/unzip attachments
-wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/relay_cli.py" send \
+python3 "$RELAY_DIR/relay_cli.py" send \
   -a "<project>-review-gpt" \
   -f "<wsl_input_file_path>" \
   --prompt-file "<wsl_prompt_file_path>" \

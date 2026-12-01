@@ -8,13 +8,13 @@ Load this reference during **Stage 2 (figures)** and **Stage 5 (external reviews
 
 Reuse or open the dedicated paper thread:
 ```bash
-RELAY_DIR="/home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/mcp-servers/web-md-relay"
-wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/relay_cli.py" new-thread \
-  --site gemini --project "<workspace>" --task-type paper --model "Neon" --effort max
+# Assumes ~/.aris/relay-dir -> <repo>/mcp-servers/web-md-relay (auto-created by relay-kit/install_windows.ps1)
+wsl -- bash -lc 'python3 "$HOME/.aris/relay-dir/relay_cli.py" new-thread \
+  --site gemini --project "<workspace>" --task-type paper --model "Neon" --effort max'
 ```
 Send manuscript + attachments with `web_relay_send` (`download_attachments=true`) and wait at **zero LLM turns** via one background command:
 ```bash
-wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/relay_cli.py" poll <job_id> --wait --exit-on-human
+wsl -- bash -lc 'python3 "$HOME/.aris/relay-dir/relay_cli.py" poll <job_id> --wait --exit-on-human'
 ```
 > **Upload Tip**: Never upload a huge raw binary ZIP (>100MB or mixed binary) to Gemini Web if Gemini cannot decompress Deflate streams cleanly — prefer uploading clean `.pdf` + `.md`/`.tex` handoff files directly (or public GitHub repo URL + focused `.md`/`.pdf`).
 
@@ -87,7 +87,7 @@ Run once on a stable near-final `tier_s` draft (push scoped branch commit first 
 #### Local `gpt-image-2.6` Invocation Snippet (Reads `~/.aris/image_api.env` Safely)
 ```bash
 # Credentials live ONLY in ~/.aris/image_api.env (chmod 600, outside git):
-#   GPT_IMAGE_BASE_URL=https://ruoli.dev/v1
+#   GPT_IMAGE_BASE_URL=https://your-openai-compatible-proxy.example/v1
 #   GPT_IMAGE_API_KEY=sk-...
 #   GPT_IMAGE_MODEL=gpt-image-2.6
 wsl -d Ubuntu-22.04 -- bash -lc '
@@ -118,30 +118,29 @@ print(\"SAVED:\", out)
 Use this playbook in **Stage 2.5** (supplementary experiments for paper completeness or rebuttal) and whenever experiments run in parallel with drafting.
 
 ### A. Compute Topology Routing
-1. **Special Local Multi-Agent / CLI Workloads** (e.g., `Asumption Agent` launching 32 local Codex CLI workers):
+1. **Special Local Multi-Agent / CLI Workloads** (e.g., launching a local pool of Codex CLI workers):
    - Execute locally in WSL via the unified `~/.local/bin/codex` shim (routed automatically across `~/.codex-accounts/*` with 180s quiet-window stickiness; never touches `~/.codex/`).
    - Respect WSL RAM headroom (keep ≥25% RAM free so Windows host never OOM-freezes).
 2. **Standard GPU / CPU Server Experiments** (training, multi-seed sweeps, ablations, checkpoint evaluation):
-   - Route through **`scheduler`** (`jtl110gpu` 2×3080Ti, `jtl110gpu2` 2×3080Ti, `jtl311linux` 2×2080, `node001–node006` Linux CPU nodes, `local` 4060 fallback). **All Windows nodes (`jtl110cpu*`) are monitoring-only — never dispatch there.**
+   - Route through **`scheduler`** across your configured Linux GPU/CPU nodes (plus local GPU fallback). **All monitoring-only Windows nodes — never dispatch compute jobs there.**
 
 ### B. Pre-Flight Checklist (Mandatory Before Submitting Jobs)
 ```bash
-SCHED_PY="/home/erzhu419/.claude/skills/scheduler/scheduler.py"
 # 1. Check heal inboxes & pending escalations first
-wsl -d Ubuntu-22.04 -- bash -lc '
+wsl -- bash -lc '
   test -s ~/.claude/scheduler/HEAL_NEEDS_CLAUDE.md && cat ~/.claude/scheduler/HEAL_NEEDS_CLAUDE.md
   test -s ~/.claude/scheduler/HEAL_NEEDS_USER.md && cat ~/.claude/scheduler/HEAL_NEEDS_USER.md
   true
 '
 # 2. Run queue invariant doctor (or call MCP `scheduler.doctor(fix=False)`)
-wsl -d Ubuntu-22.04 -- python3 "$SCHED_PY" doctor --json
+wsl -- bash -lc 'python3 "$HOME/.claude/skills/scheduler/scheduler.py" doctor --json'
 # If queued-only safe fixes are reported, apply before submitting:
-wsl -d Ubuntu-22.04 -- python3 "$SCHED_PY" doctor --fix --json
+wsl -- bash -lc 'python3 "$HOME/.claude/skills/scheduler/scheduler.py" doctor --fix --json'
 ```
 
 ### C. MCP Tools vs. CLI Subcommands (Antigravity Hybrid Contract)
-- **Available via `scheduler` MCP** (fresh Antigravity chats after registering in `C:\Users\erzhu\.gemini\config\mcp_config.json`):
-  `submit_task`, `cpu_plan`, `submit_cpu_batch`, `dispatch`, `status`, `doctor`, `show_task`, `cancel_task`, `cancel_tasks`, `history`, `task_log` (and `queue_dump` — **AVOID calling `queue_dump()` unfiltered** because `queue.json` can exceed 250 MB and overflow context!).
+- **Available via `scheduler` MCP** (fresh Antigravity chats after registering in `%USERPROFILE%\.gemini\config\mcp_config.json`):
+  `submit_task`, `cpu_plan`, `submit_cpu_batch`, `dispatch`, `status`, `doctor`, `show_task`, `cancel_task`, `cancel_tasks`, `history`, `task_log` (and `queue_dump` — **AVOID calling `queue_dump()` unfiltered** because `queue.json` can grow huge and overflow context!).
 - **Use WSL `scheduler.py` CLI directly** in older chats OR whenever you need MCP-uncovered capabilities:
   - **Zero-turn completion wakeup**: `wait-for --signature '<glob>' --poll 30 --timeout 14400`
   - **Large sweep bulk submit (20+ jobs under 1 lock)**: `submit-jsonl <specs.jsonl>`
@@ -149,30 +148,29 @@ wsl -d Ubuntu-22.04 -- python3 "$SCHED_PY" doctor --fix --json
   - **Diagnostics & artifact lookup**: `why <tid>`, `results --signature '<glob>'`, `profile-local ...`, `edit <tid> ...`, `priority <tid> high`, `compact` (when `queue.json` grows huge).
 
 ### D. Mandatory Submission Rules & Zero-Turn Wakeup Pattern
-1. **Convert Paths**: Always pass WSL POSIX paths (`/home/erzhu419/mine_code/...`), NEVER Windows UNC paths (`\\wsl.localhost\...`).
+1. **Convert Paths**: Always pass WSL POSIX paths (`/home/<user>/...`), NEVER Windows UNC paths (`\\wsl.localhost\...`).
 2. **Checkpoint & Progress**: Real training runs MUST save full-state checkpoints (`--ckpt-dir` + `--resume-flag`, never bypass with `--allow-no-resume`) and emit `tqdm` or `SCHEDULEURM_PROGRESS` JSON lines; pass `--test-log` / `--test-peak-*` when locally preflighted.
 3. **Auto Result Pullback**: Always set `--result-dir` (and optional `--local-result-dir`) on remote jobs so `scheduler.service` automatically rsyncs final logs/metrics back to local on `status=done`.
 4. **Soft Pin Default**: Use `--preferred-node` unless a true node-local dependency requires `--require-node`. Never `--force cancel` a running resumable task without explicit user confirmation.
 5. **Submit → Dispatch → Zero-Turn `wait-for`**:
    ```bash
    # Launch ONE background run_command (WaitMsBeforeAsync=5000, NotificationTimeoutSeconds=14400) and END TURN:
-   wsl -d Ubuntu-22.04 -- python3 /home/erzhu419/.claude/skills/scheduler/scheduler.py wait-for \
-     --signature '<Project>/<paper_sweep>/*' --poll 30 --timeout 14400
+   wsl -- bash -lc 'python3 ~/.claude/skills/scheduler/scheduler.py wait-for \
+     --signature "<Project>/<paper_sweep>/*" --poll 30 --timeout 14400'
    ```
    When `wait-for` exits `0`, ingest auto-pulled `--result-dir` logs, regenerate Stage 2 plots/tables, replace `<!-- DATA_NEEDED -->` slots, recompile, and run Track B read-only numeric verification!
 
 ### E. Paper Loop ⇄ Code Hub Handback Commands (When Results Require Algorithm Redesign)
 Because `loop_controller.py` stores `workflow/loop_state_code.json` and `workflow/loop_state_paper.json` **independently**, escalating an unsatisfactory supplementary experiment back to `research-relay-workflow` loses zero paper progress:
 ```bash
-LOOP_CLI="/home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/mcp-servers/web-md-relay/loop_controller.py"
 # 1. Pause Paper Loop cleanly (preserves all drafted sections, anchors, and open slots)
-wsl -d Ubuntu-22.04 -- python3 "$LOOP_CLI" record-round "<wsl_project_root>" \
+wsl -- bash -lc 'python3 "$HOME/.aris/relay-dir/loop_controller.py" record-round "<wsl_project_root>" \
   --loop-type paper --verdict strategic_fork --strategic-fork --p0-count 1 \
-  --summary "Supplementary experiment underperformed; escalating back to Code Hub for method/ablation iteration"
+  --summary "Supplementary experiment underperformed; escalating back to Code Hub for method/ablation iteration"'
 # 2. Switch to research-relay-workflow (Code Hub) until new commit passes Codex + GPT-6 Pro (`code_stage_complete`)
 #    (uses workflow/loop_state_code.json + <project>-code-gpt without touching paper state)
 # 3. Once Code Hub signs off, resume Paper Loop seamlessly:
-wsl -d Ubuntu-22.04 -- python3 "$LOOP_CLI" resume "<wsl_project_root>" \
-  --loop-type paper --note "Code Hub signed off new commit <SHA>; ingesting refreshed frozen ledgers into Stage 2/3"
+wsl -- bash -lc 'python3 "$HOME/.aris/relay-dir/loop_controller.py" resume "<wsl_project_root>" \
+  --loop-type paper --note "Code Hub signed off new commit <SHA>; ingesting refreshed frozen ledgers into Stage 2/3"'
 ```
 

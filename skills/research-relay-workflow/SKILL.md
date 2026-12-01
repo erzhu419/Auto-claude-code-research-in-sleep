@@ -25,7 +25,7 @@ Users may invoke this skill at **any point** in an ongoing project or conversati
 Before taking action, Neon inspects (1) the current conversation history, (2) workspace files — including **early origin/thought docs** (`initial thought/`, `markdown/`, `md/`, `*roadmap*`, `*answer*`, `Gemini.md`, `Claude.md`, even if oldest by timestamp, so original first-principles insights are preserved in `workflow/ROADMAP.md`!) — plus recent `git status` & `git log` / experiment logs, and (3) `web_relay_status` existing bindings:
 - **Auto-infer defaults silently**:
   - Stage: `paper` only if the task is manuscript writing/revision; otherwise `code`.
-  - Existing web thread: If `web_relay_status` already has a bound ChatGPT `6 Pro` thread matching this project/conversation (e.g., `hegel`, `KG_op-bmp-review-gpt`, `<project>-code-gpt`), **reuse that alias automatically** rather than creating a stray duplicate (with automatic rollover / cross-profile failover if needed).
+  - Existing web thread: If `web_relay_status` already has a bound ChatGPT `6 Pro` thread matching this project/conversation (e.g., `<project>-code-gpt` or an existing project alias), **reuse that alias automatically** rather than creating a stray duplicate (with automatic rollover / cross-profile failover if needed).
   - Auto-initialize `workflow/ROADMAP.md` and `loop_controller.py configure` silently using smart defaults (`Carbon` + `Neon` + `Codex` + `6 Pro max`, `max_rounds=8`, `remind_after_rounds=4`) distilled from the existing plan/chat — **do NOT pause for a wizard** unless the workspace is completely blank and the user's goal is genuinely unspecified.
 
 ### Step 0B — Auto-Detect Current Entry Phase & Jump Straight Into Step 1
@@ -105,7 +105,7 @@ When Neon dispatches bold implementation, deep exploration, or parallel experime
      ```
      (`TimerCondition="any"` auto-cancels the timer at **ZERO wasted turns** whenever a worker reports early, while capping silent stall detection at **≤ 5 minutes** even across context compactions.)
    - **Watchdog Inspection & Intervention Ladder (on every 5-min wakeup)**:
-     - **T+5m (1st silent tick)**: Do NOT blindly re-sleep just because status says `working`! Run `swarm(action="status")` (or `manage_subagents(action="list")`) + `read_board` + a 1-second health check (`python3 /home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/mcp-servers/web-md-relay/subagent_watchdog.py --stale-min 5 --alerts-only` and/or workspace `git status` + WSL `ps`):
+     - **T+5m (1st silent tick)**: Do NOT blindly re-sleep just because status says `working`! Run `swarm(action="status")` (or `manage_subagents(action="list")`) + `read_board` + a 1-second health check (`python3 ~/.aris/relay-dir/subagent_watchdog.py --stale-min 5 --alerts-only` and/or workspace `git status` + WSL `ps`):
        - If any worker shows `ERROR_OR_429`, `HUNG_TASK`, `stopped`, or `CLAUDE_MODEL_VIOLATION` → **intervene immediately** (kill hung child process, switch model strictly within Gemini via `swarm(action="model")`, nudge on board, or `kill` + respawn cleanly).
        - If genuinely progressing (files/logs/CPU advancing normally) → quietly re-arm the next 5-min `schedule(DurationSeconds=300, TimerCondition="any", ...)`.
      - **T+10m (2nd consecutive silent tick with zero progress)**: Immediately `@mention` the worker demanding live status/blockers AND inspect its running WSL processes & `transcript.jsonl` tail; terminate any runaway/wedged shell command or `kill` + respawn a fresh worker if wedged.
@@ -118,13 +118,13 @@ Distinguish compute topology explicitly before launching any large experiment or
 
 | Experiment Workload | Execution Route | Key Guardrails |
 | :--- | :--- | :--- |
-| **Local Multi-Agent / CLI Sweeps** (special cases like `Asumption Agent` running 32 local Codex CLI workers, or `libsumo` / strictly local-only dependencies) | **Local WSL Execution** (respecting 25% WSL RAM headroom + `~/.codex-accounts/*` 3-account pool & 180s quiet-window stickiness) | Bound concurrency to local RAM/CPU budget; log progress & frozen raw ledgers; never bypass the isolated Codex pool. |
-| **All Standard GPU / CPU Server Experiments** (training, multi-seed ablations, large sweeps, checkpoint evals across `jtl110gpu`, `jtl110gpu2`, `jtl311linux`, `node001–node006`, local 4060) | **`scheduler` (`scheduleurm`)**: use **`scheduler` MCP tools** in fresh conversations (`submit_task`, `cpu_plan`, `submit_cpu_batch`, `dispatch`, `status`, `doctor`, `show_task`, `cancel_task`, `cancel_tasks`, `history`, `task_log`) + **WSL `scheduler.py` CLI** for older chats & MCP-uncovered subcommands (`wait-for`, `submit-jsonl`, `why`, `results`, `profile-local`, `edit`, `priority`, `release-node`) | **1. POSIX paths ONLY**: convert `\\wsl.localhost\Ubuntu-22.04\home\...` -> `/home/...` for `cwd`, `ckpt_dir`, `result_dir`, `local_result_dir`, `wait_for_files`, `test_log`.<br>**2. Pre-flight**: check `~/.claude/scheduler/HEAL_NEEDS_CLAUDE.md`, `HEAL_NEEDS_USER.md`, pending `escalations.jsonl`, and run `doctor` (`doctor --fix` if safe queued-only fixes exist) before write-side submits.<br>**3. Checkpoint + Progress + Pullback**: wire full-state resume (`--ckpt-dir` + `--resume-flag`, never bypass real training with `--allow-no-resume`), ensure `tqdm` or `SCHEDULEURM_PROGRESS` logging, pass `--test-log` / `--test-peak-*` when preflighted, and set `--result-dir` (opt `--local-result-dir`) for automatic rsync pullback.<br>**4. Placement & Safety**: default `--preferred-node` (soft pin) over `--require-node`; NEVER target Windows nodes (`jtl110cpu*` are monitoring-only); NEVER `--force cancel` a running resumable task without explicit user approval; use `cpu_plan` + `submit_cpu_batch` (`item_multiplier`) for Linux CPU sweeps (`node001–node006`) and `submit-jsonl` for 20+ task sweeps under one lock.<br>**5. Huge `queue.json` Guard**: NEVER call unfiltered `queue_dump()` (can exceed 250 MB and blow context); use `status`, `show_task`, `why`, `results`, `task_log`, or `history(signature=...)` instead (run `scheduler.py compact` periodically if `queue.json` grows huge). |
+| **Local Multi-Agent / CLI Sweeps** (e.g., running parallel local Codex CLI workers, or local-only simulator dependencies) | **Local WSL Execution** (respecting 25% WSL RAM headroom + `~/.codex-accounts/*` isolated pool & 180s quiet-window stickiness) | Bound concurrency to local RAM/CPU budget; log progress & frozen raw ledgers; never bypass the isolated Codex pool. |
+| **All Standard GPU / CPU Server Experiments** (training, multi-seed ablations, large sweeps, checkpoint evals on configured remote GPU/CPU clusters) | **`scheduler` (`scheduleurm`, optional if installed)**: use **`scheduler` MCP tools** in fresh conversations (`submit_task`, `cpu_plan`, `submit_cpu_batch`, `dispatch`, `status`, `doctor`, `show_task`, `cancel_task`, `cancel_tasks`, `history`, `task_log`) + **WSL `scheduler.py` CLI** for older chats & MCP-uncovered subcommands (`wait-for`, `submit-jsonl`, `why`, `results`, `profile-local`, `edit`, `priority`, `release-node`); otherwise run locally with bounded concurrency | **1. POSIX paths ONLY**: convert `\\wsl.localhost\<distro>\home\...` -> `/home/...` for `cwd`, `ckpt_dir`, `result_dir`, `local_result_dir`, `wait_for_files`, `test_log`.<br>**2. Pre-flight**: check `~/.claude/scheduler/HEAL_NEEDS_CLAUDE.md`, `HEAL_NEEDS_USER.md`, pending `escalations.jsonl`, and run `doctor` (`doctor --fix` if safe queued-only fixes exist) before write-side submits.<br>**3. Checkpoint + Progress + Pullback**: wire full-state resume (`--ckpt-dir` + `--resume-flag`, never bypass real training with `--allow-no-resume`), ensure `tqdm` or `SCHEDULEURM_PROGRESS` logging, pass `--test-log` / `--test-peak-*` when preflighted, and set `--result-dir` (opt `--local-result-dir`) for automatic rsync pullback.<br>**4. Placement & Safety**: default `--preferred-node` (soft pin) over `--require-node`; NEVER target monitoring-only Windows nodes; NEVER `--force cancel` a running resumable task without explicit user approval; use `cpu_plan` + `submit_cpu_batch` (`item_multiplier`) for Linux CPU sweeps and `submit-jsonl` for 20+ task sweeps under one lock.<br>**5. Huge `queue.json` Guard**: NEVER call unfiltered `queue_dump()` (can exceed 250 MB and blow context); use `status`, `show_task`, `why`, `results`, `task_log`, or `history(signature=...)` instead (run `scheduler.py compact` periodically if `queue.json` grows huge). |
 
 **Zero-Turn-Burn Background Wait for `scheduler` Batches**:
 Right after submitting a batch (`submit_task` / `submit_cpu_batch` / `submit-jsonl`) + calling `dispatch`, launch **ONE** background `run_command` (`WaitMsBeforeAsync=5000`, `NotificationTimeoutSeconds=14400`) and **END THE TURN (call no more tools)**:
 ```bash
-wsl -d Ubuntu-22.04 -- python3 /home/erzhu419/.claude/skills/scheduler/scheduler.py wait-for --signature '<batch_glob>' --poll 30 --timeout 14400
+wsl -- bash -lc 'python3 ~/.claude/skills/scheduler/scheduler.py wait-for --signature "<batch_glob>" --poll 30 --timeout 14400'
 ```
 Antigravity sleeps at **ZERO LLM turns** and wakes automatically when all tasks finish (`exit 0` = all terminal, `1` = timeout, `2` = no match), verifies auto-pulled `--result-dir` artifacts, and continues straight to Decision 2A (Review Router)!
 
@@ -136,7 +136,7 @@ A research campaign is a self-propelled **`while should_continue:` loop**, NOT a
 - **Auto-Commit & Auto-Push Authorized by Default**: The user has explicitly pre-authorized automatic `git commit` & `git push` before web review handoffs (`auto_push: true`). Stage ONLY scoped changes for the active project (NEVER commit secrets, giant binary dumps, or frozen unrelated directories such as Paper 1). If the parent repo's current branch holds unrelated or frozen uncommitted changes, create/use a dedicated branch in the same repo (e.g., `paper2/<subproject>` or `auto/<project>`), `git add` ONLY the active subproject paths, `commit`, and `push -u origin <branch>` — never skip pushing just because unrelated parent-repo files are dirty.
 - **Zero-Turn-Burn Wait for ChatGPT `6 Pro` / Gemini Web (CRITICAL)**: Always use `timeout_sec=2400` (40 min, relay default) on `web_relay_send` / `relay_cli.py send`, and NEVER spin `web_relay_poll(wait_seconds=20)` 60+ times in a loop during a 20–35+ min Pro run (wastes context/turns and risks turn-limit stops!). Right after `web_relay_send` returns `job_id`, launch **ONE** background `run_command` (`WaitMsBeforeAsync=5000`, `NotificationTimeoutSeconds=2450`) and **END THE TURN (call no more tools)**:
   ```bash
-  wsl -d Ubuntu-22.04 -- python3 /home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/mcp-servers/web-md-relay/relay_cli.py poll <job_id> --wait --exit-on-human
+  wsl -- bash -lc 'python3 "$HOME/.aris/relay-dir/relay_cli.py" poll <job_id> --wait --exit-on-human'
   ```
   Antigravity sleeps at **ZERO LLM turns** and automatically wakes Neon when `done` (exit 0) or `waiting_human` (exit 2)!
 - **Anti-Polite-Stop Rule (Keep Self-Propelled!)**: After `loop_controller.py record-round` returns `should_continue == true` (and NO genuine pause gate triggered: `strategic_fork`, `ping_pong`, `remind_after_rounds > 4`, `all_profiles_downgraded`, `waiting_human`, or `pause_before_large_experiment`), **NEVER stop to politely summarize and ask "Should I continue to the next round?"** Immediately call `next-round` and launch the next step's Carbon `/swarm` worker, Codex surgical fix, or Web `6 Pro` review in the SAME turn so execution never stalls!
@@ -144,37 +144,36 @@ A research campaign is a self-propelled **`while should_continue:` loop**, NOT a
 
 ## 4. Legacy / Existing Conversation CLI Compatibility
 
-When running in an older conversation without `web-md-relay` / `codex` MCP tools loaded, use the 100%-equivalent WSL CLI tools via `run_command`:
+When running in an older conversation without `web-md-relay` / `codex` MCP tools loaded, use the 100%-equivalent WSL CLI tools via `run_command` (the installer links `$HOME/.aris/relay-dir` to `<repo>/mcp-servers/web-md-relay`):
 ```bash
-RELAY_DIR="/home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/mcp-servers/web-md-relay"
+RELAY_DIR="$HOME/.aris/relay-dir"
 # Create & auto-bind standardized project+task thread with max effort (opens in same Chrome window):
-wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/relay_cli.py" new-thread --site chatgpt --project "<workspace>" --task-type code --model "6 Pro" --effort max
-wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/relay_cli.py" new-thread --site gemini  --project "<workspace>" --task-type paper --model "Neon"  --effort max
+python3 "$RELAY_DIR/relay_cli.py" new-thread --site chatgpt --project "<workspace>" --task-type code --model "6 Pro" --effort max
+python3 "$RELAY_DIR/relay_cli.py" new-thread --site gemini  --project "<workspace>" --task-type paper --model "Neon"  --effort max
 # Send / Read / Rollover (auto-downloads & auto-extracts .zip attachments; default timeout 2400s = 40 min):
-wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/relay_cli.py" send -a <alias> -f <in.md> -p "<prompt>" -o <out.md> --download-attachments --attachments-dir <att_dir> --timeout-sec 2400 --wait
-wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/relay_cli.py" read-last -a <alias> -o <out.md> --download-attachments --attachments-dir <att_dir>
-wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/relay_cli.py" rollover <alias> --expected-model "6 Pro"
+python3 "$RELAY_DIR/relay_cli.py" send -a <alias> -f <in.md> -p "<prompt>" -o <out.md> --download-attachments --attachments-dir <att_dir> --timeout-sec 2400 --wait
+python3 "$RELAY_DIR/relay_cli.py" read-last -a <alias> -o <out.md> --download-attachments --attachments-dir <att_dir>
+python3 "$RELAY_DIR/relay_cli.py" rollover <alias> --expected-model "6 Pro"
 # Local Codex (read-only audit OR Neon-authorized surgical workspace-write fix; auto-routed across ~/.codex-accounts/*):
-wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/loop_controller.py" run-codex "<wsl_project_root>" --prompt-file <prompt.md> -o <codex_out.md>
-wsl -d Ubuntu-22.04 -- codex exec -C "<wsl_project_root>" --sandbox workspace-write --model gpt-6.2-sol -c 'model_reasoning_effort="xhigh"' - < <surgical_fix_prompt.md>
-# Inspect 3-account quota / voucher status & 7-day MILP plan anytime:
-wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/codex_account_router.py" status
-wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/codex_account_router.py" plan --daily-load 1.0 --days 7
-# Remote cluster scheduler (100% equivalent when `scheduler` MCP is unavailable, plus MCP-uncovered subcommands):
-SCHED_PY="/home/erzhu419/.claude/skills/scheduler/scheduler.py"
-wsl -d Ubuntu-22.04 -- python3 "$SCHED_PY" doctor --json
-wsl -d Ubuntu-22.04 -- python3 "$SCHED_PY" status
-wsl -d Ubuntu-22.04 -- python3 "$SCHED_PY" submit --description "..." --cwd "/home/..." --signature "Proj/exp" --cmd "..." --ckpt-dir "/home/..." --resume-flag "--resume_from" --result-dir "/home/..."
-wsl -d Ubuntu-22.04 -- python3 "$SCHED_PY" submit-cpu-batch --items 100 --item-multiplier 1 --nodes node001,node002,node003,node004,node005,node006 --cmd-template "..." --cwd "/home/..." --signature "Proj/eval/{node}" --description "..."
-wsl -d Ubuntu-22.04 -- python3 "$SCHED_PY" dispatch
-wsl -d Ubuntu-22.04 -- python3 "$SCHED_PY" wait-for --signature "Proj/*" --poll 30 --timeout 14400
-wsl -d Ubuntu-22.04 -- python3 "$SCHED_PY" why <task_id>
-wsl -d Ubuntu-22.04 -- python3 "$SCHED_PY" results --signature "Proj/*"
+python3 "$RELAY_DIR/loop_controller.py" run-codex "<wsl_project_root>" --prompt-file <prompt.md> -o <codex_out.md>
+codex exec -C "<wsl_project_root>" --sandbox workspace-write --model gpt-6.2-sol -c 'model_reasoning_effort="xhigh"' - < <surgical_fix_prompt.md>
+# Inspect multi-account quota / voucher status, smooth manual pin/unpin, & 7-day MILP plan anytime:
+python3 "$RELAY_DIR/codex_account_router.py" status
+python3 "$RELAY_DIR/codex_account_router.py" pin <alias_or_email>    # smooth next-gap gear-shift
+python3 "$RELAY_DIR/codex_account_router.py" unpin                   # restore automatic optimizer
+python3 "$RELAY_DIR/codex_account_router.py" plan --daily-load 1.0 --days 7
+# Optional remote cluster scheduler (when `scheduler` skill is installed):
+SCHED_PY="$HOME/.claude/skills/scheduler/scheduler.py"
+python3 "$SCHED_PY" doctor --json
+python3 "$SCHED_PY" status
+python3 "$SCHED_PY" submit --description "..." --cwd "/home/..." --signature "Proj/exp" --cmd "..." --ckpt-dir "/home/..." --resume-flag "--resume_from" --result-dir "/home/..."
+python3 "$SCHED_PY" dispatch
+python3 "$SCHED_PY" wait-for --signature "Proj/*" --poll 30 --timeout 14400
 ```
 
 ## 5. Smart-Default Auto-Configuration (Zero Questionnaire Unless Greenfield)
 
-Each project maintains independent states (`workflow/loop_state_code.json` and `workflow/loop_state_paper.json`) and distinct web aliases (reusing an existing matching bound alias such as `hegel` or `KG_op-bmp-review-gpt` when present, else `<project>-code-gpt` / `<project>-paper-gemini`).
+Each project maintains independent states (`workflow/loop_state_code.json` and `workflow/loop_state_paper.json`) and distinct web aliases (reusing an existing matching bound alias when present, else `<project>-code-gpt` / `<project>-paper-gemini`).
 - **Default Behavior (Foolproof)**: Do **NOT** ask a 4-question setup wizard! Automatically infer stage (`code` vs `paper`), reuse existing bound web thread if available, populate `workflow/ROADMAP.md` from the active plan/conversation, and persist smart defaults silently via `loop_controller.py configure`:
   - Neon Coordinator + Carbon `/swarm` workers + Codex (`gpt-6.2-sol`/`astra`, `read-only` audit & Neon-scoped `workspace-write` surgical fixes) + ChatGPT Web `6 Pro` max (or Gemini Web `Neon` max for Paper Loop);
   - `max_rounds=8`, `remind_after_rounds=4`, Dual-Model Convergence Gate (`P0=0`, `P1=0`, no new required direction, `disagreement=aligned`, `goal_achieved=True`, valid `commit_sha`, `tests_verified=True`, SHA256-verified evidence).
@@ -182,8 +181,8 @@ Each project maintains independent states (`workflow/loop_state_code.json` and `
 
 Persist silently with `loop_controller.py configure`:
 ```bash
-LOOP_CLI="/home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/mcp-servers/web-md-relay/loop_controller.py"
-wsl -d Ubuntu-22.04 -- python3 "$LOOP_CLI" configure "<current_workspace_path>" \
+LOOP_CLI="$HOME/.aris/relay-dir/loop_controller.py"
+python3 "$LOOP_CLI" configure "<current_workspace_path>" \
   --loop-type <code|paper> \
   --code-model Carbon --analysis-model Neon \
   --codex-model gpt-6.2-sol --codex-effort ultra \
@@ -227,7 +226,8 @@ wsl -d Ubuntu-22.04 -- python3 "$LOOP_CLI" configure "<current_workspace_path>" 
 
 ## 7. Unified 3-Account Codex Pool & 5-Day 0%-Free Auto-Redeem
 
-- **Zero-Interference Isolated Pool**: All non-Desktop-App, non-Web WSL Codex calls (both `read-only` audits and surgical `workspace-write` fixes) route transparently through `~/.codex-accounts/<alias>/` via the unified `~/.local/bin/codex` shim + `codex_wsl_bridge.py` (never touches `~/.codex/` or Windows Desktop `C:\Users\erzhu\.codex/`). Strictly fail-closed unless `CODEX_ROUTER_DISABLED=1`.
+- **Zero-Interference Isolated Pool**: All non-Desktop-App, non-Web WSL Codex calls (both `read-only` audits and surgical `workspace-write` fixes) route transparently through `~/.codex-accounts/<alias>/` via the unified `~/.local/bin/codex` shim + `codex_wsl_bridge.py` (never touches `~/.codex/` or Windows Desktop `%USERPROFILE%\.codex\`). Strictly fail-closed unless `CODEX_ROUTER_DISABLED=1`.
+- **Smooth Manual Gear-Shift (`pin` / `unpin`)**: Users can pin global routing to any account via `codex_account_router.py pin <alias_or_email>` (default `mode=priority, transition=next-gap`: never kills in-flight tasks or breaks `resume` threads, shifts cleanly at each service gap, protects paid Credits) and restore auto-optimization via `unpin`.
 - **Task Continuity & Quiet-Window Account Switching**: Running tasks and `resume`/`fork`/`codex-reply` threads stay strictly pinned (`threadId -> alias`) and never switch mid-task. Additionally, **Quiet-Window Stickiness** (`CODEX_ROUTER_QUIET_SWITCH_SEC=180`s) prevents rotating away from the currently active account mid-burst (e.g., between two consecutive benchmark questions or right after an in-place voucher reset while Codex CLI tasks are still actively firing); account rotation happens cleanly only during a genuine quiet gap (`0` live Codex CLI reservations AND `>= 3 min` idle — e.g., during Web `6 Pro` review), unless the active account is truly exhausted with no available auto-redeem and must fail over to avoid paid Credits.
 - **Two-Stage Voucher Policy (Manual Primary + Guarded Auto-Redeem Safety Net)** backed by fsynced `consume_tx.json`, 6h per-account cooldown, in-lock full-pool fresh re-probe, and bound `auth_epoch`:
   - **Trigger A (`ALL_ACCOUNTS_EXHAUSTED_BACKUP`)**: All accounts hit `0%` free quota AND earliest dual-window recovery across all accounts is `>= 24h` (candidate reset `>= 36h`) AND demand `>= 0.25w` AND candidate `>= 97%` used (or `ordinaryUsageAllowed=false` with `>= 50%`) with known-expiry available voucher.

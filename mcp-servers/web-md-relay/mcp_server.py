@@ -57,7 +57,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "web_relay_bind_tab",
         "description": (
-            "Bind a friendly project alias (e.g. 'hegel-gpt6', 'thesis-gemini') to an open "
+            "Bind a friendly project alias (e.g. 'myproj-gpt6', 'thesis-gemini') to an open "
             "ChatGPT/Gemini tab or conversation URL so future sends reuse that exact thread "
             "(keeping the user's chosen model and thinking intensity)."
         ),
@@ -274,7 +274,7 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "alias": {"type": "string", "description": "Bound project thread alias to roll over (e.g. 'hegel')."},
+                "alias": {"type": "string", "description": "Bound project thread alias to roll over (e.g. 'myproj-code-gpt')."},
                 "expected_model": {"type": "string", "description": "Optional expected model label (e.g. '6 Pro'); defaults to the previous thread's recorded model_label."},
                 "open_url": {"type": "string", "description": "Optional explicit new-chat URL; defaults to the same ChatGPT Project /project URL (or https://chatgpt.com/ when switch_profile=true)."},
                 "site": {"type": "string", "enum": ["chatgpt", "gemini"]},

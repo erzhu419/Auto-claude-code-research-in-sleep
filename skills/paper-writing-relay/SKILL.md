@@ -61,19 +61,19 @@ Only if **target venue/tier** or **style/format anchors** cannot be inferred fro
 ### Step 0C — Configure `loop_controller.py` Silently for Paper Loop
 Persist loop configuration without blocking on wizards:
 ```bash
-LOOP_CLI="/home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/mcp-servers/web-md-relay/loop_controller.py"
-wsl -d Ubuntu-22.04 -- python3 "$LOOP_CLI" configure "<wsl_project_root>" \
+# Assumes ~/.aris/relay-dir -> <repo>/mcp-servers/web-md-relay (auto-created by relay-kit/install_windows.ps1)
+wsl -- bash -lc 'python3 "$HOME/.aris/relay-dir/loop_controller.py" configure "<wsl_project_root>" \
   --loop-type paper \
   --venue-tier <tier_s|tier_a|standard|thesis_cn> \
   --manuscript-format <latex|docx|markdown> \
-  --target-venue "<e.g. Operations Research | JMLR | NeurIPS | IEEE TR-C | 中南大学博士学位论文>" \
+  --target-venue "<e.g. Operations Research | JMLR | NeurIPS | IEEE TR-C | 中文博士/硕士学位论文>" \
   --analysis-model Neon --analysis-effort xhigh \
   --web-alias "<project>-paper-gemini" --web-model Neon --web-effort max \
   [--expert-anchor "<top_exemplar_1>" ...] \
   [--offline-anchor "<strong_related_paper_1>" ...] \
   [--anchor "<house_style_or_advisor_chapter>" ...] \
   [--enable-kill-argument] [--no-truth-audit] \
-  --max-rounds 16 --remind-after-rounds 4
+  --max-rounds 16 --remind-after-rounds 4'
 ```
 > **Note**: In `paper` loop, `steps.codex_audit.enabled` stays `False` (Codex prose review is strictly disabled), while `steps.truth_audit` controls read-only local numeric/citation/repro verification.
 
@@ -92,14 +92,14 @@ NEVER apply one rigid bar to every manuscript. Calibrate rigor, page/chapter bud
 
 ### Mandatory Anchor Set: **1–2 Experts + 4–8 Strong Offline Data** (Minimum ≥5 Papers, Quality Over Quantity)
 Before writing OR doing a major structural audit of ANY paper or thesis, build a **distribution anchor set of at least 5 high-signal papers** (`references/venue-tiers-and-formats.md` §3):
-1. **1–2 `Expert` Anchors** (`--expert-anchor`): Top published exemplars in the exact target venue/sub-field (or top group/university dissertations like `马金洺.pdf`, `刘鹏杰`). Defines the gold-standard backbone, cadence, and visual polish.
+1. **1–2 `Expert` Anchors** (`--expert-anchor`): Top published exemplars in the exact target venue/sub-field (or top research-group/university dissertations like `exemplar_thesis_1.pdf`, `exemplar_thesis_2.pdf`). Defines the gold-standard backbone, cadence, and visual polish.
 2. **4–8 `Offline Data` Anchors** (`--offline-anchor`, **宁缺毋滥 — never pad with weak papers**) — **MANDATORY Dual-Source + Fine-Grained Sub-Category Discovery (BOTH sources MUST run; having local/GPT-6 Pro papers NEVER exempts Neon from running fresh full-web search!)**:
    - **Source 1 (Project & GPT-6 Pro / Gemini History Mining)**: Harvest existing `reference/` / `reference thesis/` / group papers AND mine all core strongly-related papers cited/compared in prior ChatGPT `6 Pro` / Gemini diagnosis docs & chat logs (`workflow/03_diagnosis/`, `markdown/`, `ROADMAP.md`).
    - **Source 2 (Neon Fine-Grained Sub-Category Latest Web Search — ALWAYS REQUIRED)**:
-     1. **First decompose into 3–4 concrete sub-categories (细分小类)** that pinpoint THIS project's exact mechanisms — **NEVER stop at one broad umbrella category** (e.g., do NOT just search "RSI" or "RL"; for Hegel Machine decompose into: (i) tree-search / archive-tree RSI, (ii) hierarchical skill/cognitive tree → DAG self-evolution, (iii) executable world-model falsification & counterexample withdrawal, (iv) test-time memory utility problem / selective gating).
+     1. **First decompose into 3–4 concrete sub-categories (细分小类)** that pinpoint THIS project's exact mechanisms — **NEVER stop at one broad umbrella category** (e.g., do NOT just search "RSI" or "RL"; decompose into concrete technical sub-topics such as: (i) archive/tree-search self-improvement, (ii) hierarchical skill/cognitive graph evolution, (iii) executable world-model falsification & counterexample withdrawal, (iv) test-time memory utility & selective gating).
      2. **Search latest 2025–2026 papers for EVERY ONE of those 3–4 sub-categories** across arXiv / ICLR / NeurIPS / ICML / OR / JMLR / DBLP / Semantic Scholar (`search_web`) so fresh direct competitors missed in earlier chats are guaranteed to surface.
    - **Merge & Curate (`宁缺毋滥`)**: Deduplicate the union of Source 1 + Source 2, rank by topical proximity and venue authority, download real PDFs/LaTeX into `paper/anchors/`, and lock the strongest `1–2 Expert + 4–8 Offline Data`.
-3. **Optional Overlays (`--anchor`)**: Personal **House-Style Anchor** (prior accepted paper like `RE-SAC/paper/paper.tex`) and **Advisor-Approved Anchor** (once the advisor marks up Chapter 1, promote it to highest-priority style & granularity anchor).
+3. **Optional Overlays (`--anchor`)**: Personal **House-Style Anchor** (prior accepted paper like `prior_paper/paper.tex`) and **Advisor-Approved Anchor** (once the advisor marks up Chapter 1, promote it to highest-priority style & granularity anchor).
 
 **Three Distribution Laws (Extract into `paper/DISTRIBUTION_PROFILE.md`)**:
 - **In-Distribution Backbone (分布一致，允许框架内创新)**: You do NOT need to copy an Expert rigidly; innovate freely in method and story *inside* the target community's structural and stylistic distribution.
@@ -141,13 +141,13 @@ Before writing substantial prose (or before editing an existing draft/thesis):
 When `PAPER_PLAN.md` (`<!-- DATA_NEEDED: GAP_ID -->`), a 3-referee simulation, or a Kill-Argument audit legitimately requires new paper-scale ablations, multi-seed confirmations, or scaling curves:
 1. **Confirm Only When Needed**: If the supplementary sweep is large or expands scope (and not already pre-authorized), briefly confirm the exact experiment grid & cost with the user (`1–2` lines); never stall for small already-approved runs.
 2. **Route by Compute Topology** (full protocol in `references/audit-and-figure-protocols.md` §4):
-   - **Local Multi-Agent / CLI Special Cases** (e.g., `Asumption Agent` running 32 local Codex CLI workers via `~/.codex-accounts/*` + quiet-window stickiness, or `libsumo` local-only envs): run locally with bounded concurrency, writing frozen raw ledgers.
-   - **All Standard Large-Scale GPU / CPU Server Experiments** (training, multi-seed runs, ablations, checkpoint evals across `jtl110gpu` / `jtl110gpu2` / `jtl311linux` / `node001–node006`): dispatch via **`scheduler` MCP** (`submit_task`, `cpu_plan`, `submit_cpu_batch`, `dispatch`, `status`, `doctor`, `task_log`) + **WSL `scheduler.py` CLI** (`submit-jsonl`, `profile-local`, `why`, `results`, `wait-for`).
-     - Always pass **WSL POSIX paths** (`/home/erzhu419/...`), run pre-flight `doctor` / heal-inbox check, wire `--ckpt-dir` + `--resume-flag` + `tqdm`/`SCHEDULEURM_PROGRESS` + `--result-dir` (auto rsync pullback), prefer `--preferred-node` over `--require-node`, NEVER target Windows nodes (`jtl110cpu*`), and NEVER call unfiltered `queue_dump()` (267MB `queue.json` risk).
+   - **Local Multi-Agent / CLI Special Cases** (e.g., running local Codex CLI worker pools via `~/.codex-accounts/*` + quiet-window stickiness, or local-only simulators): run locally with bounded concurrency, writing frozen raw ledgers.
+   - **All Standard Large-Scale GPU / CPU Server Experiments** (training, multi-seed runs, ablations, checkpoint evals across your configured Linux GPU/CPU cluster): dispatch via **`scheduler` MCP** (`submit_task`, `cpu_plan`, `submit_cpu_batch`, `dispatch`, `status`, `doctor`, `task_log`) + **WSL `scheduler.py` CLI** (`submit-jsonl`, `profile-local`, `why`, `results`, `wait-for`) if configured.
+     - Always pass **WSL POSIX paths** (`/home/<user>/...`), run pre-flight `doctor` / heal-inbox check, wire `--ckpt-dir` + `--resume-flag` + `tqdm`/`SCHEDULEURM_PROGRESS` + `--result-dir` (auto rsync pullback), prefer `--preferred-node` over `--require-node`, NEVER target monitoring-only Windows nodes, and NEVER call unfiltered `queue_dump()` (large `queue.json` risk).
 3. **Zero-Turn Background Wait & Automatic Paper Flowback**:
    - After `submit` + `dispatch`, launch **ONE** background `run_command` (`WaitMsBeforeAsync=5000`, `NotificationTimeoutSeconds=14400`) and END THE TURN:
      ```bash
-     wsl -d Ubuntu-22.04 -- python3 /home/erzhu419/.claude/skills/scheduler/scheduler.py wait-for --signature '<batch_glob>' --poll 30 --timeout 14400
+     wsl -- bash -lc 'python3 ~/.claude/skills/scheduler/scheduler.py wait-for --signature "<batch_glob>" --poll 30 --timeout 14400'
      ```
    - While remote jobs run (if user requests parallel progress), Neon may continue drafting method/related-work sections using `<!-- DATA_NEEDED -->` slots.
    - Once `wait-for` wakes Neon (`exit 0`), verify auto-pulled `--result-dir` raw logs, re-run Stage 2 figure/table scripts directly on raw outputs, replace `<!-- DATA_NEEDED -->` placeholders, recompile (Stage 4), and trigger Track B Codex read-only numeric audit!
@@ -179,7 +179,7 @@ Real publication-grade papers and dissertations routinely take **6–14+ revisio
 - **NEVER** create a fixed-round `update_steps` todo list during the active polish loop; use `update_focus` to display the live round and active review/edit step.
 - Open each review round via:
 ```bash
-wsl -d Ubuntu-22.04 -- python3 "$LOOP_CLI" next-round "<wsl_project_root>" --loop-type paper --slug "<slug>"
+wsl -- bash -lc 'python3 "$HOME/.aris/relay-dir/loop_controller.py" next-round "<wsl_project_root>" --loop-type paper --slug "<slug>"'
 ```
 Execute the two tracks according to the round's dominant risk and venue tier (do NOT blindly run heavy checks on tiny typo edits):
 
@@ -193,7 +193,7 @@ Execute the two tracks according to the round's dominant risk and venue tier (do
   4. **Rendered PDF Page-by-Page Visual Scan** (mandatory on final compiled PDF): Inspect actual rendered pages for broken layouts, tiny figure text, excessive box whitespace, missing CJK glyphs, English leftovers in Chinese figures, and orphan headers.
 - **Zero-Turn-Burn Wait**: Always use `timeout_sec=2400` (40 min, relay default) on `web_relay_send` / `relay_cli.py send`. After `web_relay_send` returns `job_id`, launch ONE background `run_command` (`WaitMsBeforeAsync=5000`, `NotificationTimeoutSeconds=2450`) and END THE TURN:
   ```bash
-  wsl -d Ubuntu-22.04 -- python3 /home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/mcp-servers/web-md-relay/relay_cli.py poll <job_id> --wait --exit-on-human
+  wsl -- bash -lc 'python3 "$HOME/.aris/relay-dir/relay_cli.py" poll <job_id> --wait --exit-on-human'
   ```
   Save full reply (`03_web_review.md`) and auto-download/extract all attachments.
 
@@ -215,12 +215,12 @@ Run on first complete draft, after major numerical/structural changes, and manda
 2. **Apply Cohesive Edits (Neon Direct)**: Fix all accepted items while explicitly running the **Anti-拧巴 & Cross-Section Ripple Check** (`references/writing-craft-and-de-ai.md`). For `REPLACE` / `REMOVE` citation verdicts that change substantive claims, confirm with the user if ambiguous.
 3. **Record Round & Check Convergence**:
    ```bash
-   wsl -d Ubuntu-22.04 -- python3 "$LOOP_CLI" record-round "<wsl_project_root>" \
+   wsl -- bash -lc 'python3 "$HOME/.aris/relay-dir/loop_controller.py" record-round "<wsl_project_root>" \
      --loop-type paper --verdict <verdict> --p0-count <N> --p1-count <M> \
-     [--resolved-id <id> ...] [--open-issues-json '<json>'] \
+     [--resolved-id <id> ...] [--open-issues-json "<json>"] \
      --disagreement <aligned|minor|ping_pong> [--goal-achieved | --not-goal-achieved] \
      [--tier1-verdict <truth_verdict>] [--tier2-verdict <web_verdict>] \
-     [--summary "<concise round closure>"]
+     [--summary "<concise round closure>"]'
    ```
 4. **True `while`-Loop Termination & Anti-Polite-Stop Rule**:
    - **ONLY TWO Valid Stop Conditions**:

@@ -47,3 +47,9 @@ patent/
 
 # ARIS runtime state (per-project traces, caches, installed-skills manifest)
 .aris/
+
+# Web MD Relay & multi-account local secrets / share bundles (NEVER commit!)
+local_config.json
+mcp-servers/web-md-relay/chrome-extension/local_config.json
+.codex-accounts/
+dist/

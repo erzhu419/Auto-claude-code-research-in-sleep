@@ -1,13 +1,30 @@
 param(
-    [string]$WslDistro = "Ubuntu-22.04",
-    [string]$RepoWslPath = "/home/erzhu419/mine_code/Auto-claude-code-research-in-sleep",
+    [string]$WslDistro = "",
+    [string]$RepoWslPath = "",
     [string]$InstallDir = "$env:USERPROFILE\.aris\web-md-relay\chrome-extension",
     [int]$Port = 18765
 )
 
 $ErrorActionPreference = "Stop"
 
+# Auto-detect WSL distro & repo POSIX path when launched from \\wsl.localhost\<distro>\...
+if (-not $WslDistro -or -not $RepoWslPath) {
+    $scriptPath = $PSScriptRoot
+    if ($scriptPath -match '^\\\\wsl(?:\.localhost|\$)\\([^\\]+)\\(.+?)\\mcp-servers\\web-md-relay$') {
+        if (-not $WslDistro) { $WslDistro = $Matches[1] }
+        if (-not $RepoWslPath) { $RepoWslPath = "/" + ($Matches[2] -replace '\\', '/') }
+    }
+}
+if (-not $WslDistro) {
+    $WslDistro = "Ubuntu-22.04"
+}
+if (-not $RepoWslPath) {
+    $RepoWslPath = (wsl -d $WslDistro -- bash -lc 'printf "%s" "$HOME/Auto-claude-code-research-in-sleep"').Trim()
+}
+
 Write-Host "[1/3] Starting/verifying WSL relay daemon and generating local token..."
+Write-Host "      WSL Distro : $WslDistro"
+Write-Host "      Repo (WSL) : $RepoWslPath"
 $token = (wsl -d $WslDistro -- python3 -c "
 import sys
 sys.path.insert(0, '$RepoWslPath/mcp-servers/web-md-relay')
@@ -22,9 +39,9 @@ if (-not $token) {
 }
 
 Write-Host "[2/3] Syncing Chrome extension bundle to local Windows NTFS folder..."
-$srcDir = "\\wsl.localhost\$WslDistro$($RepoWslPath.Replace('/', '\'))\mcp-servers\web-md-relay\chrome-extension"
+$srcDir = Join-Path $PSScriptRoot "chrome-extension"
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-Get-ChildItem -Path $srcDir -File | ForEach-Object {
+Get-ChildItem -Path $srcDir -File | Where-Object { $_.Name -ne "local_config.json" } | ForEach-Object {
     Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $InstallDir $_.Name) -Force
 }
 

@@ -3,7 +3,7 @@
 
 Fully hardened zero-interference design (all R1-01..R1-18 invariants enforced):
   - Isolated CODEX_HOME profiles under ~/.codex-accounts/<alias>/.
-  - NEVER writes to ~/.codex/ or C:\\Users\\erzhu\\.codex/.
+  - NEVER writes to ~/.codex/ or %USERPROFILE%\\.codex\\.
   - Strict lock hierarchy using stable dedicated lock files (fcntl.flock):
       pool.lock -> cache.lock -> threads.lock
   - Single-source-of-truth durable transaction journal (`consume_tx.json`):
@@ -3564,7 +3564,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_pick.add_argument("--json", action="store_true", dest="as_json")
 
     p_pin = sub.add_parser("pin", help="Force-pin global Codex routing to a specific account alias or email (or inspect current pin)")
-    p_pin.add_argument("alias", nargs="?", default=None, help="Account alias or email (e.g. erzhu419-gmail or erzhu419@gmail.com). Omit to inspect current pin.")
+    p_pin.add_argument("alias", nargs="?", default=None, help="Account alias or email (e.g. acct-a or alice@example.com). Omit to inspect current pin.")
     p_pin.add_argument("--mode", choices=["priority", "strict"], default="priority", help="priority: force while Tier-1 free, safely spill over instead of burning paid credits; strict: never spill to another account (fail-closed if no Tier-1 free)")
     p_pin.add_argument("--transition", choices=["next-gap", "quiet-window"], default="next-gap", help="next-gap (default): smooth per-service gear-shift on each next fresh call (never kills running jobs or breaks resume threads); quiet-window: wait for pool-wide idle gap before shifting waves")
     p_pin.add_argument("--until-redeem", action="store_true", help="Automatically unpin once a voucher redemption is CONFIRMED on the pinned account")

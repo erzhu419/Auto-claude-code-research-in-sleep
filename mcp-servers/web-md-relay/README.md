@@ -10,7 +10,7 @@ Non-intrusive, background-tab Markdown relay between local coding agents (**Anti
   - Never touches your system clipboard (`Ctrl+C`/`Ctrl+V`).
   - Never opens OS file-picker popups (uses background DOM `DataTransfer`).
   - Pins bound tabs with `autoDiscardable: false` and drives polling from the MV3 Service Worker so Chrome background-tab throttling never stalls a 20–40 minute Pro run.
-- **Keep your exact web model & thinking intensity**: open a ChatGPT Pro or Gemini Carbon/Neon tab, pick your model/effort once in Chrome, bind an alias (e.g. `hegel-gpt6`, `thesis-gemini`), and every subsequent round stays in that exact conversation thread.
+- **Keep your exact web model & thinking intensity**: open a ChatGPT Pro or Gemini Carbon/Neon tab, pick your model/effort once in Chrome, bind an alias (e.g. `myproj-gpt6`, `thesis-gemini`), and every subsequent round stays in that exact conversation thread.
 - **Fail-closed on auth & verification**: if a tab logs out or triggers a human verification gate, the relay pauses with `state: "waiting_human"`, sends a Chrome notification, and waits for you to resolve it manually — it never attempts to bypass checks.
 
 ## Architecture (Windows Chrome + WSL2 Codebase)
@@ -37,7 +37,7 @@ Pure Python standard library (zero pip dependencies). Token stored at `~/.aris/w
 Run in PowerShell:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File "\\wsl.localhost\Ubuntu-22.04\home\erzhu419\mine_code\Auto-claude-code-research-in-sleep\mcp-servers\web-md-relay\install_windows_ext.ps1"
+powershell -ExecutionPolicy Bypass -File "\\wsl.localhost\Ubuntu-22.04\home\<YOUR_WSL_USER>\<REPO_PATH>\mcp-servers\web-md-relay\install_windows_ext.ps1"
 ```
 
 Then in Chrome:
@@ -57,7 +57,7 @@ Then in Chrome:
       "args": [
         "-d", "Ubuntu-22.04", "--",
         "python3",
-        "/home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/mcp-servers/web-md-relay/mcp_server.py"
+        "/home/<YOUR_WSL_USER>/<REPO_PATH>/mcp-servers/web-md-relay/mcp_server.py"
       ]
     }
   }
@@ -67,14 +67,14 @@ Then in Chrome:
 **Codex CLI (WSL2)**:
 
 ```bash
-codex mcp add web-md-relay -- python3 /home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/mcp-servers/web-md-relay/mcp_server.py
+codex mcp add web-md-relay -- python3 /home/<YOUR_WSL_USER>/<REPO_PATH>/mcp-servers/web-md-relay/mcp_server.py
 ```
 
 ## Usage
 
 ### Bind a project tab (recommended)
 1. Open your project's ChatGPT Pro or Gemini thread in Chrome and pick the desired model/intensity.
-2. Click the **ARIS Web MD Relay** extension icon → enter an alias (e.g. `hegel-gpt6`) → click **绑定**.
+2. Click the **ARIS Web MD Relay** extension icon → enter an alias (e.g. `myproj-gpt6`) → click **绑定**.
 3. Optional: click **测试提取当前页最新 Markdown 回复** to verify extraction immediately without sending anything.
 
 ### MCP tools (shared by Antigravity & Codex)
@@ -90,10 +90,10 @@ codex mcp add web-md-relay -- python3 /home/erzhu419/mine_code/Auto-claude-code-
 
 ```bash
 python3 mcp-servers/web-md-relay/relay_cli.py send \
-  --alias hegel-gpt6 \
-  --md-file /home/erzhu419/mine_code/project/markdown/handoff_v10.md \
+  --alias myproj-gpt6 \
+  --md-file /home/<YOUR_WSL_USER>/projects/demo/handoff_v1.md \
   --prompt "请审计最新实验与代码改动，并给出下一步建议。" \
-  --output-md /home/erzhu419/mine_code/project/markdown/gpt6_audit_v10.md \
+  --output-md /home/<YOUR_WSL_USER>/projects/demo/gpt6_audit_v1.md \
   --wait
 ```
 

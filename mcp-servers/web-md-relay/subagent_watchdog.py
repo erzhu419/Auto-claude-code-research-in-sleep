@@ -58,9 +58,6 @@ def default_brain_dir() -> Path:
                     candidates.append(cand)
         except OSError:
             pass
-    win_default = Path(r"C:\Users\erzhu\.gemini\antigravity\brain")
-    if win_default not in candidates:
-        candidates.append(win_default)
 
     for cand in candidates:
         if _has_transcripts(cand):

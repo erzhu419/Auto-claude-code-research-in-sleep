@@ -273,12 +273,12 @@ def _mp_delayed_running_publisher(
 
 def test_real_world_three_account_wave_srpt_ordering():
     snaps = [
-        _snap("erzhu419-me", used_pct=5, resets_in_hours=167.5, voucher_exp_hours=[65.2, 91.7, 355.6]),
-        _snap("erzhu419-gmail", used_pct=25, resets_in_hours=156.4, voucher_exp_hours=[64.8, 91.3, 355.3]),
-        _snap("zl701465", used_pct=84, resets_in_hours=79.0, voucher_exp_hours=[64.7, 91.3, 355.2]),
+        _snap("acct-a", used_pct=5, resets_in_hours=167.5, voucher_exp_hours=[65.2, 91.7, 355.6]),
+        _snap("acct-b", used_pct=25, resets_in_hours=156.4, voucher_exp_hours=[64.8, 91.3, 355.3]),
+        _snap("acct-c", used_pct=84, resets_in_hours=79.0, voucher_exp_hours=[64.7, 91.3, 355.2]),
     ]
     ranked = router.score_accounts(snaps, now=T0, job_size="medium")
-    assert [r.snapshot.alias for r in ranked] == ["zl701465", "erzhu419-gmail", "erzhu419-me"]
+    assert [r.snapshot.alias for r in ranked] == ["acct-c", "acct-b", "acct-a"]
 
 
 def test_r1_13_strict_lexicographic_srpt_beats_reset_compression():
@@ -328,9 +328,9 @@ def test_r1_14_milp_blocked_with_voucher_and_50pct_redeem_floor():
 
     # Multi-account capacity conservation check
     snaps3 = [
-        _snap("zl701465", used_pct=84, resets_in_hours=79.0, voucher_exp_hours=[64.7, 91.3, 355.2]),
-        _snap("erzhu419-gmail", used_pct=25, resets_in_hours=156.4, voucher_exp_hours=[64.8, 91.3, 355.3]),
-        _snap("erzhu419-me", used_pct=5, resets_in_hours=167.5, voucher_exp_hours=[65.2, 91.7, 355.6]),
+        _snap("acct-c", used_pct=84, resets_in_hours=79.0, voucher_exp_hours=[64.7, 91.3, 355.2]),
+        _snap("acct-b", used_pct=25, resets_in_hours=156.4, voucher_exp_hours=[64.8, 91.3, 355.3]),
+        _snap("acct-a", used_pct=5, resets_in_hours=167.5, voucher_exp_hours=[65.2, 91.7, 355.6]),
     ]
     plan3 = router.plan_schedule(snaps3, now=T0, daily_load=1.0, horizon_days=7, slot_hours=6)
     assert plan3["credits_overflow_pct"] == 0.0
@@ -956,14 +956,14 @@ def test_r1_05_r1_15_r1_18_strict_controller_gates(
     proj = tmp_path / "proj"
     proj.mkdir()
     fake_pool = tmp_path / "pool"
-    _make_fake_pool(fake_pool, ["zl701465", "erzhu419-gmail"])
+    _make_fake_pool(fake_pool, ["acct-c", "acct-b"])
     monkeypatch.setenv("CODEX_ACCOUNTS_ROOT", str(fake_pool))
     monkeypatch.setattr(
         router,
         "probe_all_accounts",
         lambda root=None, **kw: [
-            _snap("zl701465", used_pct=85, resets_in_hours=79.0, voucher_exp_hours=[64.7], home_root=str(fake_pool)),
-            _snap("erzhu419-gmail", used_pct=25, resets_in_hours=156.0, voucher_exp_hours=[64.8], home_root=str(fake_pool)),
+            _snap("acct-c", used_pct=85, resets_in_hours=79.0, voucher_exp_hours=[64.7], home_root=str(fake_pool)),
+            _snap("acct-b", used_pct=25, resets_in_hours=156.0, voucher_exp_hours=[64.8], home_root=str(fake_pool)),
         ],
     )
 
@@ -1291,7 +1291,7 @@ def test_sanitize_config_and_bridge_env(tmp_path: Path):
     env_empty = bridge.build_upstream_env(base_env={}, accounts_root=tmp_path)
     assert "CODEX_BIN" not in env_empty
 
-    _make_fake_pool(tmp_path, ["zl701465"])
+    _make_fake_pool(tmp_path, ["acct-c"])
     env_routed = bridge.build_upstream_env(base_env={}, accounts_root=tmp_path)
     assert env_routed["CODEX_BIN"].endswith("codex_routed_bin.py")
 
@@ -1830,12 +1830,12 @@ def test_global_manual_override_pin_priority_strict_and_until_redeem(
     import base64
 
     pool = tmp_path / "pool"
-    _make_fake_pool(pool, ["me", "zl", "gmail"])
+    _make_fake_pool(pool, ["acct-a", "acct-c", "acct-b"])
     # Embed realistic JWT id_tokens with distinct emails so email lookup is tested end-to-end
     for alias, email in [
-        ("me", "erzhu419@me.com"),
-        ("zl", "zl701465@gmail.com"),
-        ("gmail", "erzhu419@gmail.com"),
+        ("acct-a", "alice@example.com"),
+        ("acct-c", "carol@example.com"),
+        ("acct-b", "bob@example.com"),
     ]:
         hdr = base64.urlsafe_b64encode(b'{"alg":"none"}').decode().rstrip("=")
         pay = base64.urlsafe_b64encode(json.dumps({"email": email}).encode()).decode().rstrip("=")
@@ -1850,79 +1850,79 @@ def test_global_manual_override_pin_priority_strict_and_until_redeem(
     monkeypatch.setenv("CODEX_ROUTER_QUIET_SWITCH_SEC", "180")
     now_live = time.time()
 
-    # Baseline: me=55% (sunk highest, recommended #1), zl=34%, gmail=2%
+    # Baseline: acct-a=55% (sunk highest, recommended #1), acct-c=34%, acct-b=2%
     state: Dict[str, Any] = {
-        "me_used": 55.0,
-        "zl_used": 34.0,
-        "gmail_used": 2.0,
-        "gmail_vouchers": [19.0, 90.0],
+        "a_used": 55.0,
+        "c_used": 34.0,
+        "b_used": 2.0,
+        "b_vouchers": [19.0, 90.0],
     }
 
     def live_snaps() -> list[router.AccountSnapshot]:
         return [
-            _snap("me", used_pct=state["me_used"], resets_in_hours=126.0, voucher_exp_hours=[19.5], base_time=now_live, home_root=str(pool)),
-            _snap("zl", used_pct=state["zl_used"], resets_in_hours=101.0, voucher_exp_hours=[19.2], base_time=now_live, home_root=str(pool)),
-            _snap("gmail", used_pct=state["gmail_used"], resets_in_hours=163.0, voucher_exp_hours=state["gmail_vouchers"], base_time=now_live, home_root=str(pool)),
+            _snap("acct-a", used_pct=state["a_used"], resets_in_hours=126.0, voucher_exp_hours=[19.5], base_time=now_live, home_root=str(pool)),
+            _snap("acct-c", used_pct=state["c_used"], resets_in_hours=101.0, voucher_exp_hours=[19.2], base_time=now_live, home_root=str(pool)),
+            _snap("acct-b", used_pct=state["b_used"], resets_in_hours=163.0, voucher_exp_hours=state["b_vouchers"], base_time=now_live, home_root=str(pool)),
         ]
 
-    monkeypatch.setattr(router, "_probe_all_with_generations", lambda root, **kw: (live_snaps(), {"me": 0, "zl": 0, "gmail": 0}))
+    monkeypatch.setattr(router, "_probe_all_with_generations", lambda root, **kw: (live_snaps(), {"acct-a": 0, "acct-c": 0, "acct-b": 0}))
     monkeypatch.setattr(router, "probe_all_accounts", lambda root, **kw: live_snaps())
 
-    # Without pin, quiet-window stickiness + Wave-SRPT pick `me`
+    # Without pin, quiet-window stickiness + Wave-SRPT pick `acct-a`
     with router.pool_lock(pool):
-        router._touch_active_account_unlocked(pool, "me", now=now_live - 3.0)
+        router._touch_active_account_unlocked(pool, "acct-a", now=now_live - 3.0)
     best_auto, _, _, rid_auto = router.pick_with_backup_auto_redeem(pool, job_size="medium", reserve=True)
-    assert best_auto is not None and best_auto.snapshot.alias == "me"
+    assert best_auto is not None and best_auto.snapshot.alias == "acct-a"
     router.release_reservation(pool, rid_auto)
 
-    # 1. Pin by EMAIL via CLI (`pin erzhu419@gmail.com`) -> immediately overrides BOTH Wave-SRPT & quiet-window stickiness!
-    assert router.main(["--accounts-root", str(pool), "pin", "erzhu419@gmail.com"]) == 0
+    # 1. Pin by EMAIL via CLI (`pin bob@example.com`) -> immediately overrides BOTH Wave-SRPT & quiet-window stickiness!
+    assert router.main(["--accounts-root", str(pool), "pin", "bob@example.com"]) == 0
     pin_out = json.loads(capsys.readouterr().out)
     assert pin_out["ok"] is True
-    assert pin_out["manual_override"]["alias"] == "gmail"
-    assert pin_out["manual_override"]["email"] == "erzhu419@gmail.com"
+    assert pin_out["manual_override"]["alias"] == "acct-b"
+    assert pin_out["manual_override"]["email"] == "bob@example.com"
     assert pin_out["manual_override"]["mode"] == "priority"
 
     best_pin, _, _, rid_pin = router.pick_with_backup_auto_redeem(pool, job_size="medium", reserve=True)
-    assert best_pin is not None and best_pin.snapshot.alias == "gmail"
+    assert best_pin is not None and best_pin.snapshot.alias == "acct-b"
     assert "[MANUAL_OVERRIDE:priority]" in best_pin.reason
     router.release_reservation(pool, rid_pin)
 
-    # status --json reflects manual_override and ranks `gmail` #1
+    # status --json reflects manual_override and ranks `acct-b` #1
     assert router.main(["--accounts-root", str(pool), "status", "--json"]) == 0
     st_json = json.loads(capsys.readouterr().out)
-    assert st_json["manual_override"]["alias"] == "gmail"
-    assert st_json["accounts"][0]["alias"] == "gmail"
+    assert st_json["manual_override"]["alias"] == "acct-b"
+    assert st_json["accounts"][0]["alias"] == "acct-b"
 
-    # 2. Priority mode credits-protection spillover: if `gmail` hits 100% with NO vouchers left,
-    #    it MUST NOT burn paid credits -> spills over cleanly to `me` (Tier-1 free)!
-    state["gmail_used"] = 100.0
-    state["gmail_vouchers"] = []
+    # 2. Priority mode credits-protection spillover: if `acct-b` hits 100% with NO vouchers left,
+    #    it MUST NOT burn paid credits -> spills over cleanly to `acct-a` (Tier-1 free)!
+    state["b_used"] = 100.0
+    state["b_vouchers"] = []
     best_fb, _, _, rid_fb = router.pick_with_backup_auto_redeem(pool, job_size="medium", reserve=True)
-    assert best_fb is not None and best_fb.snapshot.alias == "me" and best_fb.tier == 1
-    assert "[MANUAL_OVERRIDE_FALLBACK:gmail=CREDITS_FALLBACK]" in best_fb.reason
+    assert best_fb is not None and best_fb.snapshot.alias == "acct-a" and best_fb.tier == 1
+    assert "[MANUAL_OVERRIDE_FALLBACK:acct-b=CREDITS_FALLBACK]" in best_fb.reason
     router.release_reservation(pool, rid_fb)
 
-    # 3. Strict mode: when `gmail` has NO Tier-1 free headroom and no redeemable voucher,
+    # 3. Strict mode: when `acct-b` has NO Tier-1 free headroom and no redeemable voucher,
     #    MUST fail closed (best is None; codex_routed_bin raises clear RoutingError) — NEVER burns credits or switches!
-    router.set_manual_override("gmail", accounts_root=pool, mode="strict")
+    router.set_manual_override("acct-b", accounts_root=pool, mode="strict")
     best_strict, _, _, rid_strict = router.pick_with_backup_auto_redeem(pool, job_size="medium", reserve=True)
     assert best_strict is None and rid_strict is None
-    with pytest.raises(router.RoutingError, match="Strict manual override pinned to 'gmail'"):
+    with pytest.raises(router.RoutingError, match="Strict manual override pinned to 'acct-b'"):
         routed_bin.resolve_routing_target(["exec", "hi"], accounts_root=pool, cwd=str(ws), reserve=True)
 
-    # 4. Auto-redeem with `--until-redeem`: when `gmail` hits 100% WITH an imminent voucher,
-    #    it auto-redeems `gmail`, resets `gmail` to 0%, auto-clears the manual override, and hands off to `me` (55% sunk)!
-    state["gmail_used"] = 100.0
-    state["gmail_vouchers"] = [19.0]
-    router.set_manual_override("gmail", accounts_root=pool, mode="priority", until_redeem=True)
+    # 4. Auto-redeem with `--until-redeem`: when `acct-b` hits 100% WITH an imminent voucher,
+    #    it auto-redeems `acct-b`, resets `acct-b` to 0%, auto-clears the manual override, and hands off to `acct-a` (55% sunk)!
+    state["b_used"] = 100.0
+    state["b_vouchers"] = [19.0]
+    router.set_manual_override("acct-b", accounts_root=pool, mode="priority", until_redeem=True)
     ctx = router.read_active_loop_context(accounts_root=pool, cwd=ws)
     assert ctx is not None
 
     def fake_redeem_tx(root_arg, *, alias, home, credit_id, **kw):
-        assert alias == "gmail"
-        state["gmail_used"] = 0.0
-        state["gmail_vouchers"] = []
+        assert alias == "acct-b"
+        state["b_used"] = 0.0
+        state["b_vouchers"] = []
         return {"ok": True, "tx_state": "CONFIRMED", "alias": alias}
 
     monkeypatch.setattr(router, "_execute_redeem_tx_unlocked", fake_redeem_tx)
@@ -1937,41 +1937,41 @@ def test_global_manual_override_pin_priority_strict_and_until_redeem(
     )
     assert auto_ev is not None and auto_ev["ok"] is True and auto_ev.get("manual_override_cleared") is True
     assert router.get_manual_override(pool) is None
-    assert best_after_redeem is not None and best_after_redeem.snapshot.alias == "me"
+    assert best_after_redeem is not None and best_after_redeem.snapshot.alias == "acct-a"
     router.release_reservation(pool, rid_ar)
 
     # 5. Smooth gear-shift invariants:
-    #    (a) Active multi-turn `resume` thread on `me` stays seamlessly on `me` even while `gmail` is pinned
-    #    (b) `--transition quiet-window` finishes an active burst on `me` and shifts cleanly to `gmail` at quiet gap
-    state["gmail_used"] = 2.0
-    state["gmail_vouchers"] = [19.0]
-    tid_me = "01a22f60-d64a-7913-b2cc-818e37952e55"
+    #    (a) Active multi-turn `resume` thread on `acct-a` stays seamlessly on `acct-a` even while `acct-b` is pinned
+    #    (b) `--transition quiet-window` finishes an active burst on `acct-a` and shifts cleanly to `acct-b` at quiet gap
+    state["b_used"] = 2.0
+    state["b_vouchers"] = [19.0]
+    tid_a = "01a22f60-d64a-7913-b2cc-818e37952e55"
     router.remember_thread_account(
-        tid_me, alias="me", codex_home=str(pool / "me"), email="erzhu419@me.com", workspace=str(ws), accounts_root=pool
+        tid_a, alias="acct-a", codex_home=str(pool / "acct-a"), email="alice@example.com", workspace=str(ws), accounts_root=pool
     )
-    router.set_manual_override("gmail", accounts_root=pool, mode="priority", transition="next-gap")
+    router.set_manual_override("acct-b", accounts_root=pool, mode="priority", transition="next-gap")
     mode_r, alias_r, _, _, rid_r, _ = routed_bin.resolve_routing_target(
-        ["exec", "resume", tid_me, "continue"], accounts_root=pool, cwd=str(ws), reserve=True
+        ["exec", "resume", tid_a, "continue"], accounts_root=pool, cwd=str(ws), reserve=True
     )
-    assert mode_r == "routed" and alias_r == "me"
+    assert mode_r == "routed" and alias_r == "acct-a"
     if rid_r:
         router.release_reservation(pool, rid_r)
 
-    router.set_manual_override("gmail", accounts_root=pool, mode="priority", transition="quiet-window")
+    router.set_manual_override("acct-b", accounts_root=pool, mode="priority", transition="quiet-window")
     with router.pool_lock(pool):
-        router._touch_active_account_unlocked(pool, "me", now=now_live - 5.0)
+        router._touch_active_account_unlocked(pool, "acct-a", now=now_live - 5.0)
     best_burst, _, _, rid_burst = router.pick_with_backup_auto_redeem(pool, job_size="medium", reserve=True)
-    assert best_burst is not None and best_burst.snapshot.alias == "me"
+    assert best_burst is not None and best_burst.snapshot.alias == "acct-a"
     router.release_reservation(pool, rid_burst)
 
     with router.pool_lock(pool):
-        router._touch_active_account_unlocked(pool, "me", now=now_live - 240.0)
+        router._touch_active_account_unlocked(pool, "acct-a", now=now_live - 240.0)
     best_gap, _, _, rid_gap = router.pick_with_backup_auto_redeem(pool, job_size="medium", reserve=True)
-    assert best_gap is not None and best_gap.snapshot.alias == "gmail"
+    assert best_gap is not None and best_gap.snapshot.alias == "acct-b"
     router.release_reservation(pool, rid_gap)
 
     # 6. CLI `unpin` clears active override cleanly
-    router.set_manual_override("gmail", accounts_root=pool, mode="priority")
+    router.set_manual_override("acct-b", accounts_root=pool, mode="priority")
     assert router.get_manual_override(pool) is not None
     assert router.main(["--accounts-root", str(pool), "unpin"]) == 0
     unpin_out = json.loads(capsys.readouterr().out)

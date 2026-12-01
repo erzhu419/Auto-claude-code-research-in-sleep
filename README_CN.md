@@ -1,5 +1,8 @@
 # Auto-claude-code-research-in-sleep (ARIS ⚔️🌙)
 
+> [!TIP]
+> **如果你要使用的是本项目针对 Antigravity 定制的多模型接力套件（含 Chrome 网页中继扩展 `web-md-relay`、Codex 多账号路由、`gpt-web-review` / `research-relay-workflow` / `paper-writing-relay` 三个 Skill 与 Windows 一键安装脚本）**：请直接阅读独立指南 👉 **[RELAY_KIT_GUIDE_CN.md](RELAY_KIT_GUIDE_CN.md)**（下方为上游原版 ARIS 说明，二者相互独立，请勿混淆）。
+
 <p align="center">
   <a href="https://huggingface.co/papers/2605.03042">
     <img src="docs/hf_daily_paper_1.svg" alt="Hugging Face Daily Paper · #1 Paper of the Day" width="360">
