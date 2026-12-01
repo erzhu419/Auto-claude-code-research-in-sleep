@@ -116,7 +116,7 @@ A research campaign is a self-propelled **`while should_continue:` loop**, NOT a
 - **NEVER** create a hardcoded fixed-round `update_steps` checklist (e.g. "Step 1: Round 1, Step 2: Round 2, Step 3: Done") while an active loop is running.
 - Use `update_focus` to reflect the live active step (e.g. `"Carbon swarm implementing ablation"`, `"Codex surgical fix for leakage bug"`, `"Waiting for ChatGPT 6 Pro review"`).
 - **Auto-Commit & Auto-Push Authorized by Default**: The user has explicitly pre-authorized automatic `git commit` & `git push` before web review handoffs (`auto_push: true`). Stage ONLY scoped changes for the active project (NEVER commit secrets, giant binary dumps, or frozen unrelated directories such as Paper 1). If the parent repo's current branch holds unrelated or frozen uncommitted changes, create/use a dedicated branch in the same repo (e.g., `paper2/<subproject>` or `auto/<project>`), `git add` ONLY the active subproject paths, `commit`, and `push -u origin <branch>` — never skip pushing just because unrelated parent-repo files are dirty.
-- **Zero-Turn-Burn Wait for ChatGPT `6 Pro` / Gemini Web (CRITICAL)**: NEVER spin `web_relay_poll(wait_seconds=20)` 60+ times in a loop during a 20–25 min Pro run (wastes context/turns and risks turn-limit stops!). Right after `web_relay_send` returns `job_id`, launch **ONE** background `run_command` (`WaitMsBeforeAsync=5000`, `NotificationTimeoutSeconds=1850`) and **END THE TURN (call no more tools)**:
+- **Zero-Turn-Burn Wait for ChatGPT `6 Pro` / Gemini Web (CRITICAL)**: Always use `timeout_sec=2400` (40 min, relay default) on `web_relay_send` / `relay_cli.py send`, and NEVER spin `web_relay_poll(wait_seconds=20)` 60+ times in a loop during a 20–35+ min Pro run (wastes context/turns and risks turn-limit stops!). Right after `web_relay_send` returns `job_id`, launch **ONE** background `run_command` (`WaitMsBeforeAsync=5000`, `NotificationTimeoutSeconds=2450`) and **END THE TURN (call no more tools)**:
   ```bash
   wsl -d Ubuntu-22.04 -- python3 /home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/mcp-servers/web-md-relay/relay_cli.py poll <job_id> --wait --exit-on-human
   ```
@@ -132,8 +132,8 @@ RELAY_DIR="/home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/mcp-serve
 # Create & auto-bind standardized project+task thread with max effort (opens in same Chrome window):
 wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/relay_cli.py" new-thread --site chatgpt --project "<workspace>" --task-type code --model "6 Pro" --effort max
 wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/relay_cli.py" new-thread --site gemini  --project "<workspace>" --task-type paper --model "Neon"  --effort max
-# Send / Read / Rollover (auto-downloads & auto-extracts .zip attachments):
-wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/relay_cli.py" send -a <alias> -f <in.md> -p "<prompt>" -o <out.md> --download-attachments --attachments-dir <att_dir> --wait
+# Send / Read / Rollover (auto-downloads & auto-extracts .zip attachments; default timeout 2400s = 40 min):
+wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/relay_cli.py" send -a <alias> -f <in.md> -p "<prompt>" -o <out.md> --download-attachments --attachments-dir <att_dir> --timeout-sec 2400 --wait
 wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/relay_cli.py" read-last -a <alias> -o <out.md> --download-attachments --attachments-dir <att_dir>
 wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/relay_cli.py" rollover <alias> --expected-model "6 Pro"
 # Local Codex (read-only audit OR Neon-authorized surgical workspace-write fix; auto-routed across ~/.codex-accounts/*):

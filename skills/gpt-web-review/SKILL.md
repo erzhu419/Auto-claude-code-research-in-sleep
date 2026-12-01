@@ -73,10 +73,10 @@ Use this skill for **fast, single-shot web review** of a local document or just-
    - `output_md`: `<output_md>`
    - `download_attachments`: `true`
    - `attachments_dir`: `<attachments_dir>`
-   - `timeout_sec`: `1800` (ChatGPT 6 Pro deep thinking commonly runs 5–25 minutes)
+   - `timeout_sec`: `2400` (40 min; ChatGPT 6 Pro deep thinking commonly runs 5–35 minutes)
 3. **Zero-Turn-Burn Background Wait (CRITICAL — Do NOT Spin 60+ `web_relay_poll` Turns!)**:
-   - ChatGPT `6 Pro` deep reviews often run 10–25 minutes; looping `web_relay_poll(wait_seconds=20)` wastes 30–75 LLM turns and risks hitting turn limits!
-   - Instead, right after `web_relay_send` returns `job_id`, launch **ONE** background `run_command` (`WaitMsBeforeAsync=5000`, `NotificationTimeoutSeconds=1850`) and **END YOUR TURN (call no more tools)** so Antigravity sleeps at **ZERO LLM turns** and automatically wakes you the instant the job completes (or hits `waiting_human`):
+   - ChatGPT `6 Pro` deep reviews often run 10–35 minutes; looping `web_relay_poll(wait_seconds=20)` wastes 30–100+ LLM turns and risks hitting turn limits!
+   - Instead, right after `web_relay_send` returns `job_id`, launch **ONE** background `run_command` (`WaitMsBeforeAsync=5000`, `NotificationTimeoutSeconds=2450`) and **END YOUR TURN (call no more tools)** so Antigravity sleeps at **ZERO LLM turns** and automatically wakes you the instant the job completes (or hits `waiting_human`):
      ```bash
      wsl -d Ubuntu-22.04 -- python3 /home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/mcp-servers/web-md-relay/relay_cli.py poll <job_id> --wait --exit-on-human
      ```
@@ -142,6 +142,6 @@ wsl -d Ubuntu-22.04 -- python3 "$RELAY_DIR/relay_cli.py" send \
   -o "<wsl_output_md>" \
   --download-attachments \
   --attachments-dir "<wsl_attachments_dir>" \
-  --timeout-sec 1800 \
+  --timeout-sec 2400 \
   --wait
 ```

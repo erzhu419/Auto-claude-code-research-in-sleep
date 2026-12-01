@@ -80,7 +80,7 @@ TOOLS: list[dict[str, Any]] = [
             "Send local Markdown report file(s) and/or a prompt to a background ChatGPT Web or "
             "Gemini Web tab without stealing window focus or clipboard, and save the full "
             "Markdown reply (preserving LaTeX math, tables, code fences) to output_md. "
-            "Async-safe for 20-30 minute Pro/Deep-Think runs: returns job_id immediately "
+            "Async-safe for up to 40-minute Pro/Deep-Think runs: returns job_id immediately "
             "(or after optional short wait_seconds), then use web_relay_poll until done=true."
         ),
         "inputSchema": {
@@ -127,7 +127,7 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "timeout_sec": {
                     "type": "number",
-                    "description": "Max wait seconds for web generation (default 1800 = 30 min).",
+                    "description": "Max wait seconds for web generation (default 2400 = 40 min).",
                 },
                 "stable_sec": {
                     "type": "number",

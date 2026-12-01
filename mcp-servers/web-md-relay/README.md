@@ -4,12 +4,12 @@ Non-intrusive, background-tab Markdown relay between local coding agents (**Anti
 
 ## Why this exists
 
-- **Unified `.md` in → `.md` out** across every agent: local agent writes one or more `.md` reports → relay attaches them natively in your background Chrome tab → waits up to 30+ minutes for GPT-6 Pro / Gemini Deep Think → saves clean Markdown (preserving LaTeX math, GFM tables, fenced code blocks) to `output_md` + `.meta.json`.
+- **Unified `.md` in → `.md` out** across every agent: local agent writes one or more `.md` reports → relay attaches them natively in your background Chrome tab → waits up to 40 minutes (default `timeout_sec=2400`, configurable up to `7200`) for GPT-6 Pro / Gemini Deep Think → saves clean Markdown (preserving LaTeX math, GFM tables, fenced code blocks) to `output_md` + `.meta.json`.
 - **Zero interference with your computer & browsing**:
   - Never switches your active Chrome tab or steals window focus.
   - Never touches your system clipboard (`Ctrl+C`/`Ctrl+V`).
   - Never opens OS file-picker popups (uses background DOM `DataTransfer`).
-  - Pins bound tabs with `autoDiscardable: false` and drives polling from the MV3 Service Worker so Chrome background-tab throttling never stalls a 20-minute Pro run.
+  - Pins bound tabs with `autoDiscardable: false` and drives polling from the MV3 Service Worker so Chrome background-tab throttling never stalls a 20–40 minute Pro run.
 - **Keep your exact web model & thinking intensity**: open a ChatGPT Pro or Gemini Carbon/Neon tab, pick your model/effort once in Chrome, bind an alias (e.g. `hegel-gpt6`, `thesis-gemini`), and every subsequent round stays in that exact conversation thread.
 - **Fail-closed on auth & verification**: if a tab logs out or triggers a human verification gate, the relay pauses with `state: "waiting_human"`, sends a Chrome notification, and waits for you to resolve it manually — it never attempts to bypass checks.
 

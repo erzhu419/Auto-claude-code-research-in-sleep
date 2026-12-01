@@ -2095,7 +2095,7 @@ def test_gemini_native_attach_and_inline_guard_extension_contract() -> None:
     content_js = (ext_dir / "content.js").read_text(encoding="utf-8")
     bg_js = (ext_dir / "background.js").read_text(encoding="utf-8")
 
-    assert manifest["version"] == "1.3.9"
+    assert manifest["version"] == "1.3.10"
 
     # 1. Uncapped PerformanceObserver tracking for Google upload + ProcessFile HTTP 200
     assert "PerformanceObserver" in content_js
@@ -2119,6 +2119,72 @@ def test_gemini_native_attach_and_inline_guard_extension_contract() -> None:
 
     # 5. Background-tab stale aria-busy="true" fix in isGenerating("gemini")
     assert "leaving `aria-busy=\"true\"` permanently" in content_js
+
+
+def test_default_web_timeout_is_40_minutes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """All web-relay layers (daemon, CLI, MCP schema, Chrome extension) default to 2400s (40 min)."""
+    import mcp_server  # noqa: E402
+
+    assert daemon.DEFAULT_TIMEOUT_SEC == 2400.0
+
+    # CLI parser default
+    cli_src = (RELAY_DIR / "relay_cli.py").read_text(encoding="utf-8")
+    assert 'add_argument("--timeout-sec", type=float, default=2400)' in cli_src
+
+    # MCP tool schema description
+    send_tool = next(t for t in mcp_server.TOOLS if t["name"] == "web_relay_send")
+    assert "default 2400 = 40 min" in send_tool["inputSchema"]["properties"]["timeout_sec"]["description"]
+
+    # Chrome extension background.js fallbacks
+    bg_js = (RELAY_DIR / "chrome-extension" / "background.js").read_text(encoding="utf-8")
+    assert "(Number(msg.timeout_sec) || 2400) * 1000" in bg_js
+    assert "Timed out after ${msg.timeout_sec || 2400}s waiting for web reply" in bg_js
+
+    # Daemon submit_job default (omitted and explicit None)
+    monkeypatch.setattr(daemon, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(daemon, "JOBS_DIR", tmp_path / "state" / "jobs")
+    monkeypatch.setattr(daemon, "BINDINGS_FILE", tmp_path / "state" / "bindings.json")
+    daemon.ensure_state_dir()
+
+    sent_payloads: list[dict[str, Any]] = []
+
+    class _FakeWS:
+        closed = False
+
+        async def send_json(self, payload: dict[str, Any]) -> None:
+            sent_payloads.append(payload)
+
+    async def check_daemon_default() -> None:
+        hub = daemon.RelayHub(token="tok-timeout")
+        now = time.time()
+        hub.ext_clients["c1"] = daemon.ExtClient(
+            client_id="c1",
+            ws=_FakeWS(),  # type: ignore[arg-type]
+            info={"version": "1.3.10"},
+            connected_at=now,
+            last_seen=now,
+            tabs=[{"site": "chatgpt", "tab_id": 1, "url": "https://chatgpt.com/c/demo"}],
+        )
+        hub._upsert_binding("demo", site="chatgpt", tab_id=1, thread_url="https://chatgpt.com/c/demo")
+        out_md = tmp_path / "reply.md"
+        job_omitted = await hub.submit_job(
+            {"alias": "demo", "prompt": "hi", "output_md": str(out_md)},
+            kind="send",
+        )
+        assert job_omitted.timeout_sec == 2400.0
+        job_none = await hub.submit_job(
+            {"alias": "demo", "prompt": "hi", "output_md": str(out_md), "timeout_sec": None},
+            kind="send",
+        )
+        assert job_none.timeout_sec == 2400.0
+        await asyncio.sleep(0.05)
+        assert any(p.get("type") == "run_job" and p.get("timeout_sec") == 2400.0 for p in sent_payloads)
+        for task in list(hub._job_tasks.values()):
+            task.cancel()
+        await asyncio.gather(*hub._job_tasks.values(), return_exceptions=True)
+
+    asyncio.run(check_daemon_default())
+
 
 
 

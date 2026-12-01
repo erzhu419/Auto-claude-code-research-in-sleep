@@ -1018,7 +1018,7 @@ async function runRelayJob(msg) {
     }
 
     // ── Mode 2: send (.md files + prompt -> wait -> extract Markdown) ──
-    const deadline = Date.now() + (Number(msg.timeout_sec) || 1800) * 1000;
+    const deadline = Date.now() + (Number(msg.timeout_sec) || 2400) * 1000;
     const stableMs = Math.max(1000, (Number(msg.stable_sec) || 6) * 1000);
 
     // Wait passively if tab currently needs human login/verification or is busy
@@ -1482,7 +1482,7 @@ async function runRelayJob(msg) {
     if (!ctx.cancelled) {
       emit({
         event: "failed",
-        error: `Timed out after ${msg.timeout_sec || 1800}s waiting for web reply`,
+        error: `Timed out after ${msg.timeout_sec || 2400}s waiting for web reply`,
         tab_id: ctx.tabId,
         site: ctx.site,
       });

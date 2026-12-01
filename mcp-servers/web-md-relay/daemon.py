@@ -48,6 +48,7 @@ PID_FILE = STATE_DIR / "daemon.pid"
 BINDINGS_FILE = STATE_DIR / "bindings.json"
 PROFILE_COOLDOWNS_FILE = STATE_DIR / "profile_cooldowns.json"
 DEFAULT_PROFILE_COOLDOWN_SEC = 3 * 3600.0
+DEFAULT_TIMEOUT_SEC = 2400.0  # 40 minutes default for GPT-6 Pro / Gemini Deep Think runs
 JOBS_DIR = STATE_DIR / "jobs"
 LOG_FILE = STATE_DIR / "daemon.log"
 
@@ -858,7 +859,7 @@ class RelayHub:
                     mode=d.get("mode", "attach"),
                     attachment_paths=d.get("attachment_paths") or [],
                     output_md=d.get("output_md", ""),
-                    timeout_sec=d.get("timeout_sec", 1800),
+                    timeout_sec=d.get("timeout_sec", DEFAULT_TIMEOUT_SEC),
                     stable_sec=6.0,
                     tab_id=d.get("tab_id"),
                     thread_url=d.get("thread_url"),
@@ -1990,7 +1991,8 @@ class RelayHub:
         else:
             attachments = []
 
-        timeout_sec = float(req.get("timeout_sec", 1800))
+        raw_timeout = req.get("timeout_sec")
+        timeout_sec = float(DEFAULT_TIMEOUT_SEC if raw_timeout is None else raw_timeout)
         if timeout_sec <= 0 or timeout_sec > 7200:
             raise ValueError("timeout_sec must be between 1 and 7200")
         stable_sec = float(req.get("stable_sec", 6.0))

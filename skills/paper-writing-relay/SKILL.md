@@ -191,7 +191,7 @@ Execute the two tracks according to the round's dominant risk and venue tier (do
   2. **Exemplar & Advisor-Anchor Alignment** (`thesis_cn` / multi-anchor): Compare structure, depth, length, and tone against benchmark theses/papers + advisor-annotated chapter.
   3. **De-AI & Code-Agent-Scar Magnifying Glass** (mandatory before submission / defense): Line-by-line hunt for defensive disclaimers, code/script leakage, AI clichés, Chinese/English bracket mixing (`【】`/`「」`), synonym drift, and awkward transitions.
   4. **Rendered PDF Page-by-Page Visual Scan** (mandatory on final compiled PDF): Inspect actual rendered pages for broken layouts, tiny figure text, excessive box whitespace, missing CJK glyphs, English leftovers in Chinese figures, and orphan headers.
-- **Zero-Turn-Burn Wait**: After `web_relay_send` returns `job_id`, launch ONE background `run_command` (`WaitMsBeforeAsync=5000`, `NotificationTimeoutSeconds=1850`) and END THE TURN:
+- **Zero-Turn-Burn Wait**: Always use `timeout_sec=2400` (40 min, relay default) on `web_relay_send` / `relay_cli.py send`. After `web_relay_send` returns `job_id`, launch ONE background `run_command` (`WaitMsBeforeAsync=5000`, `NotificationTimeoutSeconds=2450`) and END THE TURN:
   ```bash
   wsl -d Ubuntu-22.04 -- python3 /home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/mcp-servers/web-md-relay/relay_cli.py poll <job_id> --wait --exit-on-human
   ```
