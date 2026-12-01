@@ -1024,6 +1024,12 @@ async function runRelayJob(msg) {
     // Wait passively if tab currently needs human login/verification or is busy
     let notifiedHuman = false;
     let lastCheckState = null;
+    let preGenStartAt = 0;
+    let preGenLastProgressAt = 0;
+    let preGenSig = "";
+    let didPreSendReload = false;
+    const PRE_SEND_RELOAD_MS = 120000; // 2 min stuck pre-send -> silent reload saved thread
+    const PRE_SEND_STUCK_HUMAN_MS = 180000; // +3 min after reload (or non-reloadable) -> waiting_human wakeup
     while (!ctx.cancelled && Date.now() < deadline) {
       const st = await chrome.tabs.sendMessage(tab.tab_id, { action: "check_state" });
       lastCheckState = st;
@@ -1072,13 +1078,75 @@ async function runRelayJob(msg) {
         continue;
       }
       if (st && st.generating) {
+        const nowTs = Date.now();
+        const sig = `${Number(st.assistant_count || 0)}:${Number(st.last_chars || 0)}`;
+        if (!preGenStartAt) {
+          preGenStartAt = nowTs;
+          preGenLastProgressAt = nowTs;
+          preGenSig = sig;
+        } else if (sig !== preGenSig) {
+          preGenSig = sig;
+          preGenLastProgressAt = nowTs;
+        }
+        const stalledMs = nowTs - preGenLastProgressAt;
+        const waitedSec = Math.round((nowTs - preGenStartAt) / 1000);
+        const curUrl = (st && st.url) || tab.url || "";
+        const isPersistedThreadUrl = /\/(?:c|app)\/[A-Za-z0-9_-]{4,}/.test(curUrl);
+
+        if (!didPreSendReload && isPersistedThreadUrl && stalledMs >= PRE_SEND_RELOAD_MS) {
+          didPreSendReload = true;
+          preGenLastProgressAt = Date.now();
+          emit({
+            event: "progress",
+            state: "sending",
+            detail: `Tab stuck in pre-send generating (${st.generating_detail || "active"}) for ${waitedSec}s; reloading thread silently in background`,
+            tab_id: tab.tab_id,
+            site: st.site || tab.site,
+            thread_url: curUrl,
+          });
+          try {
+            await chrome.tabs.reload(tab.tab_id);
+            await waitTabComplete(tab.tab_id, 30000);
+            await ensureContentScript(tab.tab_id);
+            await sleep(2500);
+          } catch (_reloadErr) {
+            // Fall through to next check_state tick
+          }
+          continue;
+        }
+
+        if (stalledMs >= PRE_SEND_STUCK_HUMAN_MS && (didPreSendReload || !isPersistedThreadUrl)) {
+          const stuckReason = `Pre-send tab stuck in generating state (${st.generating_detail || "unknown"}) for ${waitedSec}s with no output growth; inspect/refresh tab or cancel and re-send.`;
+          ctx.waitingHuman = true;
+          refreshBadgeForJobs();
+          emit({
+            event: "progress",
+            state: "waiting_human",
+            waiting_reason: stuckReason,
+            detail: stuckReason,
+            tab_id: tab.tab_id,
+            site: st.site || tab.site,
+            thread_url: curUrl,
+          });
+          if (!notifiedHuman) {
+            notifyUser(
+              `relay-human-${jobId}`,
+              "ARIS Web MD Relay: 标签页发送前卡滞",
+              stuckReason
+            );
+            notifiedHuman = true;
+          }
+          await sleep(4000);
+          continue;
+        }
+
         emit({
           event: "progress",
           state: "sending",
-          detail: "Waiting for previous generation in this tab to finish",
+          detail: `Waiting for previous generation in this tab to finish (${st.generating_detail || "active"}, ${waitedSec}s)`,
           tab_id: tab.tab_id,
           site: st.site || tab.site,
-          thread_url: st.url || tab.url,
+          thread_url: curUrl,
         });
         await sleep(3000);
         continue;
@@ -1653,7 +1721,10 @@ async function handleDaemonMessage(msg) {
   }
   if (type === "cancel_job") {
     const ctx = activeJobs.get(msg.job_id);
-    if (ctx) ctx.cancelled = true;
+    if (ctx) {
+      ctx.cancelled = true;
+      refreshBadgeForJobs();
+    }
     return;
   }
 }

@@ -745,19 +745,59 @@
     return null;
   }
 
+  const STRICT_STOP_LABEL_RE =
+    /^(?:stop(?:\s+(?:streaming|generating|response|thinking|answering))?|停止(?:流式传输|流式输出|生成|回答|回复|思考)?)$/i;
+
+  function isExcludedStopAncestor(el) {
+    return Boolean(
+      el &&
+        el.closest(
+          'user-query, model-response, message-content, .conversation-turn, article, [data-message-author-role], [class*="resource-card"], nav, aside'
+        )
+    );
+  }
+
+  function findActiveStopButton(site) {
+    if (site === "chatgpt") {
+      const canonical = queryFirstVisible(['button[data-testid="stop-button"]']);
+      if (canonical && !isExcludedStopAncestor(canonical)) return canonical;
+      const scope = findComposerScope("chatgpt");
+      if (scope && scope !== document.body) {
+        for (const btn of scope.querySelectorAll("button[aria-label]")) {
+          if (!isVisible(btn) || isExcludedStopAncestor(btn)) continue;
+          const label = String(btn.getAttribute("aria-label") || "").trim();
+          if (STRICT_STOP_LABEL_RE.test(label)) return btn;
+        }
+      }
+      return null;
+    }
+    if (site === "gemini") {
+      const canonical = queryFirstVisible(["button.stop-button"]);
+      if (canonical && !isExcludedStopAncestor(canonical)) return canonical;
+      const scope = findComposerScope("gemini");
+      if (scope && scope !== document.body) {
+        const icon = queryFirstVisible(['mat-icon[fonticon="stop"]'], scope);
+        if (icon && !isExcludedStopAncestor(icon)) return icon;
+        for (const btn of scope.querySelectorAll("button[aria-label]")) {
+          if (!isVisible(btn) || isExcludedStopAncestor(btn)) continue;
+          const label = String(btn.getAttribute("aria-label") || "").trim();
+          if (STRICT_STOP_LABEL_RE.test(label)) return btn;
+        }
+      }
+      return null;
+    }
+    return null;
+  }
+
   function isGenerating(site) {
     if (site === "chatgpt") {
-      const stopBtn = queryFirstVisible([
-        'button[data-testid="stop-button"]',
-        'button[aria-label*="Stop streaming" i]',
-        'button[aria-label*="Stop generating" i]',
-        'button[aria-label*="Stop" i]',
-        'button[aria-label*="停止"]',
-      ]);
+      const stopBtn = findActiveStopButton("chatgpt");
       if (stopBtn) return { active: true, detail: "ChatGPT generating / thinking (stop button active)" };
-      const streaming = document.querySelector(".result-streaming, [data-is-streaming='true']");
+      const turns = findAssistantTurnContainers(site);
+      const lastTurn = turns.length ? turns[turns.length - 1] : null;
+      const streamScope = lastTurn || document;
+      const streaming = queryFirstVisible([".result-streaming", "[data-is-streaming='true']"], streamScope);
       if (streaming) return { active: true, detail: "ChatGPT streaming response" };
-      const lastTurn = findAssistantTurnContainers(site).slice(-1)[0];
       if (lastTurn) {
         const text = (lastTurn.innerText || "").trim();
         if (/^(Thinking|Pro thinking|Searching|Reasoning|正在思考|思考中)/i.test(text) && text.length < 180) {
@@ -771,14 +811,7 @@
     }
 
     if (site === "gemini") {
-      const stopBtn = queryFirstVisible([
-        'button[aria-label*="Stop response" i]',
-        'button[aria-label*="Stop generating" i]',
-        'button[aria-label*="Stop" i]',
-        'button[aria-label*="停止"]',
-        "button.stop-button",
-        'mat-icon[fonticon="stop"]',
-      ]);
+      const stopBtn = findActiveStopButton("gemini");
       if (stopBtn) return { active: true, detail: "Gemini generating / thinking (stop button active)" };
       const turns = findAssistantTurnContainers("gemini");
       const lastTurn = turns.length ? turns[turns.length - 1] : null;
@@ -3156,10 +3189,11 @@
           };
         }
         const genSelectors = [
-          'button[aria-label*="Stop" i]',
-          'button[aria-label*="停止"]',
+          'button[data-testid="stop-button"]',
           "button.stop-button",
           'mat-icon[fonticon="stop"]',
+          ".result-streaming",
+          "[data-is-streaming='true']",
           "model-response .avatar_spinner_animation",
           "model-response mat-progress-bar",
           "model-response [aria-busy='true']",
@@ -3173,6 +3207,7 @@
                 sel,
                 tag: el.tagName.toLowerCase(),
                 cls: String(el.className || "").slice(0, 100),
+                ariaLabel: el.getAttribute("aria-label"),
                 ariaBusy: el.getAttribute("aria-busy"),
                 opacity: st.opacity,
                 anim: st.animationName,
@@ -3266,6 +3301,8 @@
         const composer = findComposer(site);
         const gen = isGenerating(site);
         const turns = findAssistantTurnContainers(site);
+        const lastTurn = turns.length ? turns[turns.length - 1] : null;
+        const lastChars = lastTurn ? (lastTurn.innerText || "").trim().length : 0;
         sendResponse({
           ok: true,
           site,
@@ -3280,6 +3317,7 @@
           generating: gen.active,
           generating_detail: gen.detail,
           assistant_count: turns.length,
+          last_chars: lastChars,
         });
         return;
       }

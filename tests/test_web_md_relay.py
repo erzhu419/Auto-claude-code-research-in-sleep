@@ -2095,7 +2095,19 @@ def test_gemini_native_attach_and_inline_guard_extension_contract() -> None:
     content_js = (ext_dir / "content.js").read_text(encoding="utf-8")
     bg_js = (ext_dir / "background.js").read_text(encoding="utf-8")
 
-    assert manifest["version"] == "1.3.10"
+    assert manifest["version"] == "1.3.11"
+
+    # 0. v1.3.11: Strict scoped Stop-button detection (never matches chat-history resource-card buttons)
+    #    + bounded pre-send waiting loop with silent reload & early waiting_human escalation
+    assert 'button[aria-label*="Stop" i]' not in content_js
+    assert 'button[aria-label*="停止"]' not in content_js
+    assert "STRICT_STOP_LABEL_RE" in content_js
+    assert "isExcludedStopAncestor" in content_js
+    assert "resource-card" in content_js
+    assert "findActiveStopButton" in content_js
+    assert "PRE_SEND_RELOAD_MS = 120000" in bg_js
+    assert "PRE_SEND_STUCK_HUMAN_MS = 180000" in bg_js
+    assert "Pre-send tab stuck in generating state" in bg_js
 
     # 1. Uncapped PerformanceObserver tracking for Google upload + ProcessFile HTTP 200
     assert "PerformanceObserver" in content_js
