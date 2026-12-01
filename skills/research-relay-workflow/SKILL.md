@@ -94,8 +94,30 @@ Do **NOT** mechanically force every minor iteration through `Carbon -> Codex -> 
 | Nature of Work / Review Findings | Neon Routes Execution To | Dispatch Protocol & Guardrail |
 | :--- | :--- | :--- |
 | **New research directions, architectural changes, multi-module features, deep codebase/literature exploration, bounded parallel experiments** | **Gemini Carbon via `/swarm`** | See Swarm Dispatch Protocol below. Keeps long-context north-star momentum without stalling on micro-gates. |
-| **Localized, surgical precision defects found in review** (numerical stability, strict math/stat alignment, fixing data/eval leakage, subtle boundary bugs, strict regression-test hardening) | **Codex (`workspace-write`)** (`gpt-6.2-sol` / `astra`, unified 3-account pool) | **Mandatory Surgical Fix Contract**: Prompt MUST specify (1) exact approved defect IDs & allowed file scope ONLY, (2) hard ban on changing core research thesis/architecture or adding unapproved thresholds, (3) required test command + diff report back to Neon. Neon verifies diff & tests against `ROADMAP.md`. |
+| **Localized, surgical precision defects found in review** (numerical stability, strict math/stat alignment, fixing data/eval leakage, subtle boundary bugs, strict regression-test hardening) | **Codex (`workspace-write`)** (`gpt-6.2-sol` / `gpt-6.2-astra`, unified 3-account pool) | **Mandatory Surgical Fix Contract**: Neon owns the plan & harness. Prompt MUST specify (1) exact approved defect IDs & allowed file scope ONLY, (2) hard ban on changing core research thesis/architecture or adding unapproved thresholds, (3) required test command + diff report back to Neon. Neon verifies diff & tests against `ROADMAP.md`. |
+| **Stuck / Same-Class / Cyclic P0 surviving > 2 Carbon fix attempts** (or `loop_controller.py` sets `p0_escalation.triggered == true`, Code Hub ONLY) | **Neon Harness → Codex `gpt-6.2-astra` (`ultra`, `workspace-write`)** | **Anti-Stuck P0 Escalation Rule (防循环卡死硬规则)**: Stop re-dispatching Carbon! See Escalation Protocol below. |
 | **Roadmap updates, triage/tie-break decisions, lightweight edits, handoff briefs, paper-wide prose edits** | **Neon Direct Edit** | Maintains narrative cohesion and single decision authority. |
+
+#### Anti-Stuck P0 Escalation & Anti-Codex-Pedantry Protocol (Code Hub ONLY — NEVER Paper Loop)
+To prevent infinite `Codex read-only -> Carbon fix -> Codex re-audit -> P0 again` loops:
+1. **Step 1 — Filter False-P0 / Moving-Goalpost Pedantry First (Neon Authority)**:
+   - Whenever `Codex read-only` re-audits a fix and raises a new or recurring P0, **Neon FIRST inspects primary code & tests against `workflow/ROADMAP.md`**.
+   - If Codex is inventing off-roadmap micro-thresholds or moving the goalposts on a minor edge case, **Neon explicitly overrules/downgrades it to P2** with written rationale in `04_triage_decision.md` rather than looping forever.
+2. **Step 2 — Hard Escalation After 2 Failed Carbon P0 Attempts (`Neon Harness -> Codex gpt-6.2-astra @ ultra`)**:
+   - If a **genuine P0** (same P0 ID, same bug class/module family, cyclic reopen after prior resolution, OR `>= 3` consecutive audit rounds with `P0 > 0` — i.e., **> 2 Carbon repair attempts** failed to clear P0s, tracked both in-session AND automatically flagged by `loop_controller.py record-round` / `status` via `p0_escalation.triggered == true`):
+     - **STOP sending a 3rd Carbon attempt on that P0!**
+     - **Neon STILL owns the full plan, architectural spec, and harness** — NEVER surrender research strategy or open-ended refactoring to Astra!
+     - Neon writes a crisp **Surgical Harness Prompt** (`neon_astra_harness_prompt.md`) specifying:
+       1. Exact stuck/cyclic P0 IDs, failing assertions/reproduction commands, and root-cause hypothesis;
+       2. Concise post-mortem of what Carbon already tried in prior attempts and why it failed or broke another invariant (so Astra does NOT repeat the same cycle);
+       3. Neon's approved fix architecture & strict allowed file whitelist;
+       4. Hard ban on modifying `workflow/ROADMAP.md` core thesis, deleting tests/features, or adding unapproved thresholds;
+       5. Exact verification & full-regression command(s) Astra must pass before returning diff + proof to Neon.
+     - Dispatch **`gpt-6.2-astra` at `ultra` effort (`workspace-write`)** via the unified isolated Codex pool:
+       ```bash
+       wsl -- bash -lc 'python3 "$HOME/.aris/relay-dir/loop_controller.py" run-codex "<wsl_project_root>" --loop-type code --sandbox workspace-write --model gpt-6.2-astra --effort ultra --prompt-file "<neon_astra_harness_prompt.md>" -o "<codex_astra_fix_report.md>"'
+       ```
+     - After Astra finishes, **Neon independently verifies `git diff`, `ROADMAP.md` compliance, and full tests**, then runs a clean `read-only` confirmation pass (separate from Astra's write session) before proceeding to `6 Pro` / `check-pre-experiment`.
 
 ### Swarm Dispatch Protocol (Neon Coordinator -> Carbon Workers)
 
@@ -123,7 +145,7 @@ When Neon dispatches bold implementation, deep exploration, or parallel experime
        - If any worker shows `ERROR_OR_429`, `HUNG_TASK`, `stopped`, or `CLAUDE_MODEL_VIOLATION` → **intervene immediately** (kill hung child process, switch model strictly within Gemini via `swarm(action="model")`, nudge on board, or `kill` + respawn cleanly).
        - If genuinely progressing (files/logs/CPU advancing normally) → quietly re-arm the next 5-min `schedule(DurationSeconds=300, TimerCondition="any", ...)`.
      - **T+10m (2nd consecutive silent tick with zero progress)**: Immediately `@mention` the worker demanding live status/blockers AND inspect its running WSL processes & `transcript.jsonl` tail; terminate any runaway/wedged shell command or `kill` + respawn a fresh worker if wedged.
-   - **Scope Boundary**: Do NOT arm 5-min watchdogs when waiting ONLY on a 40-min web relay (`relay_cli.py poll --wait`) or remote `scheduler wait-for` batch with **0 active `/swarm` or `invoke_subagent` workers** (those already use zero-turn background waits).
+   - **Scope Boundary & No `swarm_wait` Trap**: Do NOT arm 5-min watchdogs when waiting ONLY on a 40-min web relay (`relay_cli.py poll --wait`), a local Codex `run_command`, or a remote `scheduler wait-for` batch with **0 active `/swarm` or `invoke_subagent` workers** — and **NEVER call `swarm_wait` while waiting ONLY on a background `run_command`** (simply end your turn with no tool calls so the background task completion notification wakes you cleanly!).
 6. Once workers complete, verify diffs/tests directly, then apply Decision 2A (Review Router).
 
 ### 2C. Large-Scale Experiment Execution Router (Remote `scheduler` vs Local Multi-Worker)
@@ -168,9 +190,9 @@ python3 "$RELAY_DIR/relay_cli.py" new-thread --site gemini  --project "<workspac
 python3 "$RELAY_DIR/relay_cli.py" send -a <alias> -f <in.md> -p "<prompt>" -o <out.md> --download-attachments --attachments-dir <att_dir> --timeout-sec 2400 --wait
 python3 "$RELAY_DIR/relay_cli.py" read-last -a <alias> -o <out.md> --download-attachments --attachments-dir <att_dir>
 python3 "$RELAY_DIR/relay_cli.py" rollover <alias> --expected-model "6 Pro"
-# Local Codex (read-only audit OR Neon-authorized surgical workspace-write fix; auto-routed across ~/.codex-accounts/*):
+# Local Codex (read-only audit OR Neon-harnessed surgical workspace-write fix; auto-routed across ~/.codex-accounts/*):
 python3 "$RELAY_DIR/loop_controller.py" run-codex "<wsl_project_root>" --prompt-file <prompt.md> -o <codex_out.md>
-codex exec -C "<wsl_project_root>" --sandbox workspace-write --model gpt-6.2-sol -c 'model_reasoning_effort="xhigh"' - < <surgical_fix_prompt.md>
+python3 "$RELAY_DIR/loop_controller.py" run-codex "<wsl_project_root>" --loop-type code --sandbox workspace-write --model gpt-6.2-astra --effort ultra --prompt-file <neon_astra_harness_prompt.md> -o <astra_fix_report.md>
 # Inspect multi-account quota / voucher status, smooth manual pin/unpin, & 7-day MILP plan anytime:
 python3 "$RELAY_DIR/codex_account_router.py" status
 python3 "$RELAY_DIR/codex_account_router.py" pin <alias_or_email>    # smooth next-gap gear-shift

@@ -65,6 +65,16 @@ PRE_EXPERIMENT_PASSING_VERDICTS = {
     "milestone_passed", "code_stage_complete", "ready_for_paper",
     "pilot_ready", "pre_experiment_ok",
 }
+DEFAULT_CARBON_P0_ESCALATION_ATTEMPTS = 2
+DEFAULT_ESCALATION_CODEX_MODEL = "gpt-6.2-astra"
+DEFAULT_ESCALATION_CODEX_EFFORT = "ultra"
+_P0_FAMILY_STOPWORDS = {
+    "fix", "bug", "bugs", "error", "errors", "issue", "issues", "fail", "failed",
+    "failing", "failure", "broken", "check", "checks", "test", "tests", "round",
+    "audit", "still", "not", "the", "and", "for", "with", "from", "that", "this",
+    "into", "when", "after", "before", "under", "still", "open", "p0", "p1", "p2",
+    "修复", "问题", "缺陷", "报错", "失败", "异常", "仍然", "未解", "还是", "导致",
+}
 
 CODE_LOOP_DEFAULTS: dict[str, Any] = {
     "loop_type": "code",
@@ -129,6 +139,9 @@ CODE_LOOP_DEFAULTS: dict[str, Any] = {
         "pause_on_strategic_fork": True,
         "pause_before_large_experiment": True,
         "pause_each_round": False,
+        "carbon_p0_escalation_attempts": DEFAULT_CARBON_P0_ESCALATION_ATTEMPTS,
+        "escalation_codex_model": DEFAULT_ESCALATION_CODEX_MODEL,
+        "escalation_codex_effort": DEFAULT_ESCALATION_CODEX_EFFORT,
     },
     "principles": {
         "pi_final_authority": True,
@@ -701,6 +714,19 @@ def build_round_prompt_injection(
     ])
 
     if loop_type == "code":
+        p0_esc = evaluate_p0_escalation(st)
+        if p0_esc.get("triggered"):
+            lines.extend([
+                "## 0.5 MANDATORY P0 ANTI-STUCK ESCALATION — Neon Harness -> Codex `gpt-6.2-astra` (`ultra`)",
+                f"- **Escalation Triggered**: `{', '.join(p0_esc.get('triggers') or [])}` (Carbon exceeded `{p0_esc.get('max_carbon_p0_attempts')}` failed P0 repair cycles; stop looping Carbon on this P0!).",
+                f"- **Stuck / Cyclic P0 IDs**: `{', '.join(p0_esc.get('stuck_p0_ids') or ['(streak)'])}`",
+                "- **Strict Division of Labor**: **Neon STILL owns the full plan, diagnosis, architectural guardrails, and harness** — NEVER surrender strategy to Codex. Neon writes a tight Surgical Harness Prompt containing: (1) exact stuck/cyclic P0 IDs & reproduction commands, (2) summary of what Carbon already tried and why it failed/cycled, (3) exact Neon-approved design & allowed file whitelist, (4) hard ban on drifting from `workflow/ROADMAP.md` or deleting tests/features, (5) exact verification tests Astra must pass before returning diff + proof to Neon.",
+                f"- **Harness Execution Command (`gpt-6.2-astra` @ `ultra`, `workspace-write`)**:",
+                "  ```bash",
+                f"  {p0_esc.get('command')}",
+                "  ```",
+                "",
+            ])
         lines.append("## 1. Mandatory Previous-Issue Resolution Check (Injected into Codex & Web Pro Prompts)")
         if prev_issues:
             lines.append(
@@ -827,6 +853,213 @@ def build_round_prompt_injection(
         ])
 
     return "\n".join(lines).strip() + "\n"
+
+
+def _issue_family_tokens(item: dict[str, Any]) -> tuple[str | None, set[str]]:
+    fam_raw = str(item.get("category") or item.get("family") or "").strip().lower()
+    fam = fam_raw or None
+    text = " ".join(
+        str(item.get(k) or "")
+        for k in ("category", "family", "file", "module", "component", "summary")
+    )
+    tokens: set[str] = set()
+    for m in re.findall(r"[a-zA-Z][a-zA-Z0-9_]{2,}", text.lower()):
+        if m not in _P0_FAMILY_STOPWORDS:
+            tokens.add(m)
+            if "_" in m:
+                for sub in m.split("_"):
+                    if len(sub) >= 3 and sub not in _P0_FAMILY_STOPWORDS:
+                        tokens.add(sub)
+    for run in re.findall(r"[\u4e00-\u9fff]{2,}", text):
+        if len(run) == 2:
+            if run not in _P0_FAMILY_STOPWORDS:
+                tokens.add(run)
+        else:
+            for i in range(len(run) - 1):
+                bg = run[i : i + 2]
+                if bg not in _P0_FAMILY_STOPWORDS:
+                    tokens.add(bg)
+    return fam, tokens
+
+
+def _same_bug_class(
+    fam_a: str | None,
+    toks_a: set[str],
+    fam_b: str | None,
+    toks_b: set[str],
+) -> bool:
+    if fam_a and fam_b and fam_a == fam_b:
+        return True
+    if not toks_a or not toks_b:
+        return False
+    inter = toks_a & toks_b
+    if len(inter) < 2:
+        return False
+    min_sz = min(len(toks_a), len(toks_b))
+    return len(inter) >= 3 or (len(inter) / max(1, min_sz)) >= 0.40
+
+
+def evaluate_p0_escalation(st: dict[str, Any]) -> dict[str, Any]:
+    """Detect stuck, same-class, or cyclic P0s exceeding 2 failed Carbon fix cycles.
+
+    Strictly applies to Code Loop (`loop_type == 'code'`; Paper Loop NEVER grants
+    Codex workspace-write). When triggered, instructs Neon to design the plan &
+    harness and dispatch Codex `gpt-6.2-astra` (`ultra`, `workspace-write`) to
+    execute the surgical fix under Neon's contract.
+    """
+    loop_type = st.get("loop_type")
+    term = st.get("termination") or {}
+    max_attempts = max(1, int(term.get("carbon_p0_escalation_attempts") or DEFAULT_CARBON_P0_ESCALATION_ATTEMPTS))
+    esc_model = str(term.get("escalation_codex_model") or DEFAULT_ESCALATION_CODEX_MODEL)
+    esc_effort = str(term.get("escalation_codex_effort") or DEFAULT_ESCALATION_CODEX_EFFORT)
+    wsl_root = str(st.get("wsl_project_root") or "<wsl_project_root>")
+
+    base_res: dict[str, Any] = {
+        "triggered": False,
+        "loop_type": loop_type,
+        "max_carbon_p0_attempts": max_attempts,
+        "consecutive_p0_rounds": 0,
+        "failed_carbon_cycles": 0,
+        "triggers": [],
+        "reasons": [],
+        "stuck_p0_ids": [],
+        "recommended_fixer": None,
+        "recommended_model": None,
+        "recommended_effort": None,
+        "recommended_sandbox": None,
+        "harness_owner": "Neon",
+        "command": None,
+    }
+    if loop_type != "code":
+        return base_res
+
+    rounds = list(st.get("rounds") or [])
+    if not rounds:
+        return base_res
+
+    open_p0s = [
+        item for item in (st.get("open_issues") or [])
+        if str(item.get("severity") or "").upper() == "P0" and item.get("status", "open") != "resolved"
+    ]
+    cur_round = int(rounds[-1].get("round") or len(rounds))
+    cur_p0_count = int(rounds[-1].get("p0_count") or 0)
+    if cur_p0_count == 0 and not open_p0s:
+        return base_res
+
+    # Consecutive trailing rounds ending with P0 > 0
+    p0_streak = 0
+    for r in reversed(rounds):
+        if int(r.get("p0_count") or 0) > 0:
+            p0_streak += 1
+        else:
+            break
+
+    # Historical P0 occurrences & resolved P0 signatures across rounds
+    hist_p0s: list[tuple[int, dict[str, Any], str | None, set[str]]] = []
+    resolved_by_round: dict[str, int] = {}
+    for r in rounds:
+        rnum = int(r.get("round") or 0)
+        for rid in (r.get("resolved_ids") or []):
+            resolved_by_round[str(rid)] = rnum
+        for item in (r.get("added_issues") or []):
+            if str(item.get("severity") or "").upper() == "P0":
+                fam, toks = _issue_family_tokens(item)
+                hist_p0s.append((rnum, item, fam, toks))
+
+    resolved_p0_sigs: list[tuple[int, str, str | None, set[str]]] = []
+    for rnum, item, fam, toks in hist_p0s:
+        iid = str(item.get("id") or "")
+        res_r = resolved_by_round.get(iid)
+        if res_r is not None:
+            resolved_p0_sigs.append((res_r, iid, fam, toks))
+
+    triggers: list[str] = []
+    reasons: list[str] = []
+    stuck_ids: set[str] = set()
+
+    # 1. Persistent open P0 ID across >= max_attempts fix cycles (e.g., opened R1, still open R3)
+    for item in open_p0s:
+        iid = str(item.get("id") or "")
+        opened_r = int(item.get("opened_round") or cur_round)
+        failed_cycles = cur_round - opened_r
+        if failed_cycles >= max_attempts:
+            if "persistent_p0_id" not in triggers:
+                triggers.append("persistent_p0_id")
+            stuck_ids.add(iid)
+            reasons.append(
+                f"P0 '{iid}' opened in round {opened_r} remains unresolved at round {cur_round} "
+                f"({failed_cycles} failed Carbon fix cycles >= {max_attempts})"
+            )
+
+    # 2. Reopened / cyclic P0 (same ID or same bug class was resolved earlier, then came back as P0!)
+    for item in open_p0s:
+        iid = str(item.get("id") or "")
+        opened_r = int(item.get("opened_round") or cur_round)
+        fam, toks = _issue_family_tokens(item)
+        for res_r, prev_id, prev_fam, prev_toks in resolved_p0_sigs:
+            if opened_r > res_r and (
+                (iid and iid == prev_id) or _same_bug_class(fam, toks, prev_fam, prev_toks)
+            ):
+                if "reopened_or_cyclic_p0" not in triggers:
+                    triggers.append("reopened_or_cyclic_p0")
+                stuck_ids.add(iid)
+                reasons.append(
+                    f"Cyclic P0 '{iid}' (round {opened_r}) re-triggered previously resolved P0 '{prev_id}' (resolved round {res_r})"
+                )
+                break
+
+    # 3. Same-class P0 recurring across >= max_attempts + 1 distinct rounds (>= 2 failed Carbon cycles)
+    for item in open_p0s:
+        iid = str(item.get("id") or "")
+        opened_r = int(item.get("opened_round") or cur_round)
+        fam, toks = _issue_family_tokens(item)
+        matched_rounds: set[int] = set(range(opened_r, cur_round + 1))
+        for rnum, h_item, h_fam, h_toks in hist_p0s:
+            if _same_bug_class(fam, toks, h_fam, h_toks):
+                matched_rounds.add(rnum)
+        if len(matched_rounds) >= max_attempts + 1:
+            if "same_class_p0_cluster" not in triggers:
+                triggers.append("same_class_p0_cluster")
+            stuck_ids.add(iid)
+            reasons.append(
+                f"Same-class P0 family around '{iid}' recurred across {len(matched_rounds)} distinct rounds "
+                f"{sorted(matched_rounds)} (>= {max_attempts} failed Carbon cycles)"
+            )
+
+    # 4. Consecutive P0 round streak >= max_attempts + 1 (catches rotating whack-a-mole P0s A->B->C)
+    if p0_streak >= max_attempts + 1:
+        if "consecutive_p0_round_streak" not in triggers:
+            triggers.append("consecutive_p0_round_streak")
+        for item in open_p0s:
+            if item.get("id"):
+                stuck_ids.add(str(item["id"]))
+        reasons.append(
+            f"{p0_streak} consecutive rounds ended with P0 > 0 "
+            f"({p0_streak - 1} consecutive Carbon fix cycles failed to clear P0s)"
+        )
+
+    base_res["consecutive_p0_rounds"] = p0_streak
+    base_res["failed_carbon_cycles"] = max(0, p0_streak - 1)
+    if not triggers:
+        return base_res
+
+    base_res.update({
+        "triggered": True,
+        "triggers": triggers,
+        "reasons": reasons,
+        "stuck_p0_ids": sorted(stuck_ids),
+        "recommended_fixer": "codex_workspace_write",
+        "recommended_model": esc_model,
+        "recommended_effort": esc_effort,
+        "recommended_sandbox": "workspace-write",
+        "harness_owner": "Neon",
+        "command": (
+            f'python3 "$HOME/.aris/relay-dir/loop_controller.py" run-codex "{wsl_root}" '
+            f'--loop-type code --sandbox workspace-write --model {esc_model} --effort {esc_effort} '
+            f'--prompt-file "<neon_astra_harness_prompt.md>" -o "<codex_astra_fix_report.md>"'
+        ),
+    })
+    return base_res
 
 
 def evaluate_termination(st: dict[str, Any], round_rec: dict[str, Any]) -> tuple[bool, list[str], str]:
@@ -1192,6 +1425,12 @@ def _record_round_core(
                     "status": "open",
                     "opened_round": round_num,
                 }
+                if item.get("category"):
+                    entry["category"] = str(item["category"])
+                elif item.get("family"):
+                    entry["category"] = str(item["family"])
+                if item.get("file"):
+                    entry["file"] = str(item["file"])
             else:
                 continue
             added_issues.append(entry)
@@ -1330,8 +1569,10 @@ def _record_round_core(
         st["rounds_since_human_ack"] = int(st.get("rounds_since_human_ack") or 0) + 1
 
         should_continue, stop_reasons, next_status = evaluate_termination(st, rec)
+        p0_escalation = evaluate_p0_escalation(st)
         st["status"] = next_status
         st["last_stop_reasons"] = stop_reasons
+        st["p0_escalation"] = p0_escalation
         save_state(root, st)
         st_after = json.loads(json.dumps(st))
 
@@ -1351,6 +1592,7 @@ def _record_round_core(
         "rounds_since_human_ack": int(st_after.get("rounds_since_human_ack") or 0),
         "status": st_after["status"],
         "remaining_open_issues": st_after["open_issues"],
+        "p0_escalation": st_after.get("p0_escalation") or evaluate_p0_escalation(st_after),
     }
 
 
@@ -2384,6 +2626,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                 "configured": bool(st_active),
                 "roadmap_md": str(root / "workflow" / "ROADMAP.md"),
                 "active_state": st_active or None,
+                "p0_escalation": evaluate_p0_escalation(st_active) if st_active else None,
                 "code_loop_configured": bool(st_code),
                 "paper_loop_configured": bool(st_paper),
             },

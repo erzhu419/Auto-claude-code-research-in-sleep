@@ -2400,6 +2400,120 @@ def test_pre_experiment_audit_gate_blocks_bypass_and_allows_audited_commits(
     assert "Plan Review ≠ Post-Build Code Review" in skill_md
     assert "check-pre-experiment" in skill_md
     assert "STRICTLY `< 150` changed code lines" in skill_md
+    assert "gpt-6.2-astra" in skill_md and "ultra" in skill_md and "Neon Harness" in skill_md
+
+
+def test_p0_anti_stuck_escalation_to_neon_harnessed_codex_astra_ultra(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify persistent, same-class, cyclic, and whack-a-mole P0s trigger Codex gpt-6.2-astra ultra after 2 Carbon failures."""
+    import loop_controller
+
+    # 1. Persistent P0 ID across 2 Carbon fix attempts (R1 open -> R2 still open -> R3 triggers!)
+    proj = tmp_path / "stuck_p0_proj"
+    proj.mkdir()
+    assert loop_controller.main(["configure", str(proj), "--loop-type", "code"]) == 0
+    capsys.readouterr()
+
+    # Round 1: discover P0-01
+    assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "r1", "--skip-codex-probe"]) == 0
+    capsys.readouterr()
+    assert loop_controller.main([
+        "record-round", str(proj), "--loop-type", "code",
+        "--verdict", "needs_targeted_fix", "--p0-count", "1", "--p1-count", "0",
+        "--open-issues-json", json.dumps([{"id": "P0-01", "severity": "P0", "category": "wormhole_cert", "summary": "虫洞证书越权续命 refit v1->v2"}]),
+    ]) == 0
+    r1_out = json.loads(capsys.readouterr().out)
+    assert r1_out["p0_escalation"]["triggered"] is False
+
+    # Round 2: after 1st Carbon attempt, P0-01 STILL open -> 1 failed cycle (< 2), not yet triggered
+    assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "r2", "--skip-codex-probe"]) == 0
+    capsys.readouterr()
+    assert loop_controller.main([
+        "record-round", str(proj), "--loop-type", "code",
+        "--verdict", "needs_targeted_fix", "--p0-count", "1", "--p1-count", "0",
+    ]) == 0
+    r2_out = json.loads(capsys.readouterr().out)
+    assert r2_out["p0_escalation"]["triggered"] is False
+
+    # Round 3: after 2nd Carbon attempt, P0-01 STILL open -> 2 failed cycles >= 2 -> TRIGGERED!
+    assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "r3", "--skip-codex-probe"]) == 0
+    capsys.readouterr()
+    assert loop_controller.main([
+        "record-round", str(proj), "--loop-type", "code",
+        "--verdict", "needs_targeted_fix", "--p0-count", "1", "--p1-count", "0",
+    ]) == 0
+    r3_out = json.loads(capsys.readouterr().out)
+    esc = r3_out["p0_escalation"]
+    assert esc["triggered"] is True
+    assert "persistent_p0_id" in esc["triggers"]
+    assert "consecutive_p0_round_streak" in esc["triggers"]
+    assert esc["recommended_model"] == "gpt-6.2-astra"
+    assert esc["recommended_effort"] == "ultra"
+    assert esc["recommended_sandbox"] == "workspace-write"
+    assert esc["harness_owner"] == "Neon"
+    assert "--model gpt-6.2-astra --effort ultra" in esc["command"]
+
+    # Opening Round 4 MUST inject the mandatory Neon-harness -> Codex astra ultra banner
+    assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "r4_astra", "--skip-codex-probe"]) == 0
+    nr4 = json.loads(capsys.readouterr().out)
+    ptxt4 = Path(nr4["prompt_injection_md"]).read_text(encoding="utf-8")
+    assert "MANDATORY P0 ANTI-STUCK ESCALATION" in ptxt4
+    assert "gpt-6.2-astra" in ptxt4 and "ultra" in ptxt4
+    assert "Neon STILL owns the full plan" in ptxt4
+
+    # Resolving P0-01 resets escalation cleanly to False
+    assert loop_controller.main([
+        "record-round", str(proj), "--loop-type", "code",
+        "--verdict", "milestone_passed", "--p0-count", "0", "--p1-count", "0",
+        "--resolved-id", "P0-01",
+    ]) == 0
+    r4_out = json.loads(capsys.readouterr().out)
+    assert r4_out["p0_escalation"]["triggered"] is False
+
+    # 2. Cyclic reopen (same bug class re-breaks after resolution) -> triggers reopened_or_cyclic_p0!
+    st_cyclic = {
+        "loop_type": "code",
+        "wsl_project_root": str(proj),
+        "termination": {"carbon_p0_escalation_attempts": 2},
+        "rounds": [
+            {"round": 1, "p0_count": 1, "resolved_ids": [], "added_issues": [{"id": "P0-A", "severity": "P0", "summary": "wormhole certificate donor guard stale refit"}]},
+            {"round": 2, "p0_count": 0, "resolved_ids": ["P0-A"], "added_issues": []},
+            {"round": 3, "p0_count": 1, "resolved_ids": [], "added_issues": [{"id": "P0-B", "severity": "P0", "summary": "wormhole certificate donor guard regressed on recertification"}]},
+        ],
+        "open_issues": [
+            {"id": "P0-B", "severity": "P0", "status": "open", "opened_round": 3, "summary": "wormhole certificate donor guard regressed on recertification"},
+        ],
+    }
+    esc_cyc = loop_controller.evaluate_p0_escalation(st_cyclic)
+    assert esc_cyc["triggered"] is True
+    assert "reopened_or_cyclic_p0" in esc_cyc["triggers"]
+    assert esc_cyc["recommended_model"] == "gpt-6.2-astra"
+
+    # 3. Same-class P0 cluster across 3 distinct rounds with different IDs (Chinese summaries)
+    st_same_cls = {
+        "loop_type": "code",
+        "wsl_project_root": str(proj),
+        "termination": {"carbon_p0_escalation_attempts": 2},
+        "rounds": [
+            {"round": 1, "p0_count": 1, "resolved_ids": [], "added_issues": [{"id": "P0-1", "severity": "P0", "summary": "虫洞证书越权续命检查遗漏"}]},
+            {"round": 2, "p0_count": 0, "resolved_ids": ["P0-1"], "added_issues": []},
+            {"round": 3, "p0_count": 1, "resolved_ids": [], "added_issues": [{"id": "P0-2", "severity": "P0", "summary": "虫洞证书重验边界异常"}]},
+            {"round": 4, "p0_count": 1, "resolved_ids": [], "added_issues": [{"id": "P0-3", "severity": "P0", "summary": "虫洞证书跨代失效未触发"}]},
+        ],
+        "open_issues": [
+            {"id": "P0-3", "severity": "P0", "status": "open", "opened_round": 4, "summary": "虫洞证书跨代失效未触发"},
+        ],
+    }
+    esc_cls = loop_controller.evaluate_p0_escalation(st_same_cls)
+    assert esc_cls["triggered"] is True
+    assert "same_class_p0_cluster" in esc_cls["triggers"]
+
+    # 4. Paper Loop MUST NEVER trigger Codex workspace-write escalation
+    st_paper = dict(st_cyclic, loop_type="paper")
+    esc_paper = loop_controller.evaluate_p0_escalation(st_paper)
+    assert esc_paper["triggered"] is False
+
 
 
 
