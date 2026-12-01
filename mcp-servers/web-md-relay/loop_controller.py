@@ -870,7 +870,7 @@ def build_round_prompt_injection(
             "- **True While-Loop Stop Rule**: Keep rolling continuously until EITHER (1) venue-tier submittable convergence (`P0=0`, truth/citation/De-AI/PDF-visual clean, `goal_achieved=yes`) OR (2) a genuine human decision gate (`strategic_fork`, `ping_pong`, `remind_after_rounds > 4`, large experiment confirmation). Never stop early just to politely ask."
         )
         lines.append(
-            "- **Origin Genesis Soul Check**: Preserve the project's first-principles intellectual lineage distilled in `paper/ORIGIN_GENESIS.md` (excavated from early `initial thought/` / `markdown/` / `md/` `*roadmap*`/`*answer*` docs) so multi-round revisions never sand the paper down into a soulless template imitation — while keeping motivation clearly separated from verified empirical claims."
+            "- **Origin Genesis Soul Check**: Preserve the project's first-principles intellectual lineage & co-created human–AI sparks distilled in `paper/ORIGIN_GENESIS.md` (excavated across early local docs, Antigravity chat transcripts, AND same-project ChatGPT Web / Gemini Web ideation threads — capturing both user intuitions and AI-co-evolved conceptual leaps) so multi-round revisions never sand the paper down into a soulless template imitation — while keeping ideation sparks clearly separated from verified empirical claims."
         )
         lines.append(
             "- **Distribution Support Rule**: Innovate freely *within* the anchor distribution; anything NONE of the anchors do (e.g., `.py` filenames, internal version/hash dumps, defensive audit disclaimers) is **OOD-forbidden**; anything most anchors include that we lack must be flagged explicitly as a structural gap (`<!-- DATA_NEEDED -->`)."

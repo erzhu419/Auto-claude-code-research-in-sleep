@@ -24,13 +24,18 @@ A paper is a **launch of one coherent technical story**, NOT a lab notebook or p
    - Replace vague words (`performance`, `large`, `fast`, `good results`) with concrete metrics (`return`, `latency`, `12.4% reduction`).
    - One paragraph = one job (topic sentence → support → takeaway/transition).
 
-### 1.5 Excavating & Weaving `ORIGIN_GENESIS.md` (第一性原理思想溯源 — 绝不做无灵魂范文仿制品)
+### 1.5 Excavating & Weaving `ORIGIN_GENESIS.md` (第一性原理思想溯源与跨端人机共创 Spark 挖掘 — 绝不做无灵魂范文仿制品)
 Late-stage engineering audits (`M10.x`, bug-fix logs, strict errata) easily bury a project's sharpest intellectual insight under dry patch bookkeeping. Meanwhile, imitating `1–2 Expert + 4–8 Offline Data` alone produces polished but generic prose.
-- **Where to dig**: Explicitly read the project's **earliest** thought documents — even if their timestamps are months older than the latest code — including `initial thought/`, `markdown/`, `md/`, `*roadmap*`, `*answer*`, `*idea*`, `*thought*`, `Gemini.md`, `Claude.md`.
-- **What to distill**: Extract the author's first-principles conceptual leaps and unifying analogies (e.g., how worst-case robustness generalizes to epistemic-vs-aleatoric uncertainty identification; how proofs decompose complex statements recursively into assumption chains; how coupled alternating optimization like $\pi^* = \arg\max Q^*$ illuminates co-evolving hypotheses and verifiers).
+- **Where to dig (Three Channels — Local Docs + Antigravity Chats + Same-Project ChatGPT/Gemini Web Chats)**:
+  1. **Local earliest documents** (ignore recency bias even if months older than latest code): `initial thought/`, `markdown/`, `md/`, `*roadmap*`, `*answer*`, `*idea*`, `*thought*`, `Gemini.md`, `Claude.md`, and early saved `workflow/03_diagnosis/*/03_web_*.md`.
+  2. **Antigravity conversation logs**: Earliest same-project `transcript.jsonl` / `transcript_full.jsonl` and brain artifacts (`*.md`) where the initial problem framing and architecture were debated.
+  3. **Same-project ChatGPT Web & Gemini Web conversations**: Same-project ChatGPT Project folders/threads and Gemini Web ideation chats (discovered via `web_relay_status` / `web_relay_list_tabs`, queried/read via `web-md-relay`, or inspected via `browser` subagent if early brainstorming lives only on the web).
+- **What to distill — Co-Created Human–AI "Sparks" (抓人机碰撞出的构思火花，不限于人说的话也不排除 AI 的洞见)**:
+  - Do NOT filter strictly by speaker! Harvest BOTH the user's raw intuitions, sharp questions, and cross-domain analogies AND the AI's co-constructed conceptual leaps, unifying abstractions, and reframings — **specifically the high-voltage intellectual sparks** (e.g., how worst-case robustness generalizes to epistemic-vs-aleatoric uncertainty identification; how proofs decompose complex statements recursively into assumption chains; how coupled alternating optimization like $\pi^* = \arg\max Q^*$ illuminates co-evolving hypotheses and verifiers), while discarding mundane debugging chatter.
+  - Record provenance (`local_doc` / `antigravity_chat` / `chatgpt_web` / `gemini_web`) next to each distilled spark in `paper/ORIGIN_GENESIS.md`.
 - **Where & how to weave it cleanly**:
-  - **Introduction & Method Rationale**: Use the first-principles chain to explain *why* this paradigm exists and *why* naive alternatives fail structurally — this gives referees an unforgettable conceptual hook.
-  - **Honest Boundary Separation**: Explicitly separate *guiding conceptual motivation / intellectual intuition* from *empirically verified claims* grounded in sealed result ledgers. Keep the soul bold and original; keep every quantitative claim 100% calibrated and verifiable.
+  - **Introduction & Method Rationale**: Use the first-principles spark chain to explain *why* this paradigm exists and *why* naive alternatives fail structurally — this gives referees an unforgettable conceptual hook.
+  - **Honest Boundary Separation**: Explicitly separate *guiding conceptual sparks / intellectual intuition* from *empirically verified claims* grounded in sealed result ledgers & proofs. Keep the soul bold and original; keep every quantitative claim 100% calibrated and verifiable.
 
 ---
 
