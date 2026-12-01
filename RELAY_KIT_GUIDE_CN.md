@@ -247,7 +247,7 @@ C:\Users\<你的Windows用户名>\.gemini\config\mcp_config.json
   ```bash
   python3 ~/.aris/relay-dir/loop_controller.py check-pre-experiment "<项目WSL路径>" --experiment-tier confirmation
   ```
-- **防循环 P0 卡死自动升级（Neon Harness → Codex `gpt-6.2-astra` @ `ultra`）**：代码闭环中若同一个 P0、同类 Bug 或打地鼠循环 P0 经 **Carbon 2 次修复仍未清零**，`loop_controller.py` 会自动点亮 `p0_escalation.triggered = true` 并注入下一轮提示词——停止让 Carbon 死磕，改由 **Neon 出完整根因方案与边界契约 harness `Codex gpt-6.2-astra (ultra, workspace-write)`** 精准干活，完成后由 Neon 核验 diff 与回归测试。
+- **三段式防循环 P0 熔断升级（Carbon ≤2 → Neon Harness `Codex gpt-6.2-astra @ ultra` ≤2 → `6 Pro` 架构会诊/人工暂停）**：代码闭环中若同一个 P0、同类 Bug 或打地鼠循环 P0 经 **Carbon 2 次修复仍未清零**，`loop_controller.py` 自动切到 `codex_astra_ultra` 阶段——停止让 Carbon 死磕，由 **Neon 出完整根因方案与边界契约 harness `Codex gpt-6.2-astra (ultra, workspace-write)`** 精准干活；若连 **Astra 连续 2 轮也未能清零**，自动触发 `architectural_escalation` + `strategic_fork` 熔断暂停，停止盲目硬改，转交 `ChatGPT Web 6 Pro` 做架构会诊或等待用户拍板。
 
 ### 7.3 可选：论文概念图 API 配置（仅 `paper-writing-relay` 渠道 C 需要）
 如果你希望在写论文时额外调用第三方兼容 OpenAI 接口的生图模型，请在 WSL 中手动创建仅本机可见的凭证文件（**切勿提交到 Git**）：

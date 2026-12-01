@@ -66,6 +66,7 @@ PRE_EXPERIMENT_PASSING_VERDICTS = {
     "pilot_ready", "pre_experiment_ok",
 }
 DEFAULT_CARBON_P0_ESCALATION_ATTEMPTS = 2
+DEFAULT_ASTRA_P0_ESCALATION_ATTEMPTS = 2
 DEFAULT_ESCALATION_CODEX_MODEL = "gpt-6.2-astra"
 DEFAULT_ESCALATION_CODEX_EFFORT = "ultra"
 _P0_FAMILY_STOPWORDS = {
@@ -140,6 +141,7 @@ CODE_LOOP_DEFAULTS: dict[str, Any] = {
         "pause_before_large_experiment": True,
         "pause_each_round": False,
         "carbon_p0_escalation_attempts": DEFAULT_CARBON_P0_ESCALATION_ATTEMPTS,
+        "astra_p0_escalation_attempts": DEFAULT_ASTRA_P0_ESCALATION_ATTEMPTS,
         "escalation_codex_model": DEFAULT_ESCALATION_CODEX_MODEL,
         "escalation_codex_effort": DEFAULT_ESCALATION_CODEX_EFFORT,
     },
@@ -715,10 +717,17 @@ def build_round_prompt_injection(
 
     if loop_type == "code":
         p0_esc = evaluate_p0_escalation(st)
-        if p0_esc.get("triggered"):
+        if p0_esc.get("stage") == "architectural_escalation":
+            lines.extend([
+                "## 0.5 MANDATORY ARCHITECTURAL ESCALATION — Stop Brute-Force Patching (ChatGPT Web `6 Pro` / Human Strategic Fork)",
+                f"- **Circuit Breaker Tripped**: `{', '.join(p0_esc.get('triggers') or [])}` — BOTH Carbon (`{p0_esc.get('max_carbon_p0_attempts')}` cycles) AND Neon-harnessed Codex `gpt-6.2-astra` (`ultra`, `{p0_esc.get('astra_failed_cycles')}/{p0_esc.get('max_astra_p0_attempts')}` cycles) failed to clear P0(s): `{', '.join(p0_esc.get('stuck_p0_ids') or ['(streak)'])}`.",
+                "- **Required Action**: **STOP looping Carbon OR Astra!** This is now an architectural/mathematical contradiction or a moving-goalpost reviewer dispute. Neon MUST package a concise diagnostic brief (root conflict + what Carbon and Astra already tried + `workflow/ROADMAP.md` north star) and either escalate to **ChatGPT Web `6 Pro`** for architectural diagnosis OR pause for **human strategic-fork decision**.",
+                "",
+            ])
+        elif p0_esc.get("triggered"):
             lines.extend([
                 "## 0.5 MANDATORY P0 ANTI-STUCK ESCALATION — Neon Harness -> Codex `gpt-6.2-astra` (`ultra`)",
-                f"- **Escalation Triggered**: `{', '.join(p0_esc.get('triggers') or [])}` (Carbon exceeded `{p0_esc.get('max_carbon_p0_attempts')}` failed P0 repair cycles; stop looping Carbon on this P0!).",
+                f"- **Escalation Triggered**: `{', '.join(p0_esc.get('triggers') or [])}` (Carbon exceeded `{p0_esc.get('max_carbon_p0_attempts')}` failed P0 repair cycles; Astra cycles used so far: `{p0_esc.get('astra_failed_cycles')}/{p0_esc.get('max_astra_p0_attempts')}`; stop looping Carbon on this P0!).",
                 f"- **Stuck / Cyclic P0 IDs**: `{', '.join(p0_esc.get('stuck_p0_ids') or ['(streak)'])}`",
                 "- **Strict Division of Labor**: **Neon STILL owns the full plan, diagnosis, architectural guardrails, and harness** — NEVER surrender strategy to Codex. Neon writes a tight Surgical Harness Prompt containing: (1) exact stuck/cyclic P0 IDs & reproduction commands, (2) summary of what Carbon already tried and why it failed/cycled, (3) exact Neon-approved design & allowed file whitelist, (4) hard ban on drifting from `workflow/ROADMAP.md` or deleting tests/features, (5) exact verification tests Astra must pass before returning diff + proof to Neon.",
                 f"- **Harness Execution Command (`gpt-6.2-astra` @ `ultra`, `workspace-write`)**:",
@@ -900,26 +909,33 @@ def _same_bug_class(
 
 
 def evaluate_p0_escalation(st: dict[str, Any]) -> dict[str, Any]:
-    """Detect stuck, same-class, or cyclic P0s exceeding 2 failed Carbon fix cycles.
+    """3-stage anti-stuck P0 escalation ladder (Code Loop ONLY; NEVER Paper Loop).
 
-    Strictly applies to Code Loop (`loop_type == 'code'`; Paper Loop NEVER grants
-    Codex workspace-write). When triggered, instructs Neon to design the plan &
-    harness and dispatch Codex `gpt-6.2-astra` (`ultra`, `workspace-write`) to
-    execute the surgical fix under Neon's contract.
+    Stage 0 (`normal`): Carbon `/swarm` handles up to 2 P0 repair cycles.
+    Stage 1 (`codex_astra_ultra`): After >=2 failed Carbon cycles (persistent ID,
+      cyclic reopen, same-class P0 cluster, or consecutive P0 streak), Neon writes
+      the plan & harness and dispatches Codex `gpt-6.2-astra` (`ultra`, `workspace-write`).
+    Stage 2 (`architectural_escalation`): If Codex `gpt-6.2-astra` (`ultra`) ALSO fails
+      >=2 cycles without clearing P0s, trip a hard `strategic_fork` pause so Neon
+      escalates to ChatGPT Web `6 Pro` architectural diagnosis or human decision.
     """
     loop_type = st.get("loop_type")
     term = st.get("termination") or {}
     max_attempts = max(1, int(term.get("carbon_p0_escalation_attempts") or DEFAULT_CARBON_P0_ESCALATION_ATTEMPTS))
+    max_astra_attempts = max(1, int(term.get("astra_p0_escalation_attempts") or DEFAULT_ASTRA_P0_ESCALATION_ATTEMPTS))
     esc_model = str(term.get("escalation_codex_model") or DEFAULT_ESCALATION_CODEX_MODEL)
     esc_effort = str(term.get("escalation_codex_effort") or DEFAULT_ESCALATION_CODEX_EFFORT)
     wsl_root = str(st.get("wsl_project_root") or "<wsl_project_root>")
 
     base_res: dict[str, Any] = {
         "triggered": False,
+        "stage": "normal",
         "loop_type": loop_type,
         "max_carbon_p0_attempts": max_attempts,
+        "max_astra_p0_attempts": max_astra_attempts,
         "consecutive_p0_rounds": 0,
         "failed_carbon_cycles": 0,
+        "astra_failed_cycles": 0,
         "triggers": [],
         "reasons": [],
         "stuck_p0_ids": [],
@@ -928,6 +944,8 @@ def evaluate_p0_escalation(st: dict[str, Any]) -> dict[str, Any]:
         "recommended_effort": None,
         "recommended_sandbox": None,
         "harness_owner": "Neon",
+        "escalate_to_web_or_human": False,
+        "trigger_strategic_fork": False,
         "command": None,
     }
     if loop_type != "code":
@@ -947,12 +965,14 @@ def evaluate_p0_escalation(st: dict[str, Any]) -> dict[str, Any]:
         return base_res
 
     # Consecutive trailing rounds ending with P0 > 0
-    p0_streak = 0
+    trailing_p0_rounds: list[dict[str, Any]] = []
     for r in reversed(rounds):
         if int(r.get("p0_count") or 0) > 0:
-            p0_streak += 1
+            trailing_p0_rounds.append(r)
         else:
             break
+    trailing_p0_rounds.reverse()
+    p0_streak = len(trailing_p0_rounds)
 
     # Historical P0 occurrences & resolved P0 signatures across rounds
     hist_p0s: list[tuple[int, dict[str, Any], str | None, set[str]]] = []
@@ -976,19 +996,21 @@ def evaluate_p0_escalation(st: dict[str, Any]) -> dict[str, Any]:
     triggers: list[str] = []
     reasons: list[str] = []
     stuck_ids: set[str] = set()
+    max_persistent_cycles = 0
 
     # 1. Persistent open P0 ID across >= max_attempts fix cycles (e.g., opened R1, still open R3)
     for item in open_p0s:
         iid = str(item.get("id") or "")
         opened_r = int(item.get("opened_round") or cur_round)
         failed_cycles = cur_round - opened_r
+        max_persistent_cycles = max(max_persistent_cycles, failed_cycles)
         if failed_cycles >= max_attempts:
             if "persistent_p0_id" not in triggers:
                 triggers.append("persistent_p0_id")
             stuck_ids.add(iid)
             reasons.append(
                 f"P0 '{iid}' opened in round {opened_r} remains unresolved at round {cur_round} "
-                f"({failed_cycles} failed Carbon fix cycles >= {max_attempts})"
+                f"({failed_cycles} failed fix cycles >= {max_attempts})"
             )
 
     # 2. Reopened / cyclic P0 (same ID or same bug class was resolved earlier, then came back as P0!)
@@ -1035,16 +1057,66 @@ def evaluate_p0_escalation(st: dict[str, Any]) -> dict[str, Any]:
                 stuck_ids.add(str(item["id"]))
         reasons.append(
             f"{p0_streak} consecutive rounds ended with P0 > 0 "
-            f"({p0_streak - 1} consecutive Carbon fix cycles failed to clear P0s)"
+            f"({p0_streak - 1} consecutive fix cycles failed to clear P0s)"
         )
 
+    # Count Astra failed cycles in current P0 sequence:
+    # (a) explicit `--fixer codex_astra_ultra` tags on trailing P0 rounds,
+    # (b) trailing P0 rounds occurring AFTER a prior round had already entered `codex_astra_ultra` stage,
+    # (c) total streak / persistent cycles beyond Carbon's cap (`max_attempts`).
+    explicit_astra_failures = sum(
+        1 for r in trailing_p0_rounds if str(r.get("fixer") or "").strip().lower() == "codex_astra_ultra"
+    )
+    prior_astra_stage_rounds = 0
+    for idx_r, r in enumerate(trailing_p0_rounds[:-1]):
+        if str(r.get("p0_escalation_stage") or "") in ("codex_astra_ultra", "architectural_escalation"):
+            prior_astra_stage_rounds = len(trailing_p0_rounds) - 1 - idx_r
+            break
+    overflow_astra_cycles = max(0, max(p0_streak - 1, max_persistent_cycles) - max_attempts)
+    astra_failed_cycles = max(explicit_astra_failures, prior_astra_stage_rounds, overflow_astra_cycles)
+
+    if explicit_astra_failures >= max_astra_attempts and not triggers:
+        triggers.append("astra_p0_cap_exceeded")
+        for item in open_p0s:
+            if item.get("id"):
+                stuck_ids.add(str(item["id"]))
+
     base_res["consecutive_p0_rounds"] = p0_streak
-    base_res["failed_carbon_cycles"] = max(0, p0_streak - 1)
+    base_res["failed_carbon_cycles"] = min(max_attempts, max(0, p0_streak - 1))
+    base_res["astra_failed_cycles"] = astra_failed_cycles
     if not triggers:
         return base_res
 
+    # Stage 2 Circuit Breaker: Astra ALSO failed >= max_astra_attempts cycles -> escalate to 6 Pro / Human strategic_fork!
+    if astra_failed_cycles >= max_astra_attempts:
+        if "astra_p0_cap_exceeded" not in triggers:
+            triggers.append("astra_p0_cap_exceeded")
+        reasons.append(
+            f"Codex {esc_model} ({esc_effort}) also failed {astra_failed_cycles} consecutive P0 cycle(s) "
+            f"(>= {max_astra_attempts}); stopping brute-force patching -> trigger strategic_fork for "
+            "ChatGPT Web 6 Pro architectural consultation or human decision."
+        )
+        base_res.update({
+            "triggered": True,
+            "stage": "architectural_escalation",
+            "triggers": triggers,
+            "reasons": reasons,
+            "stuck_p0_ids": sorted(stuck_ids),
+            "recommended_fixer": "chatgpt_web_6pro_or_human",
+            "recommended_model": "6 Pro",
+            "recommended_effort": "max",
+            "recommended_sandbox": "read-only",
+            "harness_owner": "Neon",
+            "escalate_to_web_or_human": True,
+            "trigger_strategic_fork": True,
+            "command": None,
+        })
+        return base_res
+
+    # Stage 1 Escalation: Neon Harness -> Codex gpt-6.2-astra (ultra, workspace-write)
     base_res.update({
         "triggered": True,
+        "stage": "codex_astra_ultra",
         "triggers": triggers,
         "reasons": reasons,
         "stuck_p0_ids": sorted(stuck_ids),
@@ -1053,6 +1125,8 @@ def evaluate_p0_escalation(st: dict[str, Any]) -> dict[str, Any]:
         "recommended_effort": esc_effort,
         "recommended_sandbox": "workspace-write",
         "harness_owner": "Neon",
+        "escalate_to_web_or_human": False,
+        "trigger_strategic_fork": False,
         "command": (
             f'python3 "$HOME/.aris/relay-dir/loop_controller.py" run-codex "{wsl_root}" '
             f'--loop-type code --sandbox workspace-write --model {esc_model} --effort {esc_effort} '
@@ -1109,6 +1183,15 @@ def evaluate_termination(st: dict[str, Any], round_rec: dict[str, Any]) -> tuple
     if term.get("pause_on_strategic_fork", True) and (strategic_fork or verdict == "strategic_fork"):
         reasons.append("strategic fork requires human decision")
         status = "paused"
+
+    if st.get("loop_type") == "code" and term.get("pause_on_strategic_fork", True):
+        p0_esc_term = evaluate_p0_escalation(st)
+        if p0_esc_term.get("trigger_strategic_fork"):
+            reasons.append(
+                "strategic_fork: P0 survived Carbon + Codex gpt-6.2-astra (ultra) repair cap "
+                "— escalate to ChatGPT Web 6 Pro architectural consultation or human decision"
+            )
+            status = "paused"
 
     # 2. Dual-Model Convergence Completion Gate (ALL required invariants must hold)
     if status != "paused":
@@ -1184,7 +1267,7 @@ def evaluate_termination(st: dict[str, Any], round_rec: dict[str, Any]) -> tuple
     # 4. Periodic human reminder after exceeding N continuous rounds (always AFTER completing full round)
     remind_after = int(term.get("remind_after_rounds") or 0)
     since_ack = int(st.get("rounds_since_human_ack") or 0)
-    if status == "active" and remind_after > 0 and since_ack > remind_after:
+    if status in ("active", "paused") and remind_after > 0 and since_ack > remind_after:
         reasons.append(
             f"human_reminder: completed {since_ack} continuous rounds (> {remind_after}-round threshold) "
             "without convergence; paused for manual intervention (stop or resume)"
@@ -1373,6 +1456,7 @@ def _record_round_core(
     tests_verified: bool | None = None,
     tier1_verdict: str | None = None,
     tier2_verdict: str | None = None,
+    fixer: str | None = None,
     summary: str = "",
 ) -> dict[str, Any]:
     lt = _resolve_loop_type(root, loop_type)
@@ -1564,12 +1648,15 @@ def _record_round_core(
             "summary": summary or "",
             "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         }
+        if fixer:
+            rec["fixer"] = str(fixer).strip().lower()
         existing_rounds.append(rec)
         st["rounds"] = existing_rounds
         st["rounds_since_human_ack"] = int(st.get("rounds_since_human_ack") or 0) + 1
 
-        should_continue, stop_reasons, next_status = evaluate_termination(st, rec)
         p0_escalation = evaluate_p0_escalation(st)
+        rec["p0_escalation_stage"] = p0_escalation.get("stage", "normal")
+        should_continue, stop_reasons, next_status = evaluate_termination(st, rec)
         st["status"] = next_status
         st["last_stop_reasons"] = stop_reasons
         st["p0_escalation"] = p0_escalation
@@ -1841,6 +1928,7 @@ def cmd_record_round(args: argparse.Namespace) -> int:
         tests_verified=tests_verified,
         tier1_verdict=args.tier1_verdict,
         tier2_verdict=args.tier2_verdict,
+        fixer=args.fixer,
         summary=args.summary or "",
     )
     print(json.dumps(out, ensure_ascii=False, indent=2))
@@ -2763,6 +2851,11 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--tests-failed", action="store_true")
     sp.add_argument("--tier1-verdict", help="Tier-1 Codex reviewer verdict (required for strict Code Loop completion)")
     sp.add_argument("--tier2-verdict", help="Tier-2 Web reviewer verdict (required for strict Code Loop completion)")
+    sp.add_argument(
+        "--fixer",
+        choices=["carbon", "codex_astra_ultra", "neon"],
+        help="Optional fixer attribution for this round (speeds up Stage-2 Astra circuit breaker tracking)",
+    )
     sp.add_argument("--summary")
     sp.set_defaults(func=cmd_record_round)
 

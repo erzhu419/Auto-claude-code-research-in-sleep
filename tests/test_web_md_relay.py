@@ -2525,6 +2525,233 @@ def test_p0_anti_stuck_escalation_to_neon_harnessed_codex_astra_ultra(
     st_paper = dict(st_cyclic, loop_type="paper")
     esc_paper = loop_controller.evaluate_p0_escalation(st_paper)
     assert esc_paper["triggered"] is False
+    assert esc_paper["stage"] == "normal"
+
+
+def test_p0_stage2_astra_circuit_breaker_and_strategic_fork(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify Stage 1 stays locked on Astra (never flips back to Carbon mid-P0) and Stage 2 trips strategic_fork pause after 2 failed Astra cycles."""
+    import loop_controller
+
+    # 1. Full 3-stage CLI flow with explicit --fixer tags & remind_after_rounds=0 (proving Stage 2 causes the pause)
+    proj = tmp_path / "stage2_explicit_proj"
+    proj.mkdir()
+    assert loop_controller.main([
+        "configure", str(proj), "--loop-type", "code",
+        "--remind-after-rounds", "0", "--max-rounds", "10",
+    ]) == 0
+    capsys.readouterr()
+
+    # R1: discover P0-01
+    assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "r1", "--skip-codex-probe"]) == 0
+    capsys.readouterr()
+    assert loop_controller.main([
+        "record-round", str(proj), "--loop-type", "code",
+        "--verdict", "needs_targeted_fix", "--p0-count", "1", "--p1-count", "0",
+        "--open-issues-json", json.dumps([{"id": "P0-01", "severity": "P0", "category": "solver_invariant", "summary": "conservation invariant broken under refit"}]),
+    ]) == 0
+    r1 = json.loads(capsys.readouterr().out)
+    assert r1["p0_escalation"]["stage"] == "normal"
+    assert r1["status"] == "active"
+
+    # R2: 1st Carbon repair attempt still P0 -> normal
+    assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "r2", "--skip-codex-probe"]) == 0
+    capsys.readouterr()
+    assert loop_controller.main([
+        "record-round", str(proj), "--loop-type", "code",
+        "--verdict", "needs_targeted_fix", "--p0-count", "1", "--p1-count", "0",
+        "--fixer", "carbon",
+    ]) == 0
+    r2 = json.loads(capsys.readouterr().out)
+    assert r2["p0_escalation"]["stage"] == "normal"
+    assert r2["status"] == "active"
+
+    # R3: 2nd Carbon repair attempt still P0 -> enters Stage 1 (codex_astra_ultra), stays active
+    assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "r3", "--skip-codex-probe"]) == 0
+    capsys.readouterr()
+    assert loop_controller.main([
+        "record-round", str(proj), "--loop-type", "code",
+        "--verdict", "needs_targeted_fix", "--p0-count", "1", "--p1-count", "0",
+        "--fixer", "carbon",
+    ]) == 0
+    r3 = json.loads(capsys.readouterr().out)
+    assert r3["p0_escalation"]["stage"] == "codex_astra_ultra"
+    assert r3["p0_escalation"]["astra_failed_cycles"] == 0
+    assert r3["p0_escalation"]["trigger_strategic_fork"] is False
+    assert r3["status"] == "active"
+    assert r3["should_continue"] is True
+
+    # R4: 1st Astra attempt still P0 -> MUST STAY locked on codex_astra_ultra (never switch back to Carbon!)
+    assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "r4_astra1", "--skip-codex-probe"]) == 0
+    capsys.readouterr()
+    assert loop_controller.main([
+        "record-round", str(proj), "--loop-type", "code",
+        "--verdict", "needs_targeted_fix", "--p0-count", "1", "--p1-count", "0",
+        "--fixer", "codex_astra_ultra",
+    ]) == 0
+    r4 = json.loads(capsys.readouterr().out)
+    assert r4["p0_escalation"]["stage"] == "codex_astra_ultra"
+    assert r4["p0_escalation"]["recommended_model"] == "gpt-6.2-astra"
+    assert r4["p0_escalation"]["recommended_effort"] == "ultra"
+    assert r4["p0_escalation"]["astra_failed_cycles"] == 1
+    assert r4["p0_escalation"]["trigger_strategic_fork"] is False
+    assert r4["status"] == "active"
+    assert r4["should_continue"] is True
+
+    # Opening R5 prompt pack must show Astra progress (1/2)
+    assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "r5_astra2", "--skip-codex-probe"]) == 0
+    nr5 = json.loads(capsys.readouterr().out)
+    ptxt5 = Path(nr5["prompt_injection_md"]).read_text(encoding="utf-8")
+    assert "MANDATORY P0 ANTI-STUCK ESCALATION" in ptxt5
+    assert "Astra cycles used so far: `1/2`" in ptxt5
+
+    # R5: 2nd Astra attempt still P0 -> TRIPS Stage 2 Circuit Breaker (architectural_escalation + auto strategic_fork pause!)
+    assert loop_controller.main([
+        "record-round", str(proj), "--loop-type", "code",
+        "--verdict", "needs_targeted_fix", "--p0-count", "1", "--p1-count", "0",
+        "--fixer", "codex_astra_ultra",
+    ]) == 0
+    r5 = json.loads(capsys.readouterr().out)
+    esc5 = r5["p0_escalation"]
+    assert esc5["stage"] == "architectural_escalation"
+    assert esc5["triggered"] is True
+    assert esc5["astra_failed_cycles"] == 2
+    assert esc5["max_astra_p0_attempts"] == 2
+    assert esc5["escalate_to_web_or_human"] is True
+    assert esc5["trigger_strategic_fork"] is True
+    assert "astra_p0_cap_exceeded" in esc5["triggers"]
+    assert esc5["recommended_fixer"] == "chatgpt_web_6pro_or_human"
+    assert esc5["recommended_model"] == "6 Pro"
+    assert esc5["command"] is None
+    assert r5["status"] == "paused"
+    assert r5["should_continue"] is False
+    assert any("strategic_fork" in reason for reason in r5["stop_reasons"])
+
+    # status reports paused + architectural_escalation cleanly
+    assert loop_controller.main(["status", str(proj), "--loop-type", "code"]) == 0
+    st5 = json.loads(capsys.readouterr().out)
+    assert st5["active_state"]["status"] == "paused"
+    assert st5["p0_escalation"]["stage"] == "architectural_escalation"
+    assert st5["p0_escalation"]["trigger_strategic_fork"] is True
+
+    # Manual next-round (after human/6 Pro consultation) emits MANDATORY ARCHITECTURAL ESCALATION banner; resolving P0 resets cleanly to normal
+    assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "r6_consult", "--skip-codex-probe"]) == 0
+    nr6 = json.loads(capsys.readouterr().out)
+    ptxt6 = Path(nr6["prompt_injection_md"]).read_text(encoding="utf-8")
+    assert "MANDATORY ARCHITECTURAL ESCALATION" in ptxt6
+    assert "STOP looping Carbon OR Astra!" in ptxt6
+
+    assert loop_controller.main([
+        "record-round", str(proj), "--loop-type", "code",
+        "--verdict", "milestone_passed", "--p0-count", "0", "--p1-count", "0",
+        "--resolved-id", "P0-01",
+    ]) == 0
+    r6 = json.loads(capsys.readouterr().out)
+    assert r6["p0_escalation"]["stage"] == "normal"
+    assert r6["p0_escalation"]["triggered"] is False
+    assert r6["p0_escalation"]["astra_failed_cycles"] == 0
+    assert r6["p0_escalation"]["trigger_strategic_fork"] is False
+    assert r6["status"] == "active"
+
+    # 2. Automatic progression WITHOUT --fixer flag (pure round progression R1->R5)
+    proj_auto = tmp_path / "stage2_auto_proj"
+    proj_auto.mkdir()
+    assert loop_controller.main([
+        "configure", str(proj_auto), "--loop-type", "code",
+        "--remind-after-rounds", "0", "--max-rounds", "10",
+    ]) == 0
+    capsys.readouterr()
+    stages_seen: list[tuple[int, str, int, str]] = []
+    for rnum in range(1, 6):
+        assert loop_controller.main(["next-round", str(proj_auto), "--loop-type", "code", "--slug", f"a{rnum}", "--skip-codex-probe"]) == 0
+        capsys.readouterr()
+        rec_argv = [
+            "record-round", str(proj_auto), "--loop-type", "code",
+            "--verdict", "needs_targeted_fix", "--p0-count", "1", "--p1-count", "0",
+        ]
+        if rnum == 1:
+            rec_argv += ["--open-issues-json", json.dumps([{"id": "P0-X", "severity": "P0", "summary": "leakage guard failed"}])]
+        assert loop_controller.main(rec_argv) == 0
+        out = json.loads(capsys.readouterr().out)
+        stages_seen.append((rnum, out["p0_escalation"]["stage"], out["p0_escalation"]["astra_failed_cycles"], out["status"]))
+    assert stages_seen == [
+        (1, "normal", 0, "active"),
+        (2, "normal", 0, "active"),
+        (3, "codex_astra_ultra", 0, "active"),
+        (4, "codex_astra_ultra", 1, "active"),
+        (5, "architectural_escalation", 2, "paused"),
+    ]
+
+    # 3. Proactive --fixer codex_astra_ultra x 2 on R1 & R2 trips Stage 2 immediately on R2
+    proj_proactive = tmp_path / "stage2_proactive_proj"
+    proj_proactive.mkdir()
+    assert loop_controller.main([
+        "configure", str(proj_proactive), "--loop-type", "code",
+        "--remind-after-rounds", "0", "--max-rounds", "10",
+    ]) == 0
+    capsys.readouterr()
+    assert loop_controller.main(["next-round", str(proj_proactive), "--loop-type", "code", "--slug", "p1", "--skip-codex-probe"]) == 0
+    capsys.readouterr()
+    assert loop_controller.main([
+        "record-round", str(proj_proactive), "--loop-type", "code",
+        "--verdict", "needs_targeted_fix", "--p0-count", "1", "--p1-count", "0",
+        "--fixer", "codex_astra_ultra",
+        "--open-issues-json", json.dumps([{"id": "P0-P", "severity": "P0", "summary": "hard mathematical deadlock"}]),
+    ]) == 0
+    p1_out = json.loads(capsys.readouterr().out)
+    assert p1_out["p0_escalation"]["stage"] == "normal"
+    assert p1_out["p0_escalation"]["astra_failed_cycles"] == 1
+    assert p1_out["status"] == "active"
+
+    assert loop_controller.main(["next-round", str(proj_proactive), "--loop-type", "code", "--slug", "p2", "--skip-codex-probe"]) == 0
+    capsys.readouterr()
+    assert loop_controller.main([
+        "record-round", str(proj_proactive), "--loop-type", "code",
+        "--verdict", "needs_targeted_fix", "--p0-count", "1", "--p1-count", "0",
+        "--fixer", "codex_astra_ultra",
+    ]) == 0
+    p2_out = json.loads(capsys.readouterr().out)
+    assert p2_out["p0_escalation"]["stage"] == "architectural_escalation"
+    assert "astra_p0_cap_exceeded" in p2_out["p0_escalation"]["triggers"]
+    assert p2_out["p0_escalation"]["trigger_strategic_fork"] is True
+    assert p2_out["status"] == "paused"
+
+    # 4. Cyclic reopen -> Astra x 2 -> Stage 2
+    st_cyc_s2 = {
+        "loop_type": "code",
+        "wsl_project_root": str(proj),
+        "termination": {"carbon_p0_escalation_attempts": 2, "astra_p0_escalation_attempts": 2},
+        "rounds": [
+            {"round": 1, "p0_count": 1, "resolved_ids": [], "added_issues": [{"id": "P0-A", "severity": "P0", "summary": "wormhole certificate donor guard stale refit"}], "p0_escalation_stage": "normal"},
+            {"round": 2, "p0_count": 0, "resolved_ids": ["P0-A"], "added_issues": [], "p0_escalation_stage": "normal"},
+            {"round": 3, "p0_count": 1, "resolved_ids": [], "added_issues": [{"id": "P0-B", "severity": "P0", "summary": "wormhole certificate donor guard regressed on recertification"}], "p0_escalation_stage": "codex_astra_ultra"},
+            {"round": 4, "p0_count": 1, "resolved_ids": [], "added_issues": [], "p0_escalation_stage": "codex_astra_ultra"},
+            {"round": 5, "p0_count": 1, "resolved_ids": [], "added_issues": []},
+        ],
+        "open_issues": [
+            {"id": "P0-B", "severity": "P0", "status": "open", "opened_round": 3, "summary": "wormhole certificate donor guard regressed on recertification"},
+        ],
+    }
+    esc_cyc_s2 = loop_controller.evaluate_p0_escalation(st_cyc_s2)
+    assert esc_cyc_s2["stage"] == "architectural_escalation"
+    assert esc_cyc_s2["astra_failed_cycles"] == 2
+    assert esc_cyc_s2["trigger_strategic_fork"] is True
+
+    # 5. Paper Loop MUST NEVER trigger Stage 1 or Stage 2 even with explicit astra tags
+    st_paper_s2 = dict(st_cyc_s2, loop_type="paper")
+    st_paper_s2["rounds"] = [dict(r, fixer="codex_astra_ultra") for r in st_cyc_s2["rounds"]]
+    esc_paper_s2 = loop_controller.evaluate_p0_escalation(st_paper_s2)
+    assert esc_paper_s2["stage"] == "normal"
+    assert esc_paper_s2["triggered"] is False
+    assert esc_paper_s2["trigger_strategic_fork"] is False
+
+    # 6. Skill doc parity check
+    skill_text = (REPO_ROOT / "skills" / "research-relay-workflow" / "SKILL.md").read_text(encoding="utf-8")
+    assert "architectural_escalation" in skill_text
+    assert "Stage-2 Circuit Breaker" in skill_text
+    assert "--fixer codex_astra_ultra" in skill_text
+
 
 
 

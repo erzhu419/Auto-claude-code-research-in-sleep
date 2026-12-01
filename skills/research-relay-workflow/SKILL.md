@@ -95,17 +95,18 @@ Do **NOT** mechanically force every minor iteration through `Carbon -> Codex -> 
 | :--- | :--- | :--- |
 | **New research directions, architectural changes, multi-module features, deep codebase/literature exploration, bounded parallel experiments** | **Gemini Carbon via `/swarm`** | See Swarm Dispatch Protocol below. Keeps long-context north-star momentum without stalling on micro-gates. |
 | **Localized, surgical precision defects found in review** (numerical stability, strict math/stat alignment, fixing data/eval leakage, subtle boundary bugs, strict regression-test hardening) | **Codex (`workspace-write`)** (`gpt-6.2-sol` / `gpt-6.2-astra`, unified 3-account pool) | **Mandatory Surgical Fix Contract**: Neon owns the plan & harness. Prompt MUST specify (1) exact approved defect IDs & allowed file scope ONLY, (2) hard ban on changing core research thesis/architecture or adding unapproved thresholds, (3) required test command + diff report back to Neon. Neon verifies diff & tests against `ROADMAP.md`. |
-| **Stuck / Same-Class / Cyclic P0 surviving > 2 Carbon fix attempts** (or `loop_controller.py` sets `p0_escalation.triggered == true`, Code Hub ONLY) | **Neon Harness → Codex `gpt-6.2-astra` (`ultra`, `workspace-write`)** | **Anti-Stuck P0 Escalation Rule (防循环卡死硬规则)**: Stop re-dispatching Carbon! See Escalation Protocol below. |
+| **Stuck / Same-Class / Cyclic P0 surviving > 2 Carbon fix attempts** (or `loop_controller.py` sets `p0_escalation.stage == "codex_astra_ultra"`, Code Hub ONLY) | **Neon Harness → Codex `gpt-6.2-astra` (`ultra`, `workspace-write`)** | **Anti-Stuck P0 Escalation Stage 1 (防循环卡死)**: Stop re-dispatching Carbon! Stay on Astra until P0 clears (do NOT switch back to Carbon mid-P0); max 2 Astra cycles. |
+| **P0 STILL unresolved after 2 Astra (`ultra`) cycles** (`p0_escalation.stage == "architectural_escalation"`, auto `strategic_fork` pause) | **ChatGPT Web `6 Pro` Architectural Diagnosis / Human Decision** | **Anti-Stuck P0 Circuit Breaker Stage 2**: Stop brute-force patching (neither Carbon nor Astra); diagnose underlying design/math conflict with `6 Pro` or pause for human decision. |
 | **Roadmap updates, triage/tie-break decisions, lightweight edits, handoff briefs, paper-wide prose edits** | **Neon Direct Edit** | Maintains narrative cohesion and single decision authority. |
 
-#### Anti-Stuck P0 Escalation & Anti-Codex-Pedantry Protocol (Code Hub ONLY — NEVER Paper Loop)
+#### Anti-Stuck P0 Escalation Ladder & Anti-Codex-Pedantry Protocol (Code Hub ONLY — NEVER Paper Loop)
 To prevent infinite `Codex read-only -> Carbon fix -> Codex re-audit -> P0 again` loops:
 1. **Step 1 — Filter False-P0 / Moving-Goalpost Pedantry First (Neon Authority)**:
    - Whenever `Codex read-only` re-audits a fix and raises a new or recurring P0, **Neon FIRST inspects primary code & tests against `workflow/ROADMAP.md`**.
    - If Codex is inventing off-roadmap micro-thresholds or moving the goalposts on a minor edge case, **Neon explicitly overrules/downgrades it to P2** with written rationale in `04_triage_decision.md` rather than looping forever.
-2. **Step 2 — Hard Escalation After 2 Failed Carbon P0 Attempts (`Neon Harness -> Codex gpt-6.2-astra @ ultra`)**:
-   - If a **genuine P0** (same P0 ID, same bug class/module family, cyclic reopen after prior resolution, OR `>= 3` consecutive audit rounds with `P0 > 0` — i.e., **> 2 Carbon repair attempts** failed to clear P0s, tracked both in-session AND automatically flagged by `loop_controller.py record-round` / `status` via `p0_escalation.triggered == true`):
-     - **STOP sending a 3rd Carbon attempt on that P0!**
+2. **Step 2 — Stage-1 Escalation After 2 Failed Carbon P0 Attempts (`Neon Harness -> Codex gpt-6.2-astra @ ultra`)**:
+   - If a **genuine P0** (same P0 ID, same bug class/module family, cyclic reopen after prior resolution, OR `>= 3` consecutive audit rounds with `P0 > 0` — i.e., **> 2 Carbon repair attempts** failed to clear P0s, tracked both in-session AND automatically flagged by `loop_controller.py record-round` / `status` via `p0_escalation.stage == "codex_astra_ultra"`):
+     - **STOP sending a 3rd Carbon attempt on that P0!** Stay on Astra until P0 clears (do NOT flip back to Carbon while the P0 remains open; pass `--fixer codex_astra_ultra` on `record-round`).
      - **Neon STILL owns the full plan, architectural spec, and harness** — NEVER surrender research strategy or open-ended refactoring to Astra!
      - Neon writes a crisp **Surgical Harness Prompt** (`neon_astra_harness_prompt.md`) specifying:
        1. Exact stuck/cyclic P0 IDs, failing assertions/reproduction commands, and root-cause hypothesis;
@@ -118,6 +119,11 @@ To prevent infinite `Codex read-only -> Carbon fix -> Codex re-audit -> P0 again
        wsl -- bash -lc 'python3 "$HOME/.aris/relay-dir/loop_controller.py" run-codex "<wsl_project_root>" --loop-type code --sandbox workspace-write --model gpt-6.2-astra --effort ultra --prompt-file "<neon_astra_harness_prompt.md>" -o "<codex_astra_fix_report.md>"'
        ```
      - After Astra finishes, **Neon independently verifies `git diff`, `ROADMAP.md` compliance, and full tests**, then runs a clean `read-only` confirmation pass (separate from Astra's write session) before proceeding to `6 Pro` / `check-pre-experiment`.
+3. **Step 3 — Stage-2 Circuit Breaker After 2 Failed Astra P0 Attempts (`Auto strategic_fork -> ChatGPT Web 6 Pro / Human`)**:
+   - If even **`Neon Harness + Codex gpt-6.2-astra (ultra)`** fails **2 consecutive repair cycles** to clear the P0 (`loop_controller.py` automatically transitions to `p0_escalation.stage == "architectural_escalation"` and **auto-pauses the loop with `strategic_fork`**):
+     - **STOP brute-force patching completely** (do NOT loop Astra a 3rd time and do NOT fall back to Carbon!).
+     - This signals an underlying mathematical/architectural contradiction or an irreconcilable reviewer dispute. Neon packages a concise conflict brief (what Carbon & Astra already tried + `workflow/ROADMAP.md` north star) and escalates to **ChatGPT Web `6 Pro`** for architectural consultation OR pauses to ask the user for a strategic decision.
+   - Once P0s clear to `0`, escalation resets automatically to `normal` (Carbon `/swarm` resumes for new features).
 
 ### Swarm Dispatch Protocol (Neon Coordinator -> Carbon Workers)
 
