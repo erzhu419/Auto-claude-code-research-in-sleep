@@ -72,8 +72,22 @@ Do **NOT** mechanically force every minor iteration through `Carbon -> Codex -> 
 | :--- | :--- | :--- |
 | **Evaluating overall construction quality, large multi-thousand-line changes, test/experiment results & logs, "what do these results mean & should we adjust the next step?"**, OR deep algorithmic/theoretical/architectural/reviewer-fatal critique | **ChatGPT Web `6 Pro` Max** (`web-md-relay`, reuse bound project thread if present, else `<project>-code-gpt`) — **DEFAULT for milestone/result evaluation** | First `commit` + `push` scoped changes (`auto_push: true`), then send **repo URL + branch + pushed `commit SHA` + changed-file summary + 1–3 key result/log/handoff files** so `6 Pro` can audit the actual implemented code against the plan and results (not just plans!). Save full Markdown reply + auto-download & auto-extract all `.zip` attachments; **Neon verifies web claims against local code** to filter partial views. |
 | **Targeted local forensic audit**: checking specific modules for silent cheating, data/eval leakage, metric-ledger mismatch, or subtle local edge-case bugs where Web `6 Pro` cannot inspect every local file | **Codex (`read-only`)** (`gpt-6.2-sol` / `astra`, auto-routed across `~/.codex-accounts/*`) | Scope prompt strictly to concrete code/data facts (NEVER ask Codex to judge big-picture strategy or interpret overall experimental direction). **Neon explicitly vetoes Codex's self-invented local thresholds or off-roadmap demands.** |
-| **Major milestone / pre-submission gate** | **Sequential Both**: Codex targeted local fact-check -> `6 Pro` deep review | Reserve dual-review for genuine milestones so `6 Pro` audits clean, verified ledgers instead of local noise. |
-| Small mechanical edit already proven by deterministic tests/invariants | **Skip external review** | Keep momentum high and avoid unnecessary context fragmentation. |
+| **Major milestone / pre-submission / pre-confirmation gate** | **Sequential Both**: Codex targeted local fact-check (`read-only`) -> `6 Pro` deep review | Mandatory before any frozen confirmation matrix, large paid sweep, or final code sign-off so `6 Pro` audits clean, verified code & ledgers instead of local noise. |
+| Tiny mechanical edit **STRICTLY `< 150` changed code lines** with **ZERO changes** to core algorithm, theory, objective, data splits, metrics, or experiment runners, already proven by deterministic tests | **Skip external review** | **Hard Anti-Skip Cap**: NEVER skip external review when changed code lines are `>= 300` (or `>= 150` touching core/runner/eval files), even if unit tests pass `100%`. |
+
+#### Mandatory Pre-Live-Experiment & Post-Build Audit Gate (硬红线 — NEVER Bypass!)
+1. **Plan Review ≠ Post-Build Code Review**: A prior ChatGPT `6 Pro` / Codex review of a *design blueprint or roadmap* (before code was written) **NEVER** waives post-build audit once the implementation is written!
+2. **Never Self-Write → Self-Test → Immediately Burn Paid/Large Live Experiments**:
+   - Passing unit tests (`pytest` 100% green) is **necessary, NEVER sufficient** to launch paid live LLM / multi-CLI / multi-hour GPU experiments on newly implemented code (`>= 300` lines, or `>= 150` lines touching core/runner/eval modules).
+   - **Before launching a small live `pilot`** on a new build: commit & push the build first, run at least **one post-build external audit** (`Codex read-only` forensic code/leakage check OR `ChatGPT Web 6 Pro` review on the pushed `HEAD` commit), and record it via `loop_controller.py record-round`.
+   - **Before launching ANY frozen `confirmation` matrix or `large_sweep`**: MUST complete **BOTH** post-build `Codex read-only` (`tier1_verdict`) AND `ChatGPT Web 6 Pro` (`tier2_verdict`) audits on the clean, frozen `HEAD` commit (covering both the built code AND pilot telemetry/results).
+   - **NEVER schedule multi-stage review deferral** in a plan/ruling (e.g., NEVER write *"Build -> Pilot -> Large Confirmation -> Review only at the end"*).
+3. **Mandatory Programmatic Gate Check (`loop_controller.py`)**:
+   - NEVER replace `workflow/loop_state_code.json` with a hand-written stub JSON — always manage it via `loop_controller.py configure / next-round / record-round`.
+   - Right BEFORE launching any paid/large live experiment (`pilot`, `confirmation`, or `large_sweep`), run the fail-closed code gate and proceed **ONLY on exit `0` (`allowed: true`)**:
+     ```bash
+     wsl -- bash -lc 'python3 "$HOME/.aris/relay-dir/loop_controller.py" check-pre-experiment "<wsl_project_root>" --experiment-tier <pilot|confirmation|large_sweep>'
+     ```
 
 ### 2B. Dynamic Execution / Fix Router (修改环节 — Who Implements or Fixes?)
 
@@ -206,7 +220,7 @@ python3 "$LOOP_CLI" configure "<current_workspace_path>" \
        2. Call `web_relay_rollover(alias=..., expected_model="6 Pro", switch_profile=true, reason="model_downgrade_failover")` (puts degraded profile in 3h cooldown, switches to the healthy alternate Chrome profile on clean `https://chatgpt.com/` so private Project URLs never 404 across accounts, selects `6 Pro` max, and rebinds the alias).
        3. Resend `[01_account_switch_brief.md, <current_key_docs...>]` via `web_relay_send` with `download_attachments=true`.
      - If NO healthy alternate Chrome profile remains: pause and alert the user with exact telemetry to switch ChatGPT Pro account manually before retrying.
-   - Intermediate rounds do **not** require running both Codex and Web Pro mechanically — Neon invokes whichever reviewer(s) and fixer(s) fit the round's actual risk. Only final convergence (or major milestones) requires multi-model verification sign-off.
+   - Intermediate rounds do **not** require running both Codex and Web Pro mechanically on tiny `< 150`-line mechanical edits — Neon invokes whichever reviewer(s) and fixer(s) fit the round's actual risk. However, **Post-Build builds (`>= 300` code lines or `>= 150` core/runner lines) and ALL Pre-Live-Experiment gates (`pilot` / `confirmation` / `large_sweep`) MUST pass `loop_controller.py check-pre-experiment`** before burning live compute/tokens, and final convergence / confirmation matrices always require dual-model sign-off.
    - Pause for the user ONLY after finishing a round when a genuine research decision arises (strategic fork, ping-pong disagreement, roadmap pivot, >4 continuous rounds reminder, budget exhaustion, or final convergence sign-off).
 3. **Record Round & Evaluate Convergence Gate**:
    ```bash

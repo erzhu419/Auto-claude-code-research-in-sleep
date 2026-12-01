@@ -238,11 +238,15 @@ C:\Users\<你的Windows用户名>\.gemini\config\mcp_config.json
      chmod +x ~/.local/bin/codex
      ```
 
-### 7.2 5 分钟子 Agent 防卡死巡检（`subagent_watchdog.py`）
-Skill 已自动内置看门狗规则：当你用 `/swarm` 或多个子 Agent 跑长任务时，主进程每 5 分钟会自动巡检一次是否有子任务静默卡死、报 429 或异常退出。你也可以随时手动查一次状态：
-```bash
-python3 ~/.aris/relay-dir/subagent_watchdog.py --conversation-id <会话ID> --stale-min 5
-```
+### 7.2 5 分钟子 Agent 防卡死巡检与开跑前强制审核门禁
+- **5 分钟 Watchdog（`subagent_watchdog.py`）**：Skill 已自动内置看门狗规则，使用 `/swarm` 或子 Agent 跑长任务时主进程每 5 分钟自动巡检是否有静默卡死、429 或异常退出。手动检查命令：
+  ```bash
+  python3 ~/.aris/relay-dir/subagent_watchdog.py --conversation-id <会话ID> --stale-min 5
+  ```
+- **付费/大规模实验前强制审稿门禁（`check-pre-experiment`）**：防止“写完几千行代码自测全绿后跳过 GPT/Codex 直接开烧付费实验”，代码级 fail-closed 门禁会在启动 `pilot` / `confirmation` / `large_sweep` 前核验当前 `HEAD` 是否已完成实现后的外部代码审稿（`Plan Review ≠ Code Review`）：
+  ```bash
+  python3 ~/.aris/relay-dir/loop_controller.py check-pre-experiment "<项目WSL路径>" --experiment-tier confirmation
+  ```
 
 ### 7.3 可选：论文概念图 API 配置（仅 `paper-writing-relay` 渠道 C 需要）
 如果你希望在写论文时额外调用第三方兼容 OpenAI 接口的生图模型，请在 WSL 中手动创建仅本机可见的凭证文件（**切勿提交到 Git**）：

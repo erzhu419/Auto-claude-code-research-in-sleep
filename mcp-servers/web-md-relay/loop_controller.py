@@ -46,6 +46,25 @@ TERMINAL_OR_PAUSED_STATUSES = {"completed", "paused", "budget_exhausted", "disab
 TERMINAL_STATUSES = {"completed", "budget_exhausted", "stopped_by_user"}
 COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 BATCH_DIR_RE = re.compile(r"^batch_\d+")
+EMPTY_GIT_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+PRE_EXPERIMENT_CODE_LINE_THRESHOLD = 300
+PRE_EXPERIMENT_CORE_TOUCH_LINE_THRESHOLD = 150
+CODE_FILE_SUFFIXES = {
+    ".py", ".js", ".ts", ".tsx", ".jsx", ".sh", ".bash",
+    ".c", ".cc", ".cpp", ".h", ".hpp", ".cu", ".cuh",
+    ".rs", ".go", ".java", ".jl", ".r", ".lean", ".sql",
+    ".yaml", ".yml", ".toml",
+}
+NON_CODE_PATH_SEGMENTS = ("workflow/", "docs/evidence/", ".git/")
+CORE_OR_RUNNER_HINTS = (
+    "/src/", "src/", "/scripts/", "scripts/", "runner", "benchmark",
+    "eval", "engine", "policy", "contract", "train", "experiment",
+)
+PRE_EXPERIMENT_PASSING_VERDICTS = {
+    "pass", "ok", "approved", "clean", "minor", "minor_revision",
+    "milestone_passed", "code_stage_complete", "ready_for_paper",
+    "pilot_ready", "pre_experiment_ok",
+}
 
 CODE_LOOP_DEFAULTS: dict[str, Any] = {
     "loop_type": "code",
@@ -721,6 +740,11 @@ def build_round_prompt_injection(
             "- **MUST FIX** all verified `P0` code bugs, data/eval leaks, cheating/shortcuts, numerical mismatches, and premature closures.",
             "- **PI FINAL AUTHORITY**: Antigravity (Gemini) owns breakthrough direction and final triage decisions; GPT's overly conservative scope-shrink suggestions may be overruled with written rationale in `04_triage_decision.md`.",
             "- Only escalate to Tier-2 ChatGPT Web Pro AFTER Tier-1 Codex clears local code/ledger defects.",
+            "",
+            "## 4. Pre-Live-Experiment & Post-Build Mandatory Audit Gate (Hard Anti-Bypass Rule)",
+            "- **Plan Review != Code Review**: A prior blueprint/plan review NEVER waives post-build code audit once implementation is written.",
+            "- **Quantified Anti-Skip Line**: NEVER skip external review when changed code lines >= `300` (or >= `150` touching core/runner/eval files), even when unit tests pass 100%.",
+            "- **Mandatory Gate Before Launching Paid/Large Live Experiments**: Run `loop_controller.py check-pre-experiment <project_root> --experiment-tier <pilot|confirmation|large_sweep>` before burning live LLM/CLI/GPU runs (requires post-build external audit on current `HEAD` for `pilot`, and BOTH Codex `tier1` + ChatGPT Web `6 Pro` `tier2` post-build audits on frozen `HEAD` for `confirmation`/`large_sweep`).",
         ])
     else:
         expert_anchors = st.get("expert_anchors") or []
@@ -2064,6 +2088,290 @@ def cmd_while_loop(args: argparse.Namespace) -> int:
     return 0
 
 
+def _is_code_file_path(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/").lstrip("./")
+    low = norm.lower()
+    for seg in NON_CODE_PATH_SEGMENTS:
+        if low.startswith(seg) or f"/{seg}" in low:
+            return False
+    return Path(norm).suffix.lower() in CODE_FILE_SUFFIXES
+
+
+def _is_core_or_runner_path(rel_path: str) -> bool:
+    low = rel_path.replace("\\", "/").lstrip("./").lower()
+    if low.startswith("tests/") or "/tests/" in low or Path(low).name.startswith("test_"):
+        return False
+    return any(h in low for h in CORE_OR_RUNNER_HINTS)
+
+
+def _sha_matches(a: str | None, b: str | None) -> bool:
+    if not is_valid_commit_sha(a) or not is_valid_commit_sha(b):
+        return False
+    al = str(a).strip().lower()
+    bl = str(b).strip().lower()
+    return al.startswith(bl) or bl.startswith(al)
+
+
+def _parse_git_numstat_code_lines(stdout: str) -> tuple[int, list[str]]:
+    total = 0
+    files: list[str] = []
+    for raw in stdout.splitlines():
+        parts = raw.split("\t")
+        if len(parts) < 3:
+            continue
+        added_s, deleted_s, rel = parts[0], parts[1], parts[-1]
+        if not _is_code_file_path(rel):
+            continue
+        files.append(rel)
+        if added_s.isdigit():
+            total += int(added_s)
+        if deleted_s.isdigit():
+            total += int(deleted_s)
+    return total, files
+
+
+def _git_code_diff_stats(root: Path, base_commit: str | None) -> dict[str, Any]:
+    head_sha = detect_git_commit(root)
+    committed_lines = 0
+    committed_files: list[str] = []
+    dirty_lines = 0
+    dirty_files: list[str] = []
+    effective_base = base_commit
+
+    if head_sha:
+        if not effective_base:
+            parent_cp = subprocess.run(
+                ["git", "-C", str(root), "rev-parse", "--verify", "HEAD~1"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            effective_base = parent_cp.stdout.strip() if parent_cp.returncode == 0 else EMPTY_GIT_TREE_SHA
+        if effective_base and not _sha_matches(effective_base, head_sha):
+            diff_cp = subprocess.run(
+                ["git", "-C", str(root), "diff", "--numstat", f"{effective_base}..HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if diff_cp.returncode == 0:
+                committed_lines, committed_files = _parse_git_numstat_code_lines(diff_cp.stdout)
+
+        wt_cp = subprocess.run(
+            ["git", "-C", str(root), "diff", "--numstat", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if wt_cp.returncode == 0:
+            wt_lines, wt_files = _parse_git_numstat_code_lines(wt_cp.stdout)
+            dirty_lines += wt_lines
+            dirty_files.extend(wt_files)
+
+        untracked_cp = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "--others", "--exclude-standard"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if untracked_cp.returncode == 0:
+            for rel in untracked_cp.stdout.splitlines():
+                rel = rel.strip()
+                if not rel or not _is_code_file_path(rel):
+                    continue
+                dirty_files.append(rel)
+                fpath = root / rel
+                try:
+                    dirty_lines += len(fpath.read_text(encoding="utf-8", errors="replace").splitlines())
+                except OSError:
+                    pass
+
+    all_files = sorted(set(committed_files + dirty_files))
+    core_files = [f for f in all_files if _is_core_or_runner_path(f)]
+    return {
+        "head_sha": head_sha,
+        "effective_base": effective_base,
+        "committed_code_lines": committed_lines,
+        "dirty_code_lines": dirty_lines,
+        "changed_code_lines": committed_lines + dirty_lines,
+        "changed_code_files": all_files,
+        "core_or_runner_files": core_files,
+        "core_or_runner_touched": bool(core_files),
+    }
+
+
+def evaluate_pre_experiment_gate(
+    root: Path,
+    *,
+    experiment_tier: str = "pilot",
+    base_commit: str | None = None,
+    code_line_threshold: int = PRE_EXPERIMENT_CODE_LINE_THRESHOLD,
+) -> dict[str, Any]:
+    """Programmatic anti-bypass gate blocking paid/large live experiments on unaudited builds.
+
+    Enforces:
+      1. Valid loop_controller-managed `workflow/loop_state_code.json` (rejects missing/hand-written stubs).
+      2. Plan Review != Post-Build Code Review (checks audit verdicts recorded against current `HEAD`).
+      3. Quantified anti-skip floor (`>= 300` changed code lines, or `>= 150` touching core/runner files):
+         - `pilot`: requires clean code tree + at least ONE passing post-build audit (`tier1` Codex OR `tier2` Web Pro) on `HEAD`.
+         - `confirmation` / `large_sweep`: requires clean code tree + BOTH passing post-build audits (`tier1` Codex AND `tier2` Web Pro) on frozen `HEAD`.
+    """
+    tier = (experiment_tier or "pilot").strip().lower()
+    if tier not in ("pilot", "confirmation", "large_sweep"):
+        raise ValueError(f"Unsupported experiment_tier: {experiment_tier!r}")
+
+    st = load_state(root, "code")
+    valid_state = (
+        isinstance(st, dict)
+        and st.get("loop_type") == "code"
+        and isinstance(st.get("rounds"), list)
+        and isinstance(st.get("termination"), dict)
+    )
+    if not valid_state:
+        return {
+            "ok": False,
+            "allowed": False,
+            "experiment_tier": tier,
+            "reasons": [
+                "unconfigured_or_stub_loop_state: workflow/loop_state_code.json is missing or a hand-written stub; "
+                "initialize with `loop_controller.py configure <root> --loop-type code` and record post-build audits."
+            ],
+            "next_action": "Run `loop_controller.py configure <root> --loop-type code`, run post-build external audit(s), and record via `record-round`.",
+        }
+
+    term = st.get("termination") or {}
+    steps = st.get("steps") or {}
+    stop_verdicts = {str(v).lower() for v in (term.get("stop_on_verdicts") or [])}
+    passing_verdicts = PRE_EXPERIMENT_PASSING_VERDICTS | stop_verdicts
+    rounds = list(st.get("rounds") or [])
+
+    need_codex_enabled = bool((steps.get("codex_audit") or {}).get("enabled", True))
+    need_web_enabled = bool((steps.get("web_audit") or {}).get("enabled", True))
+
+    last_any_audited_sha: str | None = None
+    last_dual_audited_sha: str | None = None
+    for r in rounds:
+        sha = r.get("commit_sha")
+        if not is_valid_commit_sha(sha) or int(r.get("p0_count") or 0) > 0:
+            continue
+        t1 = str(r.get("tier1_verdict") or "").strip().lower() in passing_verdicts
+        t2 = str(r.get("tier2_verdict") or "").strip().lower() in passing_verdicts
+        if t1 or t2:
+            last_any_audited_sha = str(sha)
+        if (t1 or not need_codex_enabled) and (t2 or not need_web_enabled):
+            last_dual_audited_sha = str(sha)
+
+    ref_base = base_commit or (
+        last_dual_audited_sha if tier in ("confirmation", "large_sweep") else last_any_audited_sha
+    )
+    diff_stats = _git_code_diff_stats(root, ref_base)
+    head_sha = diff_stats["head_sha"]
+
+    has_head_t1 = False
+    has_head_t2 = False
+    latest_head_p0 = 0
+    for r in rounds:
+        if not _sha_matches(r.get("commit_sha"), head_sha):
+            continue
+        p0_val = int(r.get("p0_count") or 0)
+        latest_head_p0 = p0_val
+        if p0_val > 0:
+            continue
+        if str(r.get("tier1_verdict") or "").strip().lower() in passing_verdicts:
+            has_head_t1 = True
+        if str(r.get("tier2_verdict") or "").strip().lower() in passing_verdicts:
+            has_head_t2 = True
+
+    reasons: list[str] = []
+    if not head_sha:
+        reasons.append("not_a_git_commit: cannot verify frozen HEAD commit before live experiment")
+    if latest_head_p0 > 0:
+        reasons.append(f"open_p0_on_head: latest audit on HEAD reported {latest_head_p0} unresolved P0 defect(s)")
+
+    changed_lines = int(diff_stats["changed_code_lines"])
+    dirty_lines = int(diff_stats["dirty_code_lines"])
+    core_touched = bool(diff_stats["core_or_runner_touched"])
+    exceeds_threshold = (
+        changed_lines >= code_line_threshold
+        or (core_touched and changed_lines >= PRE_EXPERIMENT_CORE_TOUCH_LINE_THRESHOLD)
+    )
+
+    if tier == "pilot":
+        if exceeds_threshold:
+            if dirty_lines > 0:
+                reasons.append(
+                    f"dirty_code_tree_before_pilot: {dirty_lines} uncommitted code lines; commit & audit before launching live pilot"
+                )
+            if not (has_head_t1 or has_head_t2):
+                prior_note = (
+                    f" (prior audit on {last_any_audited_sha[:9]} does NOT cover post-build HEAD {str(head_sha)[:9]}; Plan Review != Code Review)"
+                    if last_any_audited_sha and head_sha and not _sha_matches(last_any_audited_sha, head_sha)
+                    else ""
+                )
+                reasons.append(
+                    f"post_build_audit_required_before_pilot: {changed_lines} unaudited code lines changed{prior_note}; "
+                    "run at least Codex read-only audit or ChatGPT Web 6 Pro review on HEAD and record via `loop_controller.py record-round`."
+                )
+    else:
+        # confirmation / large_sweep: strict frozen dual-audit gate
+        if dirty_lines > 0:
+            reasons.append(
+                f"uncommitted_code_changes_before_frozen_{tier}: {dirty_lines} dirty code lines; commit, push, and dual-audit frozen HEAD first"
+            )
+        already_dual_covered = (
+            last_dual_audited_sha is not None
+            and head_sha is not None
+            and (_sha_matches(last_dual_audited_sha, head_sha) or changed_lines == 0)
+            and dirty_lines == 0
+        )
+        if not already_dual_covered:
+            if need_codex_enabled and not has_head_t1:
+                reasons.append(
+                    f"missing_post_build_codex_tier1_audit: frozen {tier} on HEAD {str(head_sha)[:9]} requires passing Codex read-only `tier1_verdict` "
+                    f"({changed_lines} unaudited code lines since last dual-audited commit)"
+                )
+            if need_web_enabled and not has_head_t2:
+                reasons.append(
+                    f"missing_post_build_web_tier2_audit: frozen {tier} on HEAD {str(head_sha)[:9]} requires passing ChatGPT Web 6 Pro `tier2_verdict` "
+                    f"({changed_lines} unaudited code lines since last dual-audited commit)"
+                )
+
+    allowed = len(reasons) == 0
+    return {
+        "ok": allowed,
+        "allowed": allowed,
+        "experiment_tier": tier,
+        "head_sha": head_sha,
+        "last_any_audited_sha": last_any_audited_sha,
+        "last_dual_audited_sha": last_dual_audited_sha,
+        "has_head_tier1_audit": has_head_t1,
+        "has_head_tier2_audit": has_head_t2,
+        "diff_stats": diff_stats,
+        "thresholds": {
+            "code_line_threshold": code_line_threshold,
+            "core_touch_line_threshold": PRE_EXPERIMENT_CORE_TOUCH_LINE_THRESHOLD,
+        },
+        "reasons": reasons,
+        "next_action": (
+            f"CLEAR: proceed to launch {tier} experiment on frozen HEAD {str(head_sha)[:9]}."
+            if allowed
+            else "BLOCKED: run required post-build external audit(s) on committed HEAD and record with `loop_controller.py record-round` before launching live experiment."
+        ),
+    }
+
+
+def cmd_check_pre_experiment(args: argparse.Namespace) -> int:
+    root = daemon.normalize_local_path(args.project_root)
+    res = evaluate_pre_experiment_gate(
+        root,
+        experiment_tier=args.experiment_tier,
+        base_commit=args.base_commit,
+        code_line_threshold=args.threshold,
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res["allowed"] else 2
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     root = daemon.normalize_local_path(args.project_root)
     st_code = load_state(root, "code")
@@ -2227,6 +2535,21 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--note", help="Human guidance note logged on resume")
     sp.add_argument("--force", action="store_true")
     sp.set_defaults(func=cmd_resume)
+
+    sp = sub.add_parser(
+        "check-pre-experiment",
+        help="Fail-closed anti-bypass gate verifying post-build external audit before launching paid/large live experiments",
+    )
+    sp.add_argument("project_root")
+    sp.add_argument(
+        "--experiment-tier",
+        choices=["pilot", "confirmation", "large_sweep"],
+        default="pilot",
+        help="Experiment tier: pilot (requires >=1 post-build audit when >=300 code lines changed) or confirmation/large_sweep (requires frozen HEAD + dual Codex+Web audit)",
+    )
+    sp.add_argument("--base-commit", help="Optional explicit base commit SHA for diff line counting")
+    sp.add_argument("--threshold", type=int, default=PRE_EXPERIMENT_CODE_LINE_THRESHOLD, help="Changed code-line threshold requiring post-build audit (default 300)")
+    sp.set_defaults(func=cmd_check_pre_experiment)
 
     sp = sub.add_parser("status", help="Show code & paper loop configurations, round counts, and open issues")
     sp.add_argument("project_root")

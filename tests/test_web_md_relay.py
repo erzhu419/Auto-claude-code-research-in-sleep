@@ -2186,5 +2186,222 @@ def test_default_web_timeout_is_40_minutes(tmp_path: Path, monkeypatch: pytest.M
     asyncio.run(check_daemon_default())
 
 
+def test_pre_experiment_audit_gate_blocks_bypass_and_allows_audited_commits(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify programmatic Pre-Live-Experiment gate blocks unaudited builds & hand-written stubs."""
+    import subprocess
+    import loop_controller
+
+    proj = tmp_path / "demo_proj"
+    proj.mkdir()
+
+    def _git(*args: str) -> str:
+        cp = subprocess.run(
+            ["git", "-C", str(proj), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return cp.stdout.strip()
+
+    _git("init")
+    _git("config", "user.email", "alice@example.com")
+    _git("config", "user.name", "Alice")
+    (proj / "README.md").write_text("# Demo\n", encoding="utf-8")
+    _git("add", "README.md")
+    _git("commit", "-m", "init plan commit")
+    sha_plan = _git("rev-parse", "HEAD")
+
+    # 1. Hand-written stub loop_state_code.json MUST fail closed (exit 2)
+    wf = proj / "workflow"
+    wf.mkdir(parents=True)
+    (wf / "loop_state_code.json").write_text(
+        json.dumps({"branch": "main", "phase": "U3", "status": "in_progress"}),
+        encoding="utf-8",
+    )
+    rc_stub = loop_controller.main(["check-pre-experiment", str(proj), "--experiment-tier", "pilot"])
+    out_stub = json.loads(capsys.readouterr().out)
+    assert rc_stub == 2 and out_stub["allowed"] is False
+    assert any("unconfigured_or_stub_loop_state" in r for r in out_stub["reasons"])
+
+    # 2. Properly configure code loop and record a Plan Review on sha_plan
+    assert loop_controller.main(["configure", str(proj), "--loop-type", "code", "--reset"]) == 0
+    capsys.readouterr()
+    assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "plan", "--skip-codex-probe"]) == 0
+    nr1 = json.loads(capsys.readouterr().out)
+    ptxt = Path(nr1["prompt_injection_md"]).read_text(encoding="utf-8")
+    assert "Plan Review != Code Review" in ptxt
+    assert "check-pre-experiment" in ptxt
+    assert (
+        loop_controller.main(
+            [
+                "record-round",
+                str(proj),
+                "--loop-type",
+                "code",
+                "--verdict",
+                "milestone_passed",
+                "--p0-count",
+                "0",
+                "--p1-count",
+                "0",
+                "--commit-sha",
+                sha_plan,
+                "--tier1-verdict",
+                "pass",
+                "--tier2-verdict",
+                "pass",
+                "--tests-passed",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    # 3. Implement 350 lines of core engine code in a NEW post-build commit (sha_build)
+    (proj / "src").mkdir()
+    (proj / "src" / "engine.py").write_text(
+        "\n".join(f"VAL_{i} = {i}" for i in range(350)) + "\n",
+        encoding="utf-8",
+    )
+    _git("add", "src/engine.py")
+    _git("commit", "-m", "implement 350-line U3 core")
+    sha_build = _git("rev-parse", "HEAD")
+
+    # Plan Review on sha_plan MUST NOT waive post-build audit on sha_build!
+    rc_pilot_blk = loop_controller.main(["check-pre-experiment", str(proj), "--experiment-tier", "pilot"])
+    out_pilot_blk = json.loads(capsys.readouterr().out)
+    assert rc_pilot_blk == 2 and out_pilot_blk["allowed"] is False
+    assert out_pilot_blk["diff_stats"]["committed_code_lines"] == 350
+    assert any("post_build_audit_required_before_pilot" in r for r in out_pilot_blk["reasons"])
+    assert any("Plan Review != Code Review" in r for r in out_pilot_blk["reasons"])
+
+    rc_conf_blk = loop_controller.main(["check-pre-experiment", str(proj), "--experiment-tier", "confirmation"])
+    out_conf_blk = json.loads(capsys.readouterr().out)
+    assert rc_conf_blk == 2 and out_conf_blk["allowed"] is False
+    assert any("missing_post_build_codex_tier1_audit" in r for r in out_conf_blk["reasons"])
+    assert any("missing_post_build_web_tier2_audit" in r for r in out_conf_blk["reasons"])
+
+    # 4. Record post-build Codex Tier-1 pass on sha_build -> pilot ALLOWED, confirmation STILL BLOCKED (missing Web Tier-2)
+    assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "codex_check", "--skip-codex-probe"]) == 0
+    capsys.readouterr()
+    assert (
+        loop_controller.main(
+            [
+                "record-round",
+                str(proj),
+                "--loop-type",
+                "code",
+                "--verdict",
+                "pilot_ready",
+                "--p0-count",
+                "0",
+                "--p1-count",
+                "0",
+                "--commit-sha",
+                sha_build,
+                "--tier1-verdict",
+                "pass",
+                "--tests-passed",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    rc_pilot_ok = loop_controller.main(["check-pre-experiment", str(proj), "--experiment-tier", "pilot"])
+    out_pilot_ok = json.loads(capsys.readouterr().out)
+    assert rc_pilot_ok == 0 and out_pilot_ok["allowed"] is True
+
+    rc_conf_still_blk = loop_controller.main(["check-pre-experiment", str(proj), "--experiment-tier", "confirmation"])
+    out_conf_still_blk = json.loads(capsys.readouterr().out)
+    assert rc_conf_still_blk == 2 and out_conf_still_blk["allowed"] is False
+    assert any("missing_post_build_web_tier2_audit" in r for r in out_conf_still_blk["reasons"])
+
+    # 5. A newer round finding P0=1 on sha_build MUST re-block even pilot!
+    assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "web_p0", "--skip-codex-probe"]) == 0
+    capsys.readouterr()
+    assert (
+        loop_controller.main(
+            [
+                "record-round",
+                str(proj),
+                "--loop-type",
+                "code",
+                "--verdict",
+                "needs_targeted_fix",
+                "--p0-count",
+                "1",
+                "--p1-count",
+                "0",
+                "--new-issue",
+                "P0:leak",
+                "--commit-sha",
+                sha_build,
+                "--tier2-verdict",
+                "major_revision",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    p0_issue_id = loop_controller.load_state(proj, "code")["open_issues"][0]["id"]
+    rc_reblk = loop_controller.main(["check-pre-experiment", str(proj), "--experiment-tier", "pilot"])
+    out_reblk = json.loads(capsys.readouterr().out)
+    assert rc_reblk == 2 and out_reblk["allowed"] is False
+    assert any("open_p0_on_head" in r for r in out_reblk["reasons"])
+
+    # 6. Dual-audit pass on sha_build -> confirmation ALLOWED, and docs/evidence-only commit preserves ALLOWED
+    assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "dual_ok", "--skip-codex-probe"]) == 0
+    capsys.readouterr()
+    assert (
+        loop_controller.main(
+            [
+                "record-round",
+                str(proj),
+                "--loop-type",
+                "code",
+                "--verdict",
+                "milestone_passed",
+                "--p0-count",
+                "0",
+                "--p1-count",
+                "0",
+                "--resolved-id",
+                p0_issue_id,
+                "--commit-sha",
+                sha_build,
+                "--tier1-verdict",
+                "pass",
+                "--tier2-verdict",
+                "pass",
+                "--tests-passed",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    rc_conf_ok = loop_controller.main(["check-pre-experiment", str(proj), "--experiment-tier", "confirmation"])
+    out_conf_ok = json.loads(capsys.readouterr().out)
+    assert rc_conf_ok == 0 and out_conf_ok["allowed"] is True
+
+    (proj / "docs" / "evidence").mkdir(parents=True)
+    (proj / "docs" / "evidence" / "pilot_summary.json").write_text('{"ok": true}\n', encoding="utf-8")
+    _git("add", "docs/evidence/pilot_summary.json")
+    _git("commit", "-m", "record pilot evidence only")
+    rc_ev_ok = loop_controller.main(["check-pre-experiment", str(proj), "--experiment-tier", "confirmation"])
+    out_ev_ok = json.loads(capsys.readouterr().out)
+    assert rc_ev_ok == 0 and out_ev_ok["allowed"] is True
+
+    # 7. Verify SKILL.md contains the hardened Pre-Live-Experiment anti-bypass rules
+    repo_root = Path(__file__).resolve().parents[1]
+    skill_md = (repo_root / "skills" / "research-relay-workflow" / "SKILL.md").read_text(encoding="utf-8")
+    assert "Plan Review ≠ Post-Build Code Review" in skill_md
+    assert "check-pre-experiment" in skill_md
+    assert "STRICTLY `< 150` changed code lines" in skill_md
+
+
+
 
 
