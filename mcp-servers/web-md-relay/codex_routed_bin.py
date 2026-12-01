@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -29,6 +30,63 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import codex_account_router as router  # noqa: E402
+
+_FEATURE_PLUGINS_RE = re.compile(r"^features\.plugins\s*=")
+_FEATURE_REMOTE_PLUGIN_RE = re.compile(r"^features\.remote_plugin\s*=")
+
+
+def inject_anti_plugin_leak_flags(
+    args: Sequence[str],
+    parsed: Optional[router.ParsedCodexArgv] = None,
+) -> List[str]:
+    """Prevent Codex CLI automated runs from repeatedly downloading ~38 MB remote plugins into temp CODEX_HOME.
+
+    Injects global `-c features.plugins=false` and `-c features.remote_plugin=false` before the subcommand
+    for non-passthrough automated execution forms (`exec`, `e`, `review`, `resume`, `fork`, `--ephemeral`),
+    unless explicitly opted in via `CODEX_ROUTER_ALLOW_REMOTE_PLUGINS=1` or explicit caller flags.
+    """
+    arg_list = list(args)
+    if os.environ.get("CODEX_ROUTER_ALLOW_REMOTE_PLUGINS", "").strip().lower() in ("1", "true", "yes"):
+        return arg_list
+
+    eff_parsed = parsed if parsed is not None else router.parse_codex_argv(arg_list)
+    if eff_parsed.kind not in ("exec_new", "resume", "fork") and not eff_parsed.is_ephemeral:
+        return arg_list
+
+    has_plugins = False
+    has_remote_plugin = False
+    i = 0
+    while i < len(arg_list):
+        tok = arg_list[i]
+        if tok == "--":
+            break
+        opt_name, sep, inline_val = tok.partition("=")
+        if opt_name in ("-c", "--config"):
+            val = inline_val if sep else (arg_list[i + 1] if i + 1 < len(arg_list) else "")
+            val_s = val.strip()
+            if _FEATURE_PLUGINS_RE.match(val_s):
+                has_plugins = True
+            elif _FEATURE_REMOTE_PLUGIN_RE.match(val_s):
+                has_remote_plugin = True
+            i += 1 if sep else 2
+            continue
+        if opt_name in ("--enable", "--disable"):
+            val = inline_val if sep else (arg_list[i + 1] if i + 1 < len(arg_list) else "")
+            val_s = val.strip()
+            if val_s == "plugins":
+                has_plugins = True
+            elif val_s == "remote_plugin":
+                has_remote_plugin = True
+            i += 1 if sep else 2
+            continue
+        i += 1
+
+    injected: List[str] = []
+    if not has_plugins:
+        injected.extend(["-c", "features.plugins=false"])
+    if not has_remote_plugin:
+        injected.extend(["-c", "features.remote_plugin=false"])
+    return injected + arg_list
 
 
 def extract_resume_thread_id(argv: Sequence[str]) -> Optional[str]:
@@ -360,10 +418,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         eff_ws = parsed.effective_cwd or os.getcwd()
         capture_spec = (alias, codex_home, email, eff_ws, root)
 
+    final_args = inject_anti_plugin_leak_flags(args, parsed)
+
     rc = 1
     try:
         rc, _ = run_supervised_codex(
-            [real_codex, *args],
+            [real_codex, *final_args],
             env=env,
             capture_thread_for=capture_spec,
         )

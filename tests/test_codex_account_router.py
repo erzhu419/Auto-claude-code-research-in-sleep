@@ -1979,6 +1979,116 @@ def test_global_manual_override_pin_priority_strict_and_until_redeem(
     assert router.get_manual_override(pool) is None
 
 
+def test_global_anti_plugin_traffic_leak_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify automated Codex runs disable features.plugins & features.remote_plugin globally (preventing 38 MB/call oaiusercontent leaks) while honoring explicit opt-in and passthrough commands."""
+    monkeypatch.delenv("CODEX_ROUTER_ALLOW_REMOTE_PLUGINS", raising=False)
+
+    # 1. Automated execution forms get global `-c features.plugins=false -c features.remote_plugin=false`
+    for sample in (
+        ["exec", "--ephemeral", "-m", "gpt-6.2-sol", "-"],
+        ["exec", "resume", "tid-123", "-"],
+        ["exec", "fork", "tid-123"],
+        ["review", "--uncommitted"],
+        ["resume", "--last"],
+    ):
+        out = routed_bin.inject_anti_plugin_leak_flags(sample)
+        assert out[:4] == ["-c", "features.plugins=false", "-c", "features.remote_plugin=false"]
+        assert out[4:] == sample
+
+    # 2. Passthrough & bare interactive CLI forms are NEVER mutated
+    for passthrough in (
+        ["--version"],
+        ["--help"],
+        ["exec", "--help"],
+        ["plugin", "list"],
+        ["login"],
+        ["app-server", "--stdio"],
+        [],
+    ):
+        assert routed_bin.inject_anti_plugin_leak_flags(passthrough) == passthrough
+
+    # 3. Respect explicit caller feature flags & never scan past `--` prompt text
+    explicit_one = routed_bin.inject_anti_plugin_leak_flags(["exec", "-c", "features.plugins=true", "prompt"])
+    assert explicit_one == ["-c", "features.remote_plugin=false", "exec", "-c", "features.plugins=true", "prompt"]
+
+    explicit_both = routed_bin.inject_anti_plugin_leak_flags(
+        ["exec", "--enable", "plugins", "--config=features.remote_plugin=true", "prompt"]
+    )
+    assert explicit_both == ["exec", "--enable", "plugins", "--config=features.remote_plugin=true", "prompt"]
+
+    # Flags appearing inside prompt text AFTER `--` must NOT suppress the guard
+    after_ddash = routed_bin.inject_anti_plugin_leak_flags(
+        ["exec", "--", "-c", "features.plugins=true", "-c", "features.remote_plugin=true"]
+    )
+    assert after_ddash[:4] == ["-c", "features.plugins=false", "-c", "features.remote_plugin=false"]
+
+    # 4. Env escape hatch CODEX_ROUTER_ALLOW_REMOTE_PLUGINS=1 disables injection cleanly
+    monkeypatch.setenv("CODEX_ROUTER_ALLOW_REMOTE_PLUGINS", "1")
+    assert routed_bin.inject_anti_plugin_leak_flags(["exec", "--ephemeral", "hi"]) == ["exec", "--ephemeral", "hi"]
+    monkeypatch.delenv("CODEX_ROUTER_ALLOW_REMOTE_PLUGINS", raising=False)
+
+    # 5. End-to-end fake-codex execution check for BOTH routed mode AND CODEX_ROUTER_DISABLED=1 (isolated temp CODEX_HOME)
+    argv_log = tmp_path / "captured_argv.jsonl"
+    fake_codex = tmp_path / "fake_codex.py"
+    fake_codex.write_text(
+        f"""#!/usr/bin/env python3
+import json, sys
+with open({str(argv_log)!r}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(sys.argv[1:]) + "\\n")
+print(json.dumps({{"type": "thread.started", "thread_id": "thr-plugin-guard-1"}}))
+""",
+        encoding="utf-8",
+    )
+    fake_codex.chmod(0o755)
+    monkeypatch.setenv("CODEX_REAL_BIN", str(fake_codex))
+
+    # Even with CODEX_ROUTER_DISABLED=1 (e.g. standalone bwrap temp CODEX_HOME), exec still blocks remote_plugin leak!
+    sub_env = os.environ.copy()
+    sub_env["CODEX_REAL_BIN"] = str(fake_codex)
+    sub_env["CODEX_ROUTER_DISABLED"] = "1"
+    cp_sub = subprocess.run(
+        [sys.executable, str(RELAY_DIR / "codex_routed_bin.py"), "exec", "--ephemeral", "-c", "plugins={}", "hello"],
+        env=sub_env,
+        capture_output=True,
+        text=True,
+    )
+    assert cp_sub.returncode == 0, cp_sub.stderr
+
+    # Also verify loop_controller run-codex injects both flags
+    proj = tmp_path / "proj_guard"
+    proj.mkdir()
+    pool = tmp_path / "pool_guard"
+    _make_fake_pool(pool, ["acct-a"])
+    monkeypatch.setenv("CODEX_ACCOUNTS_ROOT", str(pool))
+    monkeypatch.setattr(
+        router,
+        "probe_account",
+        lambda alias, codex_home, timeout=20.0: _snap(
+            alias,
+            used_pct=10.0,
+            resets_in_hours=96.0,
+            base_time=time.time(),
+            home_root=str(pool),
+        ),
+    )
+    assert loop_controller.main(["configure", str(proj), "--loop-type", "code"]) == 0
+    assert loop_controller.main(["run-codex", str(proj), "--prompt", "audit cleanly"]) == 0
+
+    logged = [json.loads(line) for line in argv_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(logged) == 2
+    for cmd_argv in logged:
+        assert "features.plugins=false" in cmd_argv
+        assert "features.remote_plugin=false" in cmd_argv
+
+    # 6. Verify app-server quota probe also disables plugins & remote_plugin
+    router_src = (RELAY_DIR / "codex_account_router.py").read_text(encoding="utf-8")
+    assert '"features.plugins=false"' in router_src
+    assert '"features.remote_plugin=false"' in router_src
+
+
+
 
 
 

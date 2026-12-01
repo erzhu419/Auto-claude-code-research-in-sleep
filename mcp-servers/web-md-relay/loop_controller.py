@@ -2327,17 +2327,18 @@ def cmd_run_codex(args: argparse.Namespace) -> int:
         env["CODEX_HOME"] = chosen_home
 
     real_codex = acct_router.resolve_real_codex_bin()
-    cmd = [real_codex, "exec"]
+    codex_args: list[str] = ["exec"]
     if args.resume:
-        cmd += ["resume", args.resume]
-    cmd += ["--skip-git-repo-check", "--json", "-m", str(model), "-c", f'model_reasoning_effort="{effort}"']
+        codex_args += ["resume", args.resume]
+    codex_args += ["--skip-git-repo-check", "--json", "-m", str(model), "-c", f'model_reasoning_effort="{effort}"']
     if args.resume:
-        cmd += ["-c", f'sandbox_mode="{sandbox}"']
+        codex_args += ["-c", f'sandbox_mode="{sandbox}"']
     else:
-        cmd += ["--cd", str(root), "-s", str(sandbox)]
+        codex_args += ["--cd", str(root), "-s", str(sandbox)]
     if args.out_md:
-        cmd += ["-o", str(daemon.normalize_local_path(args.out_md))]
-    cmd.append("-")
+        codex_args += ["-o", str(daemon.normalize_local_path(args.out_md))]
+    codex_args.append("-")
+    cmd = [real_codex, *codex_routed_bin.inject_anti_plugin_leak_flags(codex_args)]
 
     capture_spec = (
         (chosen_alias, chosen_home, chosen_email, str(root), accounts_root)
