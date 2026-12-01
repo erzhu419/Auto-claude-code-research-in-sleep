@@ -160,6 +160,13 @@ def resolve_routing_target(
     if best is None:
         if res_id:
             router.release_reservation(root, res_id)
+        override = router.get_manual_override(root) if not force_alias else None
+        if override and override.get("mode") == "strict":
+            raise router.RoutingError(
+                f"Strict manual override pinned to '{override.get('alias')}' ({override.get('email')}), "
+                f"which currently has no Tier-1 free headroom (fail-closed; run 'codex_account_router.py unpin' "
+                f"or re-pin with '--mode priority')"
+            )
         raise router.RoutingError("No available isolated Codex account with sufficient free headroom (fail-closed)")
 
     home_path = Path(best.snapshot.codex_home)

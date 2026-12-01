@@ -1608,6 +1608,197 @@ def clear_workspace_loop_context(
     }
 
 
+def _manual_override_path(accounts_root: Path) -> Path:
+    return get_state_dir(accounts_root) / "manual_override.json"
+
+
+def _resolve_account_identity(
+    accounts_root: Path,
+    alias_or_email: str,
+) -> Tuple[str, Optional[str], Path]:
+    target = str(alias_or_email or "").strip()
+    if not target:
+        raise ValueError("Account alias or email must be non-empty")
+    target_lower = target.lower()
+    discovered = discover_accounts(accounts_root)
+    avail_desc: List[str] = []
+    for alias, home in discovered:
+        email, _ = _decode_auth_email(home / "auth.json")
+        avail_desc.append(f"{alias} ({email})" if email else alias)
+        if alias == target or (email and email.lower() == target_lower):
+            return alias, email, home
+    raise ValueError(f"Unknown account alias/email '{target}'. Available: {', '.join(avail_desc) or 'none'}")
+
+
+def set_manual_override(
+    alias_or_email: str,
+    *,
+    accounts_root: Optional[Path] = None,
+    mode: str = "priority",
+    transition: str = "next-gap",
+    until_redeem: bool = False,
+    expires_hours: Optional[float] = None,
+    note: str = "",
+) -> Dict[str, Any]:
+    """Persist a global manual account pin (`priority` or `strict`) under contexts.lock.
+
+    Smooth gear-shift design (never kills in-flight processes or breaks existing resume threads):
+    - `mode="priority"` (default): routes every new call to the pinned account while it has
+      Tier-1 free headroom (including single-flight VOUCHER_TAIL_FINISH and auto-redeem at 100%),
+      and safely spills over to the next free account instead of burning paid credits.
+    - `mode="strict"`: never spills over to any other account; fails closed if the pinned account
+      has no Tier-1 free headroom left (still protects paid credits).
+    - `transition="next-gap"` (default): never kills running tasks or breaks active `resume` threads;
+      each service shifts smoothly to the pinned account on its next fresh call (per-service gap).
+    - `transition="quiet-window"`: waits for a pool-wide quiet gap (0 live tasks + idle >= quiet_sec)
+      or old-account exhaustion before shifting new calls onto the pinned account.
+    - `until_redeem=True`: automatically clears this manual override once a voucher redemption
+      is CONFIRMED on the pinned account.
+    """
+    norm_mode = str(mode or "priority").strip().lower()
+    if norm_mode not in ("priority", "strict"):
+        raise ValueError(f"Invalid manual override mode {mode!r}; expected 'priority' or 'strict'")
+    norm_trans = str(transition or "next-gap").strip().lower()
+    if norm_trans not in ("next-gap", "quiet-window"):
+        raise ValueError(f"Invalid transition {transition!r}; expected 'next-gap' or 'quiet-window'")
+    root = accounts_root or get_accounts_root()
+    alias, email, home = _resolve_account_identity(root, alias_or_email)
+    now = time.time()
+    exp_at: Optional[float] = None
+    if expires_hours is not None:
+        eh = float(expires_hours)
+        if eh <= 0.0:
+            raise ValueError("expires_hours must be > 0")
+        exp_at = now + eh * 3600.0
+    rec: Dict[str, Any] = {
+        "alias": alias,
+        "email": email,
+        "codex_home": str(home),
+        "mode": norm_mode,
+        "transition": norm_trans,
+        "until_redeem": bool(until_redeem),
+        "set_at": now,
+        "expires_at": exp_at,
+        "note": str(note or "").strip(),
+    }
+    with contexts_lock(root):
+        _atomic_write_json(_manual_override_path(root), rec)
+    return rec
+
+
+def get_manual_override(
+    accounts_root: Optional[Path] = None,
+    *,
+    now: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    """Return active global manual override if configured and unexpired, else None."""
+    root = accounts_root or get_accounts_root()
+    t_now = time.time() if now is None else float(now)
+    path = _manual_override_path(root)
+    with contexts_lock(root):
+        if not path.exists():
+            return None
+        raw = _read_json(path, None)
+        if not isinstance(raw, dict):
+            return None
+        alias = str(raw.get("alias") or "").strip()
+        if not alias:
+            return None
+        exp_at = raw.get("expires_at")
+        if exp_at is not None:
+            try:
+                if t_now >= float(exp_at):
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass
+                    return None
+            except (TypeError, ValueError):
+                pass
+        out = dict(raw)
+        mode = str(out.get("mode") or "priority").strip().lower()
+        out["mode"] = mode if mode in ("priority", "strict") else "priority"
+        trans = str(out.get("transition") or "next-gap").strip().lower()
+        out["transition"] = trans if trans in ("next-gap", "quiet-window") else "next-gap"
+        out["until_redeem"] = bool(out.get("until_redeem", False))
+        return out
+
+
+def clear_manual_override(accounts_root: Optional[Path] = None) -> Dict[str, Any]:
+    """Clear any active global manual account override, restoring pure automatic routing."""
+    root = accounts_root or get_accounts_root()
+    path = _manual_override_path(root)
+    with contexts_lock(root):
+        prev = _read_json(path, None) if path.exists() else None
+        existed = path.exists()
+        if existed:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+    return {
+        "ok": True,
+        "cleared": existed,
+        "previous": prev if isinstance(prev, dict) else None,
+    }
+
+
+def _apply_manual_override_to_ranking(
+    ranked: Sequence[ScoredAccount],
+    override: Optional[Dict[str, Any]],
+    *,
+    strict_headroom: bool = False,
+) -> Tuple[Optional[ScoredAccount], List[ScoredAccount]]:
+    """Apply an active global manual override on top of scored accounts without risking paid credits."""
+    ranked_list = list(ranked)
+    if not ranked_list:
+        return None, []
+    if not override:
+        best = ranked_list[0] if (ranked_list[0].tier == 1 if strict_headroom else ranked_list[0].tier < 4) else None
+        return best, ranked_list
+
+    pin_alias = str(override.get("alias") or "").strip()
+    pin_email = str(override.get("email") or "").strip().lower()
+    pin_mode = str(override.get("mode") or "priority").strip().lower()
+    if pin_mode not in ("priority", "strict"):
+        pin_mode = "priority"
+
+    match_idx: Optional[int] = None
+    for idx, item in enumerate(ranked_list):
+        if item.snapshot.alias == pin_alias or (pin_email and (item.snapshot.email or "").lower() == pin_email):
+            match_idx = idx
+            break
+
+    if match_idx is not None:
+        pin_item = ranked_list[match_idx]
+        if strict_headroom:
+            admissible = pin_item.tier == 1
+        elif pin_mode == "priority":
+            admissible = pin_item.tier in (1, 2)
+        else:
+            admissible = pin_item.tier < 4
+        if admissible:
+            pinned_scored = dataclasses.replace(
+                pin_item,
+                reason=f"[MANUAL_OVERRIDE:{pin_mode}] {pin_item.reason}",
+            )
+            reordered = [pinned_scored] + [s for i, s in enumerate(ranked_list) if i != match_idx]
+            return pinned_scored, reordered
+
+    if pin_mode == "strict":
+        return None, ranked_list
+
+    fallback = ranked_list[0] if (ranked_list[0].tier == 1 if strict_headroom else ranked_list[0].tier < 4) else None
+    if fallback is None:
+        return None, ranked_list
+    pin_status = ranked_list[match_idx].tier_label if match_idx is not None else "MISSING"
+    fb_scored = dataclasses.replace(
+        fallback,
+        reason=f"[MANUAL_OVERRIDE_FALLBACK:{pin_alias}={pin_status}] {fallback.reason}",
+    )
+    return fb_scored, [fb_scored] + ranked_list[1:]
+
+
 def _match_workspace_context_unlocked(
     doc: Dict[str, Any],
     cwd: str | Path,
@@ -2670,6 +2861,7 @@ def pick_with_backup_auto_redeem(
     workspace_cwd: Optional[str | Path] = None,
     expected_auth_epoch: Optional[int] = None,
     before_consume_hook: Optional[Callable[[], None]] = None,
+    respect_manual_override: bool = True,
 ) -> Tuple[Optional[ScoredAccount], List[ScoredAccount], Optional[Dict[str, Any]], Optional[str]]:
     """Pick optimal account with serialized full-pool re-probe, bound auth, and strict reservations."""
     root = accounts_root or get_accounts_root()
@@ -2689,10 +2881,59 @@ def pick_with_backup_auto_redeem(
         if stale_aliases:
             snaps, snap_gens = _probe_all_with_generations(root, use_cache=False)
 
+        manual_override = (
+            get_manual_override(root)
+            if (respect_manual_override and not force_alias)
+            else None
+        )
+
         if backup_policy and backup_policy.enabled:
-            # When force_alias/pinned_alias is set, NEVER redeem another account's voucher,
-            # but DO still protect the pinned account itself from silently spilling into paid credits!
-            allowed_redeem_aliases = [force_alias] if force_alias else None
+            def _eval_redeem(
+                cur_snaps: Sequence[AccountSnapshot],
+                cur_txs: Sequence[Dict[str, Any]],
+            ) -> Tuple[Optional[AutoRedeemDecision], str]:
+                if force_alias:
+                    return evaluate_backup_auto_redeem(
+                        cur_snaps,
+                        policy=backup_policy,
+                        expected_demand_windows=expected_demand_windows,
+                        now=time.time(),
+                        tx_journal=cur_txs,
+                        allowed_aliases=[force_alias],
+                    )
+                if manual_override:
+                    pin_alias = str(manual_override.get("alias") or "")
+                    pin_mode = str(manual_override.get("mode") or "priority")
+                    dec_pin, note_pin = evaluate_backup_auto_redeem(
+                        cur_snaps,
+                        policy=backup_policy,
+                        expected_demand_windows=expected_demand_windows,
+                        now=time.time(),
+                        tx_journal=cur_txs,
+                        allowed_aliases=[pin_alias],
+                    )
+                    if dec_pin is not None or pin_mode == "strict":
+                        return dec_pin, note_pin
+                    pin_has_free = any(
+                        s.alias == pin_alias
+                        and s.error is None
+                        and s.ordinary_usage_allowed is not False
+                        and s.primary_used_pct is not None
+                        and _is_finite_number(s.primary_used_pct)
+                        and float(s.primary_used_pct) < CREDITS_GUARD_USED_PCT
+                        for s in cur_snaps
+                    )
+                    if pin_has_free:
+                        return None, f"manual override '{pin_alias}' still has free headroom"
+                return evaluate_backup_auto_redeem(
+                    cur_snaps,
+                    policy=backup_policy,
+                    expected_demand_windows=expected_demand_windows,
+                    now=time.time(),
+                    tx_journal=cur_txs,
+                    allowed_aliases=None,
+                )
+
             # Always re-probe ENTIRE pool inside pool_lock before deciding automatic consume (R1-01)!
             try:
                 txs = _load_consume_tx_strict_unlocked(root)
@@ -2709,14 +2950,7 @@ def pick_with_backup_auto_redeem(
                     _save_consume_tx_unlocked(root, txs)
 
                 # Quick pre-check before forcing full-pool live re-probe under lock
-                pre_dec, _ = evaluate_backup_auto_redeem(
-                    snaps,
-                    policy=backup_policy,
-                    expected_demand_windows=expected_demand_windows,
-                    now=time.time(),
-                    tx_journal=txs,
-                    allowed_aliases=allowed_redeem_aliases,
-                )
+                pre_dec, _ = _eval_redeem(snaps, txs)
                 if pre_dec is not None:
                     ok_auth_pre, auth_msg_pre = _verify_auth_epoch_unlocked(
                         root,
@@ -2736,14 +2970,7 @@ def pick_with_backup_auto_redeem(
                             # Fresh full-pool probe strictly INSIDE pool.lock (R1-01)
                             snaps, snap_gens = _probe_all_with_generations(root, use_cache=False)
                         txs = _load_consume_tx_strict_unlocked(root)
-                        decision, _ = evaluate_backup_auto_redeem(
-                            snaps,
-                            policy=backup_policy,
-                            expected_demand_windows=expected_demand_windows,
-                            now=time.time(),
-                            tx_journal=txs,
-                            allowed_aliases=allowed_redeem_aliases,
-                        )
+                        decision, _ = _eval_redeem(snaps, txs)
                         if decision is not None:
                             discovered = dict(discover_accounts(root))
                             home = discovered.get(decision.alias)
@@ -2761,13 +2988,9 @@ def pick_with_backup_auto_redeem(
                                         merged_snaps = [
                                             fresh_snap if s.alias == fresh_snap.alias else s for s in snaps
                                         ]
-                                        dec2, note2 = evaluate_backup_auto_redeem(
+                                        dec2, note2 = _eval_redeem(
                                             merged_snaps,
-                                            policy=backup_policy,
-                                            expected_demand_windows=expected_demand_windows,
-                                            now=time.time(),
-                                            tx_journal=_load_consume_tx_strict_unlocked(root),
-                                            allowed_aliases=allowed_redeem_aliases,
+                                            _load_consume_tx_strict_unlocked(root),
                                         )
                                         if dec2 is None:
                                             return False, f"fresh recheck invalidated auto-redeem: {note2}"
@@ -2807,6 +3030,14 @@ def pick_with_backup_auto_redeem(
                                         "redeem_result": res,
                                     }
                                     if res.get("ok"):
+                                        if (
+                                            manual_override
+                                            and manual_override.get("until_redeem")
+                                            and decision.alias == manual_override.get("alias")
+                                        ):
+                                            clear_manual_override(root)
+                                            manual_override = None
+                                            auto_redeem_event["manual_override_cleared"] = True
                                         snaps, snap_gens = _probe_all_with_generations(root, use_cache=False)
 
         now = time.time()
@@ -2825,12 +3056,32 @@ def pick_with_backup_auto_redeem(
             strict_headroom=reserve,  # Enforce Tier-1 headroom strictly when admitting live reservations (R1-11)
             voucher_tail_limit_pct=tail_limit_pct,
         )
+        if not force_alias and manual_override is not None:
+            best, ranked = _apply_manual_override_to_ranking(
+                ranked,
+                manual_override,
+                strict_headroom=reserve,
+            )
         # Quiet-Window Account Stickiness: never switch away from the currently active account mid-burst
         # (e.g. between two consecutive benchmark questions or while another Codex CLI task is in flight)
         # as long as the active account still has Tier-1 free headroom (including right after an in-place auto-redeem!).
         # Account rotation happens cleanly only during a quiet window (0 live tasks + idle >= quiet_sec,
         # e.g. during Web 6 Pro review), OR if the active account is genuinely out of Tier-1 free headroom.
-        if reserve and not force_alias and best is not None:
+        # For manual override:
+        #   - transition="next-gap" (default): smooth per-call gear-shift (never kills running jobs or
+        #     breaks active resume threads; each new fresh call shifts cleanly onto the pinned account).
+        #   - transition="quiet-window": waits for a pool-wide quiet gap (0 in-flight + idle >= quiet_sec)
+        #     or old-account exhaustion before shifting new calls onto the pinned account.
+        allow_quiet_stickiness = (
+            reserve
+            and not force_alias
+            and best is not None
+            and (
+                manual_override is None
+                or str(manual_override.get("transition") or "next-gap") == "quiet-window"
+            )
+        )
+        if allow_quiet_stickiness:
             quiet_sec = _get_quiet_switch_window_sec()
             active_rec = _read_active_account_unlocked(root)
             sticky_alias = str(active_rec.get("alias") or "").strip()
@@ -3237,8 +3488,26 @@ def sync_configs(
 
 # ─── CLI Rendering & Entrypoints ────────────────────────────────────────────
 
-def _print_status_table(ranked: Sequence[ScoredAccount], job_size: str, now: float) -> None:
+def _print_status_table(
+    ranked: Sequence[ScoredAccount],
+    job_size: str,
+    now: float,
+    *,
+    manual_override: Optional[Dict[str, Any]] = None,
+) -> None:
     print(f"Codex Multi-Account Quota & Voucher Optimizer  [job_size={job_size}, now={fmt_ts(now)}]")
+    if manual_override:
+        exp_part = (
+            f", expires={fmt_ts(manual_override.get('expires_at'))}"
+            if manual_override.get("expires_at")
+            else ""
+        )
+        print(
+            f"MANUAL OVERRIDE ACTIVE: {manual_override.get('alias')} ({manual_override.get('email') or '-'}) "
+            f"[mode={manual_override.get('mode', 'priority')}, transition={manual_override.get('transition', 'next-gap')}, "
+            f"until_redeem={bool(manual_override.get('until_redeem'))}{exp_part}]"
+            f"  (run 'unpin' to restore auto)"
+        )
     print("-" * 118)
     print(
         f"{'#':<2} {'Alias':<15} {'Email':<22} {'Used':>5} {'Rem':>5} "
@@ -3294,6 +3563,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_pick.add_argument("--rescue-imminent-hours", type=float, default=120.0)
     p_pick.add_argument("--json", action="store_true", dest="as_json")
 
+    p_pin = sub.add_parser("pin", help="Force-pin global Codex routing to a specific account alias or email (or inspect current pin)")
+    p_pin.add_argument("alias", nargs="?", default=None, help="Account alias or email (e.g. erzhu419-gmail or erzhu419@gmail.com). Omit to inspect current pin.")
+    p_pin.add_argument("--mode", choices=["priority", "strict"], default="priority", help="priority: force while Tier-1 free, safely spill over instead of burning paid credits; strict: never spill to another account (fail-closed if no Tier-1 free)")
+    p_pin.add_argument("--transition", choices=["next-gap", "quiet-window"], default="next-gap", help="next-gap (default): smooth per-service gear-shift on each next fresh call (never kills running jobs or breaks resume threads); quiet-window: wait for pool-wide idle gap before shifting waves")
+    p_pin.add_argument("--until-redeem", action="store_true", help="Automatically unpin once a voucher redemption is CONFIRMED on the pinned account")
+    p_pin.add_argument("--expires-hours", type=float, default=None, help="Optional auto-expiry duration in hours")
+    p_pin.add_argument("--note", default="", help="Optional human note recorded in manual_override.json")
+
+    sub.add_parser("unpin", help="Clear global manual account pin and restore automatic optimization")
+
     p_pp = sub.add_parser("pool-policy", help="Enable, disable, inspect pool-wide auto-redeem policy, or clear a workspace override")
     p_pp.add_argument("action", choices=["enable", "disable", "status", "clear-workspace"])
     p_pp.add_argument("--workspace", default=None, help="Workspace path to clear when action=clear-workspace (defaults to cwd)")
@@ -3331,6 +3610,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     args = parser.parse_args(argv)
     root = get_accounts_root(args.accounts_root)
+
+    if args.cmd == "pin":
+        if not args.alias:
+            cur = get_manual_override(root)
+            print(json.dumps({"ok": True, "manual_override": cur}, indent=2, ensure_ascii=False))
+            return 0
+        rec = set_manual_override(
+            args.alias,
+            accounts_root=root,
+            mode=args.mode,
+            transition=args.transition,
+            until_redeem=bool(args.until_redeem),
+            expires_hours=args.expires_hours,
+            note=args.note,
+        )
+        print(json.dumps({"ok": True, "manual_override": rec}, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "unpin":
+        res = clear_manual_override(root)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
 
     if args.cmd == "pool-policy":
         if args.action == "status":
@@ -3389,10 +3690,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         with pool_lock(root):
             res_map = _active_reserved_by_alias_unlocked(root, now)
         ranked = score_accounts(snaps, now=now, job_size=args.size, reserved_by_alias=res_map)
+        override = get_manual_override(root, now=now)
+        if override:
+            _, ranked = _apply_manual_override_to_ranking(ranked, override, strict_headroom=False)
         if args.as_json:
-            print(json.dumps({"now": now, "job_size": args.size, "accounts": [r.to_dict() for r in ranked]}, indent=2, ensure_ascii=False))
+            print(
+                json.dumps(
+                    {
+                        "now": now,
+                        "job_size": args.size,
+                        "manual_override": override,
+                        "accounts": [r.to_dict() for r in ranked],
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
         else:
-            _print_status_table(ranked, args.size, now)
+            _print_status_table(ranked, args.size, now, manual_override=override)
         return 0
 
     if args.cmd == "pick":
