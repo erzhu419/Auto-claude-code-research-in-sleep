@@ -113,12 +113,12 @@ Use this skill for **fast, single-shot web review** of a local document or just-
 
 - **Neon ALWAYS completes Step 4 triage first** — never waste a worker merely to summarize GPT-6 Pro's reply.
 - Once the user confirms moving forward with deep codebase investigation or implementation (or if the user already invoked `/swarm` / explicitly asked to hand off the review findings to Carbon), dispatch to **Carbon** via the `swarm` tool:
-  1. Call `swarm(action="models", all=true)` to resolve the exact **Carbon** model name accepted by `swarm`.
+  1. **Strict Gemini-Only Model Policy (ZERO Claude / Anthropic)**: Call `swarm(action="models", all=true)` to resolve the exact **Gemini Carbon** model name accepted by `swarm` (e.g., `Gemini 4 Carbon (High)`). **NEVER spawn or `swarm(action="model")` fallback any worker to Claude/Anthropic models** — stay strictly within the Gemini family (`Carbon` ↔ `Neon`).
   2. Call `swarm(action="title", title="<project> Web Review Dispatch")` (and if running inside an active `/swarm` session, load `swarm_pane` before adding workers).
   3. Spawn Carbon worker(s) via `swarm(action="add", name="carbon-<task>", model="<Carbon>", workspace="inherit" | "share", brief="...")`:
      - Use `workspace="inherit"` for read-only deep investigation or a single writer; use `workspace="share"` when multiple Carbon workers edit/build in parallel (land/merge their edits back into the main workspace BEFORE `swarm(action="kill", ...)`).
-     - Because workers start fresh, `brief` MUST include: exact paths to `output_md` and all downloaded/extracted attachment files, Neon's triage decision (what to adopt vs reject), owned scope, and clear done criteria.
-  4. Wait reactively for Carbon's report (do not poll), verify results, and summarize the outcome for the user.
+     - **Mandatory Anti-Hang Brief Contract**: Because workers start fresh, `brief` MUST include: exact paths to `output_md` and all downloaded/extracted attachment files, Neon's triage decision (what to adopt vs reject), owned scope, clear done criteria, `NotificationTimeoutSeconds=180`–`300` on every non-trivial `run_command`, and a 1-line `@coordinator [progress]` heartbeat if work runs >5 min.
+  4. **Mandatory 5-Min Coordinator Watchdog**: While any worker is active, BEFORE ending your turn ALWAYS arm `schedule(DurationSeconds=300, TimerCondition="any", Prompt="[5-min Watchdog] Check swarm(action='status'), read_board, and subagent_watchdog.py; intervene on stalls/429/hung tasks or re-arm 5-min watchdog.")`. At T+5m check real progress (never blindly re-sleep on `working`); at T+10m with zero progress nudge/unblock or respawn. Once done, verify results and summarize for the user.
 
 ## CLI Fallback (Old Conversations Without `web-md-relay` MCP Loaded)
 

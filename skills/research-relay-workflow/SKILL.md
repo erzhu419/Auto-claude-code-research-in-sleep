@@ -86,13 +86,31 @@ Do **NOT** mechanically force every minor iteration through `Carbon -> Codex -> 
 ### Swarm Dispatch Protocol (Neon Coordinator -> Carbon Workers)
 
 When Neon dispatches bold implementation, deep exploration, or parallel experiments to **Carbon**:
-1. Run `swarm(action="models", all=true)` once to discover the exact **Carbon** model identifier accepted by `swarm`.
+1. **Strict Gemini-Only Model Policy (ZERO Claude / Anthropic)**:
+   - Run `swarm(action="models", all=true)` once to resolve the exact **Gemini Carbon** model identifier accepted by `swarm` (e.g., `Gemini 4 Carbon (High)`).
+   - **NEVER spawn or `swarm(action="model")` switch ANY worker to Claude (`Claude Opus`, `Claude Sonnet`, or any Anthropic model)** — not even during `429` / quota fallback! On quota/capacity issues, stay strictly inside the **Gemini** family (`Gemini 4 Carbon (High)` ↔ `Gemini 4 Neon`).
 2. Name the swarm via `swarm(action="title", title="<project> Research Hub")` (and load `swarm_pane` if inside an active `/swarm` session).
 3. Spawn Carbon worker(s) via `swarm(action="add", name="carbon-<task>", model="<Carbon>", workspace="inherit" | "share", brief="...")`:
    - Use `workspace="inherit"` for read-only deep investigation or a single writer;
    - Use `workspace="share"` when running multiple Carbon workers editing/building in parallel (**ALWAYS land/merge `share` commits back into the main workspace BEFORE calling `swarm(action="kill", ...)`**).
-4. Because workers start fresh with zero parent chat history, every `brief` MUST pass exact absolute paths (`workflow/ROADMAP.md`, `04_triage_decision.md`, saved web review `.md`, downloaded/extracted attachment files, Codex audit `.md`), owned scope, and verifiable definition of done.
-5. Wait reactively for Carbon worker reports (never poll in a loop), verify diffs/tests, and then apply Decision 2A (Review Router).
+4. **Mandatory Worker Anti-Hang Brief Contract**: Because workers start fresh with zero parent chat history, every `brief` MUST include:
+   - Exact absolute paths (`workflow/ROADMAP.md`, `04_triage_decision.md`, saved web review `.md`, downloaded/extracted attachment files, Codex audit `.md`), owned scope, and verifiable definition of done;
+   - **Command Timeout Guard**: MUST pass `NotificationTimeoutSeconds=180`–`300` on every non-trivial `run_command` (NEVER launch unguarded scripts that can hang silently for 30+ min);
+   - **Progress Heartbeat & Fast-Fail**: Post a 1-line `@coordinator [progress] ...` update on the board whenever work exceeds ~5 minutes or hits a milestone; report errors / `429` / unexpected slowness immediately instead of spinning silently.
+5. **Mandatory 5-Min Coordinator Watchdog & Escalation Ladder (NEVER Sleep Unsupervised!)**:
+   - Reactive wakeup alone does NOT fire if a worker hangs on an unguarded shell command, freezes on a `429`/error, or forgets to `@coordinator`.
+   - Therefore, whenever **ANY** `/swarm` worker or `invoke_subagent` is active (`working`), BEFORE ending your turn you **MUST** arm a 5-minute watchdog:
+     ```
+     schedule(DurationSeconds=300, TimerCondition="any", Prompt="[5-min Watchdog] Check swarm(action='status') / manage_subagents, read_board, active WSL procs/git diff, and subagent_watchdog.py; intervene on stalls/errors/429 or re-arm 5-min watchdog.")
+     ```
+     (`TimerCondition="any"` auto-cancels the timer at **ZERO wasted turns** whenever a worker reports early, while capping silent stall detection at **≤ 5 minutes** even across context compactions.)
+   - **Watchdog Inspection & Intervention Ladder (on every 5-min wakeup)**:
+     - **T+5m (1st silent tick)**: Do NOT blindly re-sleep just because status says `working`! Run `swarm(action="status")` (or `manage_subagents(action="list")`) + `read_board` + a 1-second health check (`python3 /home/erzhu419/mine_code/Auto-claude-code-research-in-sleep/mcp-servers/web-md-relay/subagent_watchdog.py --stale-min 5 --alerts-only` and/or workspace `git status` + WSL `ps`):
+       - If any worker shows `ERROR_OR_429`, `HUNG_TASK`, `stopped`, or `CLAUDE_MODEL_VIOLATION` → **intervene immediately** (kill hung child process, switch model strictly within Gemini via `swarm(action="model")`, nudge on board, or `kill` + respawn cleanly).
+       - If genuinely progressing (files/logs/CPU advancing normally) → quietly re-arm the next 5-min `schedule(DurationSeconds=300, TimerCondition="any", ...)`.
+     - **T+10m (2nd consecutive silent tick with zero progress)**: Immediately `@mention` the worker demanding live status/blockers AND inspect its running WSL processes & `transcript.jsonl` tail; terminate any runaway/wedged shell command or `kill` + respawn a fresh worker if wedged.
+   - **Scope Boundary**: Do NOT arm 5-min watchdogs when waiting ONLY on a 40-min web relay (`relay_cli.py poll --wait`) or remote `scheduler wait-for` batch with **0 active `/swarm` or `invoke_subagent` workers** (those already use zero-turn background waits).
+6. Once workers complete, verify diffs/tests directly, then apply Decision 2A (Review Router).
 
 ### 2C. Large-Scale Experiment Execution Router (Remote `scheduler` vs Local Multi-Worker)
 
