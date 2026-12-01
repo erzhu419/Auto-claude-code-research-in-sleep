@@ -2088,6 +2088,139 @@ print(json.dumps({{"type": "thread.started", "thread_id": "thr-plugin-guard-1"}}
     assert '"features.remote_plugin=false"' in router_src
 
 
+def test_last_chance_expiring_voucher_rescue_and_pin_bypass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Reproduce exact 06:47 incident: account at 89% used with voucher expiring in 18m while another account is pinned at 2% MUST auto-rescue via Trigger C, while >30m still enforces 100% floor."""
+    now_live = time.time()
+    pool = tmp_path / "pool_lc"
+    _make_fake_pool(pool, ["acct-gmail", "acct-me"])
+
+    # 1. Pure evaluator tests:
+    #    (a) 89% used, voucher expires in 45 min (> 30m) -> STILL blocked by 100% floor (never wastes quota early!)
+    policy = router.BackupAutoRedeemPolicy(
+        enabled=True,
+        min_used_pct_for_redeem=100.0,
+        rescue_imminent_voucher_hours=120.0,
+        last_chance_voucher_minutes=30.0,
+        last_chance_min_used_pct=50.0,
+        last_chance_min_natural_reset_hours=12.0,
+    )
+    snap_45m = _snap("acct-me", used_pct=89.0, resets_in_hours=108.0, voucher_exp_hours=[0.75], base_time=now_live, home_root=str(pool))
+    snap_gm = _snap("acct-gmail", used_pct=2.0, resets_in_hours=168.0, voucher_exp_hours=[240.0], base_time=now_live, home_root=str(pool))
+    dec_45m, _ = router.evaluate_backup_auto_redeem([snap_gm, snap_45m], policy=policy, expected_demand_windows=1.0, now=now_live)
+    assert dec_45m is None
+
+    #    (b) 89% used, voucher expires in 18 min (<= 30m), EVEN with expected_demand=0.0 -> Trigger C FIRES!
+    snap_18m = _snap("acct-me", used_pct=89.0, resets_in_hours=108.0, voucher_exp_hours=[0.30], base_time=now_live, home_root=str(pool))
+    dec_18m, note_18m = router.evaluate_backup_auto_redeem([snap_gm, snap_18m], policy=policy, expected_demand_windows=0.0, now=now_live)
+    assert dec_18m is not None
+    assert dec_18m.trigger == "LAST_CHANCE_VOUCHER_RESCUE"
+    assert dec_18m.alias == "acct-me"
+    assert note_18m == "triggered_last_chance_voucher_rescue"
+
+    #    (c) 35% used (< 50% floor) or natural reset in 6h (< 12h) -> does NOT trigger Trigger C
+    snap_low_used = _snap("acct-me", used_pct=35.0, resets_in_hours=108.0, voucher_exp_hours=[0.25], base_time=now_live, home_root=str(pool))
+    assert router.evaluate_backup_auto_redeem([snap_gm, snap_low_used], policy=policy, expected_demand_windows=1.0, now=now_live)[0] is None
+    snap_soon_reset = _snap("acct-me", used_pct=89.0, resets_in_hours=6.0, voucher_exp_hours=[0.25], base_time=now_live, home_root=str(pool))
+    assert router.evaluate_backup_auto_redeem([snap_gm, snap_soon_reset], policy=policy, expected_demand_windows=1.0, now=now_live)[0] is None
+
+    # 2. Exact incident reproduction: acct-gmail is PINNED (`priority`, 2% used) while acct-me is 89% used with 18m left!
+    #    pick_with_backup_auto_redeem MUST rescue acct-me via Trigger C AND preserve the pin on acct-gmail!
+    ws = tmp_path / "ws_lc"
+    ws.mkdir()
+    ctx = router.set_pool_auto_redeem_policy(pool, enabled=True)
+    router.set_manual_override("acct-gmail", accounts_root=pool, mode="priority", until_redeem=False)
+
+    state = {"me_used": 89.0, "me_vouchers": [0.30], "consumed": []}
+
+    def _fake_probe(alias: str, codex_home: Path, timeout: float = 20.0) -> router.AccountSnapshot:
+        if alias == "acct-gmail":
+            return _snap("acct-gmail", used_pct=2.0, resets_in_hours=168.0, voucher_exp_hours=[240.0], base_time=time.time(), home_root=str(pool))
+        return _snap("acct-me", used_pct=state["me_used"], resets_in_hours=108.0, voucher_exp_hours=state["me_vouchers"], base_time=time.time(), home_root=str(pool))
+
+    def _fake_rpc(codex_home: Path, requests, timeout: float = 20.0):
+        alias = codex_home.name
+        _method, params = requests[0]
+        cid = params["creditId"]
+        state["consumed"].append((alias, cid))
+        if alias == "acct-me":
+            state["me_used"] = 0.0
+            state["me_vouchers"] = [240.0]
+        return {1: {"id": 1, "result": {}}, 2: {"id": 2, "result": {"outcome": "reset"}}}, ""
+
+    monkeypatch.setattr(router, "probe_account", _fake_probe)
+    monkeypatch.setattr(router, "_app_server_rpc", _fake_rpc)
+
+    best, _, auto_ev, rid = router.pick_with_backup_auto_redeem(
+        pool,
+        job_size="medium",
+        backup_policy=router.BackupAutoRedeemPolicy.from_dict(ctx["backup_auto_redeem"]),
+        expected_demand_windows=1.0,
+        reserve=True,
+        workspace_cwd=ws,
+        expected_auth_epoch=int(ctx["auth_epoch"]),
+    )
+    assert rid is not None
+    router.release_reservation(pool, rid)
+    assert auto_ev is not None and auto_ev["ok"] is True
+    assert auto_ev["alias"] == "acct-me"
+    assert auto_ev["decision"]["trigger"] == "LAST_CHANCE_VOUCHER_RESCUE"
+    assert len(state["consumed"]) == 1 and state["consumed"][0][0] == "acct-me"
+    assert state["me_used"] == 0.0
+    # Pinned routing stays cleanly on acct-gmail without unpinning
+    assert best is not None and best.snapshot.alias == "acct-gmail"
+    assert router.get_manual_override(pool)["alias"] == "acct-gmail"
+
+    # 3. Standalone zero-overhead `rescue-expiring` CLI:
+    #    (a) After rescue, all vouchers are 240h away in cache -> 0 live probes (noop_no_imminent_voucher)!
+    probe_calls = {"n": 0}
+
+    def _counting_probe(alias: str, codex_home: Path, timeout: float = 20.0) -> router.AccountSnapshot:
+        probe_calls["n"] += 1
+        return _fake_probe(alias, codex_home, timeout=timeout)
+
+    monkeypatch.setattr(router, "probe_account", _counting_probe)
+    assert router.main(["--accounts-root", str(pool), "rescue-expiring"]) == 0
+    noop_out = json.loads(capsys.readouterr().out)
+    assert noop_out["ok"] is True
+    assert noop_out["action"] == "noop_no_imminent_voucher"
+    assert noop_out["probed_live"] is False
+    assert noop_out["earliest_voucher_minutes"] is not None and noop_out["earliest_voucher_minutes"] > 120.0
+    assert probe_calls["n"] == 0
+
+    #    (b) Fresh pool where acct-gmail has 80% used & voucher expiring in 15m -> `rescue-expiring` probes & rescues!
+    pool2 = tmp_path / "pool_lc_cli"
+    _make_fake_pool(pool2, ["acct-gmail", "acct-me"])
+    router.set_pool_auto_redeem_policy(pool2, enabled=True)
+    state2 = {"gm_used": 80.0, "gm_vouchers": [0.25], "consumed": []}
+
+    def _fake_probe2(alias: str, codex_home: Path, timeout: float = 20.0) -> router.AccountSnapshot:
+        if alias == "acct-gmail":
+            return _snap("acct-gmail", used_pct=state2["gm_used"], resets_in_hours=120.0, voucher_exp_hours=state2["gm_vouchers"], base_time=time.time(), home_root=str(pool2))
+        return _snap("acct-me", used_pct=20.0, resets_in_hours=120.0, voucher_exp_hours=[240.0], base_time=time.time(), home_root=str(pool2))
+
+    def _fake_rpc2(codex_home: Path, requests, timeout: float = 20.0):
+        state2["consumed"].append(codex_home.name)
+        state2["gm_used"] = 0.0
+        state2["gm_vouchers"] = [240.0]
+        return {1: {"id": 1, "result": {}}, 2: {"id": 2, "result": {"outcome": "reset"}}}, ""
+
+    monkeypatch.setattr(router, "probe_account", _fake_probe2)
+    monkeypatch.setattr(router, "_app_server_rpc", _fake_rpc2)
+
+    assert router.main(["--accounts-root", str(pool2), "rescue-expiring"]) == 0
+    resc_out = json.loads(capsys.readouterr().out)
+    assert resc_out["ok"] is True
+    assert resc_out["action"] == "rescued"
+    assert resc_out["probed_live"] is True
+    assert len(resc_out["rescued"]) == 1
+    assert resc_out["rescued"][0]["alias"] == "acct-gmail"
+    assert resc_out["rescued"][0]["decision"]["trigger"] == "LAST_CHANCE_VOUCHER_RESCUE"
+    assert state2["consumed"] == ["acct-gmail"]
+
+
+
 
 
 

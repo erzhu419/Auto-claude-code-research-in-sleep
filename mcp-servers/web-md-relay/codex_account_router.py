@@ -412,6 +412,9 @@ class BackupAutoRedeemPolicy:
     min_used_pct_for_redeem: float = 100.0
     rescue_imminent_voucher_hours: float = 120.0
     cooldown_hours: float = 6.0
+    last_chance_voucher_minutes: float = 30.0
+    last_chance_min_used_pct: float = 50.0
+    last_chance_min_natural_reset_hours: float = 12.0
 
     @classmethod
     def from_dict(cls, data: Optional[Dict[str, Any]]) -> "BackupAutoRedeemPolicy":
@@ -425,6 +428,9 @@ class BackupAutoRedeemPolicy:
             min_used_pct_for_redeem=float(data.get("min_used_pct_for_redeem", 100.0)),
             rescue_imminent_voucher_hours=float(data.get("rescue_imminent_voucher_hours", 120.0)),
             cooldown_hours=float(data.get("cooldown_hours", 6.0)),
+            last_chance_voucher_minutes=float(data.get("last_chance_voucher_minutes", 30.0)),
+            last_chance_min_used_pct=float(data.get("last_chance_min_used_pct", 50.0)),
+            last_chance_min_natural_reset_hours=float(data.get("last_chance_min_natural_reset_hours", 12.0)),
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -1541,6 +1547,9 @@ def set_pool_auto_redeem_policy(
     min_expected_demand_windows: float = 0.25,
     expected_demand_windows: float = 1.0,
     cooldown_hours: float = 6.0,
+    last_chance_voucher_minutes: float = 30.0,
+    last_chance_min_used_pct: float = 50.0,
+    last_chance_min_natural_reset_hours: float = 12.0,
 ) -> Dict[str, Any]:
     """Persist or revoke pool-wide bound auto-redeem authorization (`*`) under contexts.lock.
 
@@ -1569,6 +1578,9 @@ def set_pool_auto_redeem_policy(
                 "min_used_pct_for_redeem": float(min_used_pct_for_redeem),
                 "rescue_imminent_voucher_hours": float(rescue_imminent_voucher_hours),
                 "cooldown_hours": float(cooldown_hours),
+                "last_chance_voucher_minutes": float(last_chance_voucher_minutes),
+                "last_chance_min_used_pct": float(last_chance_min_used_pct),
+                "last_chance_min_natural_reset_hours": float(last_chance_min_natural_reset_hours),
             },
             "auth_epoch": new_epoch,
             "updated_at": time.time(),
@@ -1811,9 +1823,14 @@ def _match_workspace_context_unlocked(
     now: Optional[float] = None,
 ) -> Optional[Dict[str, Any]]:
     t_now = time.time() if now is None else float(now)
+    workspaces: Dict[str, Any] = doc.get("workspaces") or {}
+    if str(cwd).strip() == POOL_WILDCARD_KEY:
+        pool_entry = workspaces.get(POOL_WILDCARD_KEY)
+        if isinstance(pool_entry, dict) and pool_entry.get("authorized") and pool_entry.get("status") == "active":
+            return pool_entry
+        return None
     canon_cwd = canonical_workspace(cwd)
     cwd_path = Path(canon_cwd)
-    workspaces: Dict[str, Any] = doc.get("workspaces") or {}
 
     matched_key: Optional[str] = None
     matched_entry: Optional[Dict[str, Any]] = None
@@ -2109,8 +2126,9 @@ def evaluate_backup_auto_redeem(
     accounts_root: Optional[Path] = None,
     credits_guard_pct: float = CREDITS_GUARD_USED_PCT,
     allowed_aliases: Optional[Sequence[str]] = None,
+    last_chance_only: bool = False,
 ) -> Tuple[Optional[AutoRedeemDecision], str]:
-    """Evaluate strictly guarded Trigger A & Trigger B independently (R1-02, R1-07, R1-16)."""
+    """Evaluate strictly guarded Trigger A, Trigger B, and Trigger C (last-chance expiry rescue)."""
     t_now = time.time() if now is None else float(now)
     allowed_set = {str(a).strip() for a in allowed_aliases if str(a).strip()} if allowed_aliases is not None else None
     if not policy.enabled:
@@ -2124,17 +2142,15 @@ def evaluate_backup_auto_redeem(
         policy.min_used_pct_for_redeem,
         policy.rescue_imminent_voucher_hours,
         policy.cooldown_hours,
+        policy.last_chance_voucher_minutes,
+        policy.last_chance_min_used_pct,
+        policy.last_chance_min_natural_reset_hours,
         credits_guard_pct,
     ]
     if not all(_is_finite_number(v) for v in guard_vals):
         return None, "non-finite guard parameter or demand rejected"
 
-    if float(expected_demand_windows) < float(policy.min_expected_demand_windows):
-        return (
-            None,
-            f"expected demand {expected_demand_windows:.2f}w < threshold {policy.min_expected_demand_windows:.2f}w",
-        )
-
+    demand_ok = float(expected_demand_windows) >= float(policy.min_expected_demand_windows)
     if not snapshots:
         return None, "no account snapshots"
 
@@ -2206,74 +2222,131 @@ def evaluate_backup_auto_redeem(
             return None
         return used, cand_reset_hrs, avail[0]
 
-    # ── Trigger A: ALL_ACCOUNTS_EXHAUSTED_BACKUP (complete pool + true dual-window recovery, R1-02)
     recovery_map: Dict[str, Optional[float]] = {
         s.alias: (_effective_recovery_hours(s, t_now, credits_guard_pct) if s.error is None else None)
         for s in snapshots
     }
-    pool_complete = all(
-        s.error is None
-        and s.primary_used_pct is not None
-        and _is_finite_number(s.primary_used_pct)
-        and recovery_map.get(s.alias) is not None
-        for s in snapshots
+    valid_resets = [float(v) for v in recovery_map.values() if v is not None]
+    min_known_reset = min(valid_resets) if valid_resets else 0.0
+
+    a_note = (
+        "last_chance_only check: no voucher within final death rescue window"
+        if last_chance_only
+        else (
+            f"expected demand {expected_demand_windows:.2f}w < threshold {policy.min_expected_demand_windows:.2f}w"
+            if not demand_ok
+            else "pool evidence incomplete for Trigger A"
+        )
     )
-    a_note = "pool evidence incomplete for Trigger A"
-    if pool_complete:
-        min_all_recovery_hrs = min(float(v) for v in recovery_map.values() if v is not None)
-        all_exhausted = not any(_has_free_quota(s) for s in snapshots)
-        if not all_exhausted:
-            a_note = "free quota still available on at least one account"
-        elif min_all_recovery_hrs < policy.min_all_natural_reset_hours:
-            a_note = (
-                f"all accounts exhausted, but earliest window recovery is only "
-                f"{min_all_recovery_hrs:.1f}h away (< {policy.min_all_natural_reset_hours:.1f}h)"
-            )
-        else:
-            candidates_a: List[Tuple[Tuple[Any, ...], AutoRedeemDecision]] = []
+
+    if (not last_chance_only) and demand_ok:
+        # ── Trigger A: ALL_ACCOUNTS_EXHAUSTED_BACKUP (complete pool + true dual-window recovery, R1-02)
+        pool_complete = all(
+            s.error is None
+            and s.primary_used_pct is not None
+            and _is_finite_number(s.primary_used_pct)
+            and recovery_map.get(s.alias) is not None
+            for s in snapshots
+        )
+        if pool_complete:
+            min_all_recovery_hrs = min(float(v) for v in recovery_map.values() if v is not None)
+            all_exhausted = not any(_has_free_quota(s) for s in snapshots)
+            if not all_exhausted:
+                a_note = "free quota still available on at least one account"
+            elif min_all_recovery_hrs < policy.min_all_natural_reset_hours:
+                a_note = (
+                    f"all accounts exhausted, but earliest window recovery is only "
+                    f"{min_all_recovery_hrs:.1f}h away (< {policy.min_all_natural_reset_hours:.1f}h)"
+                )
+            else:
+                candidates_a: List[Tuple[Tuple[Any, ...], AutoRedeemDecision]] = []
+                for s in snapshots:
+                    info = _eligible_candidate_info(s)
+                    if info is None:
+                        continue
+                    used, cand_reset_hrs, v0 = info
+                    exp_key = float(v0.expires_at or 0.0)
+                    dec = AutoRedeemDecision(
+                        trigger="ALL_ACCOUNTS_EXHAUSTED_BACKUP",
+                        alias=s.alias,
+                        email=s.email,
+                        voucher=v0,
+                        used_pct=used,
+                        candidate_reset_hours=cand_reset_hrs,
+                        min_all_reset_hours=min_all_recovery_hrs,
+                        expected_demand_windows=float(expected_demand_windows),
+                        reason=(
+                            f"all {len(snapshots)} accounts exhausted free quota; earliest recovery in "
+                            f"{min_all_recovery_hrs:.1f}h ({cand_reset_hrs:.1f}h for {s.alias}); "
+                            f"expected demand={expected_demand_windows:.2f}w; "
+                            f"auto-redeeming {s.alias} ({used:.0f}% used) voucher {v0.id} expiring {fmt_ts(v0.expires_at)}"
+                        ),
+                    )
+                    candidates_a.append(((exp_key, -cand_reset_hrs, -used, s.alias), dec))
+                if candidates_a:
+                    candidates_a.sort(key=lambda item: item[0])
+                    return candidates_a[0][1], "triggered_all_exhausted_backup"
+                a_note = "all accounts exhausted, but no candidate passed reset/cooldown/voucher guards"
+
+        # ── Trigger B: IMMINENT_VOUCHER_DEATH_RESCUE (independent of A, R1-07; requires full drain >= min_used_pct_for_redeem)
+        if policy.rescue_imminent_voucher_hours > 0.0:
+            candidates_b: List[Tuple[Tuple[Any, ...], AutoRedeemDecision]] = []
             for s in snapshots:
                 info = _eligible_candidate_info(s)
                 if info is None:
                     continue
                 used, cand_reset_hrs, v0 = info
-                exp_key = float(v0.expires_at or 0.0)
+                hrs_to_exp = (float(v0.expires_at or 0.0) - t_now) / 3600.0
+                if not (0.0 < hrs_to_exp <= policy.rescue_imminent_voucher_hours):
+                    continue
                 dec = AutoRedeemDecision(
-                    trigger="ALL_ACCOUNTS_EXHAUSTED_BACKUP",
+                    trigger="IMMINENT_VOUCHER_DEATH_RESCUE",
                     alias=s.alias,
                     email=s.email,
                     voucher=v0,
                     used_pct=used,
                     candidate_reset_hours=cand_reset_hrs,
-                    min_all_reset_hours=min_all_recovery_hrs,
+                    min_all_reset_hours=min_known_reset,
                     expected_demand_windows=float(expected_demand_windows),
                     reason=(
-                        f"all {len(snapshots)} accounts exhausted free quota; earliest recovery in "
-                        f"{min_all_recovery_hrs:.1f}h ({cand_reset_hrs:.1f}h for {s.alias}); "
-                        f"expected demand={expected_demand_windows:.2f}w; "
-                        f"auto-redeeming {s.alias} ({used:.0f}% used) voucher {v0.id} expiring {fmt_ts(v0.expires_at)}"
+                        f"{s.alias} is {used:.0f}% used with voucher {v0.id} expiring in {hrs_to_exp:.2f}h "
+                        f"(natural reset {cand_reset_hrs:.1f}h away, upcoming demand={expected_demand_windows:.2f}w)"
                     ),
                 )
-                candidates_a.append(((exp_key, -cand_reset_hrs, -used, s.alias), dec))
-            if candidates_a:
-                candidates_a.sort(key=lambda item: item[0])
-                return candidates_a[0][1], "triggered_all_exhausted_backup"
-            a_note = "all accounts exhausted, but no candidate passed reset/cooldown/voucher guards"
+                candidates_b.append(((hrs_to_exp, -used, -cand_reset_hrs, s.alias), dec))
+            if candidates_b:
+                candidates_b.sort(key=lambda item: item[0])
+                return candidates_b[0][1], "triggered_imminent_voucher_rescue"
 
-    # ── Trigger B: IMMINENT_VOUCHER_DEATH_RESCUE (independent of A, R1-07)
-    if policy.rescue_imminent_voucher_hours > 0.0:
-        valid_resets = [float(v) for v in recovery_map.values() if v is not None]
-        min_known_reset = min(valid_resets) if valid_resets else 0.0
-        candidates_b: List[Tuple[Tuple[Any, ...], AutoRedeemDecision]] = []
+    # ── Trigger C: LAST_CHANCE_VOUCHER_RESCUE (final <= 30m before voucher death, recovers >= 50% used free quota!)
+    if policy.last_chance_voucher_minutes > 0.0:
+        lc_min_used = max(1.0, float(policy.last_chance_min_used_pct))
+        lc_min_reset = max(0.0, float(policy.last_chance_min_natural_reset_hours))
+        candidates_c: List[Tuple[Tuple[Any, ...], AutoRedeemDecision]] = []
         for s in snapshots:
-            info = _eligible_candidate_info(s)
-            if info is None:
+            if s.error is not None:
                 continue
-            used, cand_reset_hrs, v0 = info
-            hrs_to_exp = (float(v0.expires_at or 0.0) - t_now) / 3600.0
-            if not (0.0 < hrs_to_exp <= policy.rescue_imminent_voucher_hours):
+            if allowed_set is not None and s.alias not in allowed_set and (s.email or "") not in allowed_set:
+                continue
+            if s.alias in cooled_aliases:
+                continue
+            if s.primary_used_pct is None or not _is_finite_number(s.primary_used_pct):
+                continue
+            used = float(s.primary_used_pct)
+            if used < lc_min_used:
+                continue
+            cand_reset_hrs = _valid_primary_reset_hours(s)
+            if cand_reset_hrs is None or cand_reset_hrs < lc_min_reset:
+                continue
+            avail = _auto_eligible_vouchers(s, t_now)
+            if not avail:
+                continue
+            v0 = avail[0]
+            mins_to_exp = (float(v0.expires_at or 0.0) - t_now) / 60.0
+            if not (0.0 < mins_to_exp <= policy.last_chance_voucher_minutes):
                 continue
             dec = AutoRedeemDecision(
-                trigger="IMMINENT_VOUCHER_DEATH_RESCUE",
+                trigger="LAST_CHANCE_VOUCHER_RESCUE",
                 alias=s.alias,
                 email=s.email,
                 voucher=v0,
@@ -2282,14 +2355,15 @@ def evaluate_backup_auto_redeem(
                 min_all_reset_hours=min_known_reset,
                 expected_demand_windows=float(expected_demand_windows),
                 reason=(
-                    f"{s.alias} is {used:.0f}% used with voucher {v0.id} expiring in {hrs_to_exp:.2f}h "
-                    f"(natural reset {cand_reset_hrs:.1f}h away, upcoming demand={expected_demand_windows:.2f}w)"
+                    f"LAST_CHANCE rescue: {s.alias} is {used:.0f}% used (>= {lc_min_used:.0f}%) with voucher {v0.id} "
+                    f"expiring in {mins_to_exp:.1f} min (<= {policy.last_chance_voucher_minutes:.0f}m; "
+                    f"natural reset {cand_reset_hrs:.1f}h away) — redeeming to recover +{used:.0f}% free quota before expiry"
                 ),
             )
-            candidates_b.append(((hrs_to_exp, -used, -cand_reset_hrs, s.alias), dec))
-        if candidates_b:
-            candidates_b.sort(key=lambda item: item[0])
-            return candidates_b[0][1], "triggered_imminent_voucher_rescue"
+            candidates_c.append(((mins_to_exp, -used, -cand_reset_hrs, s.alias), dec))
+        if candidates_c:
+            candidates_c.sort(key=lambda item: item[0])
+            return candidates_c[0][1], "triggered_last_chance_voucher_rescue"
 
     return None, a_note
 
@@ -2916,8 +2990,22 @@ def pick_with_backup_auto_redeem(
                         tx_journal=cur_txs,
                         allowed_aliases=[pin_alias],
                     )
-                    if dec_pin is not None or pin_mode == "strict":
+                    if dec_pin is not None:
                         return dec_pin, note_pin
+                    # Even while pinned to another account, NEVER let any peer's voucher die in its final last-chance window!
+                    dec_lc, note_lc = evaluate_backup_auto_redeem(
+                        cur_snaps,
+                        policy=backup_policy,
+                        expected_demand_windows=expected_demand_windows,
+                        now=time.time(),
+                        tx_journal=cur_txs,
+                        allowed_aliases=None,
+                        last_chance_only=True,
+                    )
+                    if dec_lc is not None:
+                        return dec_lc, note_lc
+                    if pin_mode == "strict":
+                        return None, note_pin
                     pin_has_free = any(
                         s.alias == pin_alias
                         and s.error is None
@@ -3010,12 +3098,17 @@ def pick_with_backup_auto_redeem(
                                             )
                                         return True, "ok"
 
+                                    eff_tx_min_used_pct = (
+                                        backup_policy.last_chance_min_used_pct
+                                        if decision.trigger == "LAST_CHANCE_VOUCHER_RESCUE"
+                                        else backup_policy.min_used_pct_for_redeem
+                                    )
                                     res = _execute_redeem_tx_unlocked(
                                         root,
                                         alias=decision.alias,
                                         home=home,
                                         credit_id=decision.voucher.id,
-                                        min_used_pct=backup_policy.min_used_pct_for_redeem,
+                                        min_used_pct=eff_tx_min_used_pct,
                                         dry_run=False,
                                         force=False,
                                         source="auto",
@@ -3108,6 +3201,209 @@ def pick_with_backup_auto_redeem(
             )
 
     return best, ranked, auto_redeem_event, reservation_id
+
+
+def rescue_expiring_vouchers(
+    accounts_root: Optional[Path] = None,
+    *,
+    dry_run: bool = False,
+    last_chance_minutes: Optional[float] = None,
+    min_used_pct: Optional[float] = None,
+    min_reset_hours: Optional[float] = None,
+    force_probe: bool = False,
+    now: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Zero-overhead proactive last-chance rescue for vouchers about to expire (Trigger C).
+
+    Checks local quota_cache.json first; if every discovered account's cached earliest voucher
+    expires beyond `max(120, 2 * last_chance_minutes)` minutes (and cache is <= 60 min old),
+    exits immediately with 0 network probes. Otherwise acquires pool_lock, probes fresh, and
+    atomically rescues any eligible account in its final death window (`<= 30m`, `>= 50%` used,
+    natural reset `>= 12h` away).
+    """
+    root = accounts_root or get_accounts_root()
+    t_now = time.time() if now is None else float(now)
+    discovered = dict(discover_accounts(root))
+    if not discovered:
+        return {"ok": True, "action": "noop_no_accounts", "probed_live": False, "rescued": []}
+
+    pool_ctx = get_pool_auto_redeem_policy(root)
+    if not pool_ctx or not pool_ctx.get("authorized"):
+        return {
+            "ok": True,
+            "action": "noop_pool_policy_disabled",
+            "probed_live": False,
+            "rescued": [],
+        }
+
+    policy = BackupAutoRedeemPolicy.from_dict(pool_ctx.get("backup_auto_redeem"))
+    if not policy.enabled:
+        return {
+            "ok": True,
+            "action": "noop_pool_policy_disabled",
+            "probed_live": False,
+            "rescued": [],
+        }
+    if last_chance_minutes is not None:
+        policy.last_chance_voucher_minutes = max(0.0, float(last_chance_minutes))
+    if min_used_pct is not None:
+        policy.last_chance_min_used_pct = max(1.0, float(min_used_pct))
+    if min_reset_hours is not None:
+        policy.last_chance_min_natural_reset_hours = max(0.0, float(min_reset_hours))
+
+    if policy.last_chance_voucher_minutes <= 0.0:
+        return {"ok": True, "action": "noop_last_chance_disabled", "probed_live": False, "rescued": []}
+
+    lookahead_min = max(120.0, policy.last_chance_voucher_minutes * 2.0)
+
+    # Fast zero-network cache check so periodic timer runs cost 0 probes when no voucher is close to dying
+    if not force_probe:
+        with cache_lock(root):
+            doc = _load_cache_doc_unlocked(root)
+            entries = doc.get("entries") or {}
+        cache_complete = True
+        earliest_exp_min: Optional[float] = None
+        for alias in discovered:
+            raw = entries.get(alias)
+            if not isinstance(raw, dict):
+                cache_complete = False
+                break
+            fetched_at = float(raw.get("fetched_at") or 0.0)
+            if t_now - fetched_at > 3600.0:
+                cache_complete = False
+                break
+            if raw.get("error"):
+                cache_complete = False
+                break
+            for v in (raw.get("reset_credits") or raw.get("vouchers") or []):
+                if not isinstance(v, dict):
+                    continue
+                if str(v.get("status") or "").lower() != "available":
+                    continue
+                exp = v.get("expires_at")
+                if exp is not None and _is_finite_number(exp):
+                    mins = (float(exp) - t_now) / 60.0
+                    if mins > 0.0:
+                        earliest_exp_min = mins if earliest_exp_min is None else min(earliest_exp_min, mins)
+        if cache_complete and (earliest_exp_min is None or earliest_exp_min > lookahead_min):
+            return {
+                "ok": True,
+                "action": "noop_no_imminent_voucher",
+                "probed_live": False,
+                "earliest_voucher_minutes": round(earliest_exp_min, 1) if earliest_exp_min is not None else None,
+                "lookahead_minutes": lookahead_min,
+                "rescued": [],
+            }
+
+    auth_epoch = int(pool_ctx["auth_epoch"]) if pool_ctx.get("auth_epoch") is not None else None
+    rescued: List[Dict[str, Any]] = []
+    skipped_reasons: List[str] = []
+
+    with pool_lock(root):
+        try:
+            txs = _load_consume_tx_strict_unlocked(root)
+        except JournalCorruptionError as exc:
+            return {
+                "ok": False,
+                "action": "frozen_corrupt_journal",
+                "probed_live": False,
+                "error": str(exc),
+                "rescued": [],
+            }
+        if _reconcile_prepared_txs_unlocked(txs):
+            _save_consume_tx_unlocked(root, txs)
+
+        ok_auth, auth_msg = _verify_auth_epoch_unlocked(
+            root,
+            workspace_cwd=POOL_WILDCARD_KEY,
+            expected_auth_epoch=auth_epoch,
+            now=t_now,
+        )
+        if not ok_auth:
+            return {
+                "ok": False,
+                "action": "aborted_auth_revoked",
+                "probed_live": False,
+                "error": auth_msg,
+                "rescued": [],
+            }
+
+        snaps, _ = _probe_all_with_generations(root, use_cache=False)
+        attempted_aliases: set[str] = set()
+        for _ in range(len(snaps)):
+            cur_t = time.time() if now is None else float(now)
+            txs = _load_consume_tx_strict_unlocked(root)
+            remaining_aliases = [s.alias for s in snaps if s.alias not in attempted_aliases]
+            if not remaining_aliases:
+                break
+            decision, note = evaluate_backup_auto_redeem(
+                snaps,
+                policy=policy,
+                expected_demand_windows=0.0,
+                now=cur_t,
+                tx_journal=txs,
+                allowed_aliases=remaining_aliases,
+                last_chance_only=True,
+            )
+            if decision is None:
+                skipped_reasons.append(note)
+                break
+            attempted_aliases.add(decision.alias)
+            home = discovered.get(decision.alias)
+            if home is None:
+                continue
+            if dry_run:
+                rescued.append({"ok": True, "dry_run": True, "decision": decision.to_dict()})
+                continue
+
+            def _recheck_lc(fresh_snap: AccountSnapshot, _dec: AutoRedeemDecision = decision) -> Tuple[bool, str]:
+                merged = [fresh_snap if s.alias == fresh_snap.alias else s for s in snaps]
+                d2, n2 = evaluate_backup_auto_redeem(
+                    merged,
+                    policy=policy,
+                    expected_demand_windows=0.0,
+                    now=time.time() if now is None else float(now),
+                    tx_journal=_load_consume_tx_strict_unlocked(root),
+                    allowed_aliases=[_dec.alias],
+                    last_chance_only=True,
+                )
+                if d2 is None or d2.voucher.id != _dec.voucher.id or d2.trigger != _dec.trigger:
+                    return False, f"fresh recheck invalidated last-chance rescue: {n2}"
+                return True, "ok"
+
+            res = _execute_redeem_tx_unlocked(
+                root,
+                alias=decision.alias,
+                home=home,
+                credit_id=decision.voucher.id,
+                min_used_pct=policy.last_chance_min_used_pct,
+                dry_run=False,
+                force=False,
+                source="auto",
+                trigger=decision.trigger,
+                workspace_cwd=POOL_WILDCARD_KEY,
+                expected_auth_epoch=auth_epoch,
+                policy_check_fn=_recheck_lc,
+            )
+            rescued.append(
+                {
+                    "ok": bool(res.get("ok")),
+                    "dry_run": False,
+                    "alias": decision.alias,
+                    "decision": decision.to_dict(),
+                    "redeem_result": res,
+                }
+            )
+            if res.get("ok"):
+                snaps, _ = _probe_all_with_generations(root, use_cache=False)
+
+    return {
+        "ok": all(bool(r.get("ok")) for r in rescued) if rescued else True,
+        "action": "rescued" if rescued else "checked_none_eligible",
+        "probed_live": True,
+        "rescued": rescued,
+        "notes": skipped_reasons,
+    }
 
 
 # ─── Multi-Day Global MILP Planner (R1-14: Dual-Window + 50% Redeem Floor) ──
@@ -3608,6 +3904,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_redeem.add_argument("--dry-run", action="store_true")
     p_redeem.add_argument("--force", action="store_true")
 
+    p_rescue = sub.add_parser(
+        "rescue-expiring",
+        help="Proactively rescue vouchers in their final <=30m expiry window (>=50% used, natural reset >=12h); 0 probes when none imminent",
+    )
+    p_rescue.add_argument("--minutes", type=float, default=None, help="Last-chance expiry window in minutes (default 30)")
+    p_rescue.add_argument("--min-used-pct", type=float, default=None, help="Minimum usedPercent for last-chance rescue (default 50)")
+    p_rescue.add_argument("--min-reset-hours", type=float, default=None, help="Minimum natural reset distance in hours (default 12)")
+    p_rescue.add_argument("--dry-run", action="store_true")
+    p_rescue.add_argument("--force-probe", action="store_true", help="Bypass local cache lookahead and force live probe")
+
     p_sync = sub.add_parser("sync-config", help="Copy non-secret ~/.codex/config.toml settings into isolated homes")
     p_sync.add_argument("--source", default=None)
     p_sync.add_argument("--force", action="store_true")
@@ -3668,6 +3974,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             accounts_root=root,
             source_config=Path(args.source) if args.source else None,
             force=args.force,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "rescue-expiring":
+        res = rescue_expiring_vouchers(
+            accounts_root=root,
+            dry_run=bool(args.dry_run),
+            last_chance_minutes=args.minutes,
+            min_used_pct=args.min_used_pct,
+            min_reset_hours=args.min_reset_hours,
+            force_probe=bool(args.force_probe),
         )
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0 if res.get("ok") else 1
