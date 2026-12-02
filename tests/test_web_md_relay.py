@@ -2095,7 +2095,7 @@ def test_gemini_native_attach_and_inline_guard_extension_contract() -> None:
     content_js = (ext_dir / "content.js").read_text(encoding="utf-8")
     bg_js = (ext_dir / "background.js").read_text(encoding="utf-8")
 
-    assert manifest["version"] == "1.3.12"
+    assert manifest["version"] == "1.3.13"
 
     # 0. v1.3.11: Strict scoped Stop-button detection (never matches chat-history resource-card buttons)
     #    + bounded pre-send waiting loop with silent reload & early waiting_human escalation
@@ -3247,6 +3247,8 @@ def test_gemini_refusal_detection_and_auto_cross_profile_failover(
     assert "assistant_turns_count" in content_js
     bg_js = (REPO_ROOT / "mcp-servers" / "web-md-relay" / "chrome-extension" / "background.js").read_text(encoding="utf-8")
     assert "gemini_refusal" in bg_js
+    assert "unfocusedPrevTab" in bg_js
+    assert "focused: true" not in bg_js
 
 
 

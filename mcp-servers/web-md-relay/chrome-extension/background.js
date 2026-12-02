@@ -869,6 +869,7 @@ function refreshBadgeForJobs() {
 async function runRelayJob(msg) {
   const jobId = msg.job_id;
   const ctx = { cancelled: false, waitingHuman: false, tabId: null, site: null };
+  let unfocusedPrevTab = null;
   activeJobs.set(jobId, ctx);
   refreshBadgeForJobs();
 
@@ -1157,6 +1158,29 @@ async function runRelayJob(msg) {
     }
     if (ctx.cancelled) return;
 
+    // Chrome suspends requestAnimationFrame on hidden tabs (document.hidden === true),
+    // which stalls Gemini's Angular post-ProcessFile attachment submission on inactive tabs.
+    // When this tab's Chrome window is UNFOCUSED (never stealing OS window focus or interrupting
+    // a focused window!), temporarily select this tab inside that unfocused window during the
+    // Gemini attachment job and restore the prior tab in finally().
+    if (tab.site === "gemini" && Array.isArray(msg.attachments) && msg.attachments.length > 0) {
+      try {
+        const liveTab = await chrome.tabs.get(tab.tab_id);
+        if (liveTab && !liveTab.active && liveTab.windowId != null) {
+          const win = await chrome.windows.get(liveTab.windowId);
+          if (win && !win.focused) {
+            const activeInWin = await chrome.tabs.query({ windowId: liveTab.windowId, active: true });
+            const prevTab = activeInWin && activeInWin[0] ? activeInWin[0] : null;
+            await chrome.tabs.update(tab.tab_id, { active: true });
+            if (prevTab && prevTab.id != null && prevTab.id !== tab.tab_id) {
+              unfocusedPrevTab = { windowId: liveTab.windowId, prevTabId: prevTab.id, relayTabId: tab.tab_id };
+            }
+            await sleep(500);
+          }
+        }
+      } catch (_visErr) {}
+    }
+
     // Gemini zero-state background tab workaround:
     // On a brand-new never-focused `https://gemini.google.com/app` tab (0 turns),
     // submitting Turn 1 WITH file attachments triggers a Gemini SPA bug where StreamGenerate
@@ -1245,7 +1269,7 @@ async function runRelayJob(msg) {
               }
               if (!bootStableSince) bootStableSince = Date.now();
               if (Date.now() - bootStableSince >= 2000) {
-                await sleep(600);
+                await sleep(1200);
                 break;
               }
             } else {
@@ -1605,6 +1629,15 @@ async function runRelayJob(msg) {
       site: ctx.site,
     });
   } finally {
+    if (unfocusedPrevTab) {
+      try {
+        const win = await chrome.windows.get(unfocusedPrevTab.windowId);
+        const curActive = await chrome.tabs.query({ windowId: unfocusedPrevTab.windowId, active: true });
+        if (win && !win.focused && curActive && curActive[0] && curActive[0].id === unfocusedPrevTab.relayTabId) {
+          await chrome.tabs.update(unfocusedPrevTab.prevTabId, { active: true });
+        }
+      } catch (_restoreErr) {}
+    }
     activeJobs.delete(jobId);
     refreshBadgeForJobs();
   }
