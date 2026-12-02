@@ -96,6 +96,11 @@ Use this skill for **fast, single-shot web review** of a local document or just-
          2. Call `web_relay_rollover(alias=..., expected_model="6 Pro", switch_profile=true, reason="model_downgrade_failover")` (daemon automatically puts the degraded profile in 3h cooldown, opens a clean `https://chatgpt.com/` `6 Pro` max tab on the healthy alternate Chrome profile without leaking private Project URLs across accounts, and rebinds the alias).
          3. Re-run `web_relay_send` into a fresh `output_md` (e.g. `..._retry_p2_gpt6pro_review.md`) + fresh `attachments_dir`, poll until done, and verify the new reply is genuinely `6 Pro`.
        - **If NO healthy alternate profile remains** (all connected ChatGPT profiles degraded, or only 1 ChatGPT profile connected): stop, report exact telemetry (`model_label`, `turn_model_slug`, `thinking_sec`, `elapsed_sec`, `downgrade_notice`), mark the saved file as suspected downgraded, and ask the user to switch ChatGPT Pro account in Chrome before resending.
+5. **Gemini Web Blanket-Refusal Guard & Auto Cross-Profile Failover**:
+   - When reviewing on `site="gemini"`, if the active Gemini account returns a short boilerplate refusal (e.g., *"我只是一个语言模型，理解不了这个问题，因此没法帮上忙。"* / *"I'm just a language model and can't help with that."*):
+     - `daemon.py` flags `refusal_suspected=true`, places the degraded profile into 24h `gemini` cooldown (`gemini_cooldown`), and on fresh/Turn-1 sends **automatically switches to a healthy alternate signed-in Chrome profile and retries** (`auto_failover_used=true`).
+     - On Turn-2+ reused threads where `refusal_suspected=true` and `failover_recommended=true`, NEVER treat the refusal as a valid review: package a concise context-carryover brief, call `web_relay_rollover(alias=..., site="gemini", expected_model="Neon", switch_profile=true, reason="gemini_refusal_failover")`, and resend on the healthy alternate profile.
+     - If the alternate profile enters `waiting_human` for Gemini's one-time upload consent dialog, pause cleanly and ask the user to click Agree/同意 once in Chrome. If no healthy Gemini profile remains, stop and report the refusal or offer to route the review to ChatGPT `6 Pro`.
 
 ### Step 4 — Read Everything Back & Present Actionable Synthesis
 

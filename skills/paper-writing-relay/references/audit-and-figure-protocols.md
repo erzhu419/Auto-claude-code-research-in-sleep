@@ -16,6 +16,11 @@ Send manuscript + attachments with `web_relay_send` (`download_attachments=true`
 ```bash
 wsl -- bash -lc 'python3 "$HOME/.aris/relay-dir/relay_cli.py" poll <job_id> --wait --exit-on-human'
 ```
+> **Gemini Blanket-Refusal Guard & Cross-Profile Failover**:
+> - If a Gemini Web profile returns a short account-level blanket refusal (`refusal_suspected=true`), `daemon.py` automatically marks that profile into 24h `gemini` cooldown (`gemini_cooldown`) and, on fresh/Turn-1 sends, automatically switches to a healthy alternate signed-in Chrome profile and retries (`auto_failover_used=true`).
+> - On Turn-2+ threads where `refusal_suspected=true` and `failover_recommended=true`, NEVER accept the refusal: write a compact context-carryover brief, call `web_relay_rollover(alias=..., site="gemini", expected_model="Neon", switch_profile=true, reason="gemini_refusal_failover")`, and resend on the healthy alternate profile.
+> - You can also proactively cool down or uncool a Chrome profile locally via `relay_cli.py cooldown <client_id> --site gemini [--clear]`. If a newly switched Gemini profile pauses with `waiting_human` on a one-time upload consent dialog, ask the user to click Agree/同意 once in Chrome.
+>
 > **Upload & Bandwidth Hygiene Rule (3-Tier Media Policy)**:
 > 1. **Routine Content/Logic/De-AI Rounds (Mode A1 & A2)**: Upload **text-only `.tex` full source** (no image binaries) OR **plain source `.md`** (no images) — NEVER upload heavy image-laden PDFs or raw binary ZIPs on routine prose/structure rounds.
 > 2. **Local Figure / Page Image Audits**: NEVER bulk-`read_file` (`> 3–5`) high-res 300 DPI PNGs inside a long-running main Neon conversation (every subsequent turn re-uploads all historical images!). Always spawn a **short-lived isolated `subagent`** reading **96–110 DPI JPEGs** (`pdftoppm -jpeg -jpegopt quality=75 -r 100 ...`, ~40–80 KB/page) and returning ONLY a plain-text defect report to Neon.

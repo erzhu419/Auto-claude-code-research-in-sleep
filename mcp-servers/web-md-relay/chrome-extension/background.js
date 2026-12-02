@@ -1174,6 +1174,14 @@ async function runRelayJob(msg) {
         /^\/app\/?$/.test(new URL(rawUrlForCheck).pathname);
     } catch (_e) {}
 
+    const looksLikeGeminiRefusal = (md) => {
+      const compact = String(md || "").replace(/\s+/g, " ").trim();
+      if (!compact || compact.length > 420) return false;
+      return /(我只是一个语言模型.{0,24}(?:理解不了|无法|不能|没法|帮不上|帮上忙|回答|协助)|作为(?:一个)?(?:大型)?(?:人工智能|ai|语言)模型.{0,30}(?:无法|不能|没法|帮不上|帮上忙)|(?:很?抱歉|对不起)[，,\s]*(?:我)?(?:目前|现在|暂时)?(?:还)?(?:无法|不能|没法)(?:回答|协助|提供|帮助|处理|帮上忙)|(?:理解不了这个问题|没法帮上忙|无法回答这个问题|暂时无法回答)|\bi(?:'m| am)\s+(?:just\s+)?a\s+(?:large\s+)?(?:text-based\s+)?(?:ai|language\s+model)\b.{0,80}\b(?:can't|cannot|unable)\b|\bi\s+(?:can't|cannot|am unable to|'m unable to)\s+(?:help|assist|answer|respond)\s+(?:with\s+)?(?:that|this)\b|\bsomething\s+went\s+wrong\.?(?:\s+please\s+try\s+again\.?)?$)/i.test(
+        compact
+      );
+    };
+
     if (isBlankGeminiApp) {
       emit({
         event: "progress",
@@ -1190,6 +1198,21 @@ async function runRelayJob(msg) {
           attachments: [],
           mode: "auto",
         });
+        if (bootSub && bootSub.waiting_human) {
+          notifyUser(
+            `relay-human-${jobId}`,
+            "ARIS Web MD Relay 需要手动确认",
+            bootSub.waiting_human
+          );
+          emit({
+            event: "failed",
+            error: bootSub.waiting_human,
+            tab_id: tab.tab_id,
+            site: "gemini",
+            thread_url: bootSub.url || rawUrlForCheck,
+          });
+          return;
+        }
         if (bootSub && bootSub.ok) {
           const bootDeadline = Math.min(deadline, Date.now() + 90000);
           let bootStableSince = null;
@@ -1208,6 +1231,18 @@ async function runRelayJob(msg) {
               tab.url = bp.url;
             }
             if (bp && bp.phase === "idle_with_new_reply") {
+              if (looksLikeGeminiRefusal(bp.markdown)) {
+                emit({
+                  event: "failed",
+                  error_code: "gemini_refusal",
+                  error: `Gemini refused bootstrap handshake (${String(bp.markdown || "").trim().slice(0, 120)})`,
+                  detail: "Gemini account returned blanket refusal on handshake; failover to alternate Chrome profile recommended.",
+                  tab_id: tab.tab_id,
+                  site: "gemini",
+                  thread_url: bp.url || tab.url,
+                });
+                return;
+              }
               if (!bootStableSince) bootStableSince = Date.now();
               if (Date.now() - bootStableSince >= 2000) {
                 await sleep(600);
@@ -1253,7 +1288,13 @@ async function runRelayJob(msg) {
     }
 
     if (!sub || !sub.ok) {
-      if (sub && sub.thread_limit_reached) {
+      if (sub && sub.waiting_human) {
+        notifyUser(
+          `relay-human-${jobId}`,
+          "ARIS Web MD Relay 需要手动确认",
+          sub.waiting_human
+        );
+      } else if (sub && sub.thread_limit_reached) {
         notifyUser(
           `relay-limit-${jobId}`,
           "ARIS Web MD Relay: 对话已达长度上限",
@@ -1526,6 +1567,7 @@ async function runRelayJob(msg) {
               downgrade_notice: poll.downgrade_notice || null,
               thread_limit_reached: Boolean(poll.thread_limit_reached),
               suggested_new_thread_url: poll.suggested_new_thread_url || null,
+              assistant_turns_count: poll.assistant_turns_count != null ? poll.assistant_turns_count : null,
               delivery_mode: deliveryMode,
             });
             return;

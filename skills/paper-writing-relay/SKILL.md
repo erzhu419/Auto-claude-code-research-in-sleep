@@ -208,6 +208,11 @@ Execute the two tracks according to the round's dominant risk and venue tier (do
   wsl -- bash -lc 'python3 "$HOME/.aris/relay-dir/relay_cli.py" poll <job_id> --wait --exit-on-human'
   ```
   Save full reply (`03_web_review.md`) and auto-download/extract all attachments.
+- **Gemini Web Blanket-Refusal Guard & Cross-Profile Failover**:
+  - Some Gemini Web accounts can enter an account-level blanket-refusal state where every model returns a short boilerplate refusal (e.g., *"我只是一个语言模型，理解不了这个问题，因此没法帮上忙。"* / *"I'm just a language model and can't help with that."*).
+  - `web-md-relay` detects blanket refusals automatically (`refusal_suspected=true`), puts the offending Chrome profile into a 24h `gemini` cooldown (`gemini_cooldown` in `status`), and for fresh/Turn-1 sends (`auto_failover=true` by default) **automatically opens a clean `Neon` `max` tab on a healthy alternate signed-in Chrome profile and retries** (`auto_failover_used=true`).
+  - For **Turn-2+ multi-turn threads** (where `refusal_suspected=true` and `failover_recommended=true`): NEVER accept the refusal as a valid review! Write a concise self-contained context-carryover brief (excluding the discarded refusal), call `web_relay_rollover(alias=..., site="gemini", expected_model="Neon", switch_profile=true, reason="gemini_refusal_failover")`, and resend on the healthy alternate Chrome profile.
+  - If a newly switched Gemini Chrome profile hits `waiting_human` for a one-time upload consent modal (e.g., *"根据图片和文件生成内容"* / *"Generate content from images and files"*), pause cleanly and ask the user to click **同意 / Agree** once in Chrome. If ALL connected Gemini profiles refuse or fail, fall back cleanly to ChatGPT Web `6 Pro` or a local Gemini Neon subagent without stalling the revision loop.
 
 #### Track B — Zero-Context Ground-Truth & Adversarial Soundness Audit (`Codex Read-Only` + Optional `GPT-6 Pro Web`)
 Run on first complete draft, after major numerical/structural changes, and mandatorily before final sign-off (`tier_s` / `tier_a` / `thesis_cn` data chapters):

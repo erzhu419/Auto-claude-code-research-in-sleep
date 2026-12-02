@@ -48,6 +48,9 @@ PID_FILE = STATE_DIR / "daemon.pid"
 BINDINGS_FILE = STATE_DIR / "bindings.json"
 PROFILE_COOLDOWNS_FILE = STATE_DIR / "profile_cooldowns.json"
 DEFAULT_PROFILE_COOLDOWN_SEC = 3 * 3600.0
+GEMINI_REFUSAL_COOLDOWN_SEC = float(
+    os.environ.get("WEB_MD_RELAY_GEMINI_REFUSAL_COOLDOWN_SEC", str(24 * 3600.0))
+)
 DEFAULT_TIMEOUT_SEC = 2400.0  # 40 minutes default for GPT-6 Pro / Gemini Deep Think runs
 JOBS_DIR = STATE_DIR / "jobs"
 LOG_FILE = STATE_DIR / "daemon.log"
@@ -443,6 +446,87 @@ def assess_model_downgrade(
     return False, None, None
 
 
+_GEMINI_REFUSAL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"我只是一个语言模型.{0,24}(?:理解不了|无法|不能|没法|帮不上|帮上忙|回答|协助|处理)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"作为(?:一个)?(?:大型)?(?:人工智能|ai|语言)模型.{0,30}(?:无法|不能|没法|帮不上|帮上忙|回答|协助|提供)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:很?抱歉|对不起)[，,\s]*(?:我)?(?:目前|现在|暂时)?(?:还)?(?:无法|不能|没法)"
+        r"(?:回答|协助|提供|帮助|处理|完成|帮上忙|帮到你|满足)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"我(?:目前|现在|暂时)?(?:还)?(?:无法|不能|没法)"
+        r"(?:回答这个问题|回答该问题|回答你的问题|回答|协助处理|帮你|帮上忙|为您提供帮助|处理这个请求)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:理解不了这个问题|没法帮上忙|无法回答这个问题|暂时无法回答|我无法为你提供这方面的帮助)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:出了点|出现了?(?:一点|一些)?)问题[，,。\s]*(?:请稍后重试|请重试)?$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bi(?:'m| am)\s+(?:just\s+)?a\s+(?:large\s+)?(?:text-based\s+)?(?:ai|language\s+model)\b"
+        r".{0,80}\b(?:can't|cannot|unable|don't have the ability|not able)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:sorry|i apologize)[,.\s]+i\s+(?:can't|cannot|'m unable to|am unable to)\s+"
+        r"(?:help|assist|answer|respond|fulfill|process)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bi\s+(?:can't|cannot|am unable to|'m unable to)\s+"
+        r"(?:help|assist|answer|respond)\s+(?:with\s+)?(?:that|this|your request|this question)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bsomething\s+went\s+wrong\.?(?:\s+please\s+try\s+again\.?)?$",
+        re.IGNORECASE,
+    ),
+)
+
+
+def assess_gemini_refusal(
+    *,
+    site: str | None,
+    markdown: str | None,
+    max_refusal_chars: int = 420,
+) -> tuple[bool, str | None]:
+    """Detect short account-level / blanket Gemini Web refusals without false-positiving real reviews.
+
+    A genuine peer review or analysis that merely quotes a refusal phrase is long and structured
+    (headings, tables, lists, code fences). Blanket Gemini refusals are compact standalone
+    boilerplate replies (e.g. '我只是一个语言模型，理解不了这个问题，因此没法帮上忙。').
+    """
+    if (site or "").lower() != "gemini":
+        return False, None
+    raw = str(markdown or "").strip()
+    if not raw:
+        return False, None
+    compact = re.sub(r"\s+", " ", raw).strip()
+    if len(compact) > max_refusal_chars:
+        return False, None
+    has_rich_md = any(tok in raw for tok in ("\n## ", "\n### ", "\n| ", "```"))
+    if has_rich_md and len(compact) > 160:
+        return False, None
+    for pat in _GEMINI_REFUSAL_PATTERNS:
+        if pat.search(compact):
+            return (
+                True,
+                f"Gemini returned blanket refusal ({len(compact)} chars): {compact[:160]}",
+            )
+    return False, None
+
+
 # ─── Relay State & Job Manager ───────────────────────────────────────────────
 
 @dataclass
@@ -484,6 +568,11 @@ class RelayJob:
     model_downgrade_suspected: bool = False
     model_downgrade_severity: str | None = None  # "confirmed" | "suspected_fast_reply" | None
     model_downgrade_reason: str | None = None
+    refusal_suspected: bool = False
+    refusal_reason: str | None = None
+    auto_failover: bool = True
+    auto_failover_used: bool = False
+    failover_from_client_id: str | None = None
     alternate_profiles: list[str] = field(default_factory=list)
     failover_recommended: bool = False
     delivery_mode: str | None = None
@@ -501,6 +590,9 @@ class RelayJob:
     finished_at: float | None = None
     _event: asyncio.Event = field(default_factory=asyncio.Event, repr=False, compare=False)
     _payload_attachments: list[dict[str, Any]] = field(default_factory=list, repr=False, compare=False)
+    _pre_send_is_fresh: bool = field(default=False, repr=False, compare=False)
+    _failover_attempted: bool = field(default=False, repr=False, compare=False)
+    _failover_next_client_id: str | None = field(default=None, repr=False, compare=False)
 
     def to_public(self) -> dict[str, Any]:
         now = time.time()
@@ -522,6 +614,11 @@ class RelayJob:
             "model_downgrade_suspected": self.model_downgrade_suspected,
             "model_downgrade_severity": self.model_downgrade_severity,
             "model_downgrade_reason": self.model_downgrade_reason,
+            "refusal_suspected": self.refusal_suspected,
+            "refusal_reason": self.refusal_reason,
+            "auto_failover": self.auto_failover,
+            "auto_failover_used": self.auto_failover_used,
+            "failover_from_client_id": self.failover_from_client_id,
             "alternate_profiles": self.alternate_profiles,
             "failover_recommended": self.failover_recommended,
             "target": self.target,
@@ -676,6 +773,23 @@ class RelayHub:
             self.profile_cooldowns.pop(self._cooldown_key(client_id, site), None)
             return None
         return rec
+
+    def clear_profile_cooldown(self, client_id: str, site: str | None = None) -> int:
+        if not client_id:
+            return 0
+        removed = 0
+        if site:
+            if self.profile_cooldowns.pop(self._cooldown_key(client_id, site), None) is not None:
+                removed = 1
+        else:
+            prefix = f"{client_id}::"
+            keys = [k for k in list(self.profile_cooldowns.keys()) if k.startswith(prefix)]
+            for k in keys:
+                self.profile_cooldowns.pop(k, None)
+                removed += 1
+        if removed:
+            self._save_profile_cooldowns()
+        return removed
 
     def find_alternate_profiles(
         self,
@@ -864,7 +978,15 @@ class RelayHub:
                     tab_id=d.get("tab_id"),
                     thread_url=d.get("thread_url"),
                     site=d.get("site"),
+                    client_id=d.get("client_id"),
                     model_label=d.get("model_label"),
+                    refusal_suspected=bool(d.get("refusal_suspected", False)),
+                    refusal_reason=d.get("refusal_reason"),
+                    auto_failover=bool(d.get("auto_failover", True)),
+                    auto_failover_used=bool(d.get("auto_failover_used", False)),
+                    failover_from_client_id=d.get("failover_from_client_id"),
+                    alternate_profiles=list(d.get("alternate_profiles") or []),
+                    failover_recommended=bool(d.get("failover_recommended", False)),
                     delivery_mode=d.get("delivery_mode"),
                     phase_detail=d.get("phase_detail", ""),
                     waiting_reason=d.get("waiting_reason"),
@@ -1129,8 +1251,14 @@ class RelayHub:
         excl = [str(x).strip() for x in (exclude_client_ids or []) if x]
         if switch_profile and old_cid and old_cid not in excl:
             excl.append(old_cid)
-            if any(k in reason.lower() for k in ("downgrade", "quota", "limit", "failover")):
-                self.mark_profile_cooldown(old_cid, target_site, reason=reason)
+            low_reason = reason.lower()
+            if any(k in low_reason for k in ("downgrade", "quota", "limit", "failover", "refus", "degrad", "block")):
+                cd_sec = (
+                    GEMINI_REFUSAL_COOLDOWN_SEC
+                    if ((target_site or "").lower() == "gemini" and any(k in low_reason for k in ("refus", "block")))
+                    else DEFAULT_PROFILE_COOLDOWN_SEC
+                )
+                self.mark_profile_cooldown(old_cid, target_site, reason=reason, duration_sec=cd_sec)
 
         # Cross-account safety: NEVER open Account A's private ChatGPT Project (/g/g-p-.../project) inside Account B!
         if open_url:
@@ -1279,6 +1407,10 @@ class RelayHub:
         job = self.jobs.get(job_id)
         if not job or job.state in {"done", "error", "cancelled"}:
             return
+        expected_cid = self._job_clients.get(job_id)
+        if client is not None and expected_cid and client.client_id != expected_cid:
+            # Ignore stale events arriving from a previous Chrome profile after failover switched profiles
+            return
 
         if msg.get("tab_id") is not None:
             job.tab_id = msg["tab_id"]
@@ -1299,10 +1431,19 @@ class RelayHub:
             job.thread_limit_reached = True
         if msg.get("suggested_new_thread_url"):
             job.suggested_new_thread_url = str(msg["suggested_new_thread_url"])
+        if msg.get("assistant_turns_count") is not None:
+            try:
+                job.assistant_turns_count = int(msg["assistant_turns_count"])
+            except (TypeError, ValueError):
+                pass
 
-        # Evaluate downgrade BEFORE mutating alias binding so a downgraded reply never clobbers expected "6 Pro"
-        if msg.get("event") == "completed":
-            eff_site = msg.get("site") or job.site
+        # Evaluate downgrade & Gemini blanket refusal BEFORE mutating alias binding so a degraded/refused
+        # reply never clobbers expected model labels or finalizes a fresh Turn-1 send without auto-failover.
+        ev = msg.get("event")
+        eff_site = msg.get("site") or job.site
+        active_cid = job.client_id or (client.client_id if client else None)
+
+        if ev == "completed":
             suspected, sev, reason = assess_model_downgrade(
                 site=eff_site,
                 expected_model=job.expected_model,
@@ -1319,7 +1460,6 @@ class RelayHub:
             job.model_downgrade_severity = sev
             job.model_downgrade_reason = reason
             if suspected:
-                active_cid = job.client_id or (client.client_id if client else None)
                 self.mark_profile_cooldown(
                     active_cid,
                     eff_site,
@@ -1334,7 +1474,50 @@ class RelayHub:
                 job.alternate_profiles = alts
                 job.failover_recommended = bool(alts)
 
-        preserve_model = job.expected_model if (job.model_downgrade_suspected and job.expected_model) else job.model_label
+            refused, refusal_reason = assess_gemini_refusal(
+                site=eff_site,
+                markdown=str(msg.get("markdown") or ""),
+            )
+            if refused:
+                job.refusal_suspected = True
+                job.refusal_reason = refusal_reason
+                if job.kind == "send":
+                    self.mark_profile_cooldown(
+                        active_cid,
+                        "gemini",
+                        reason=refusal_reason or "gemini_refusal",
+                        severity="confirmed",
+                        duration_sec=GEMINI_REFUSAL_COOLDOWN_SEC,
+                    )
+                    alts = self.find_alternate_profiles(
+                        "gemini",
+                        exclude_client_ids=[active_cid] if active_cid else None,
+                        only_healthy=True,
+                    )
+                    job.alternate_profiles = alts
+                    job.failover_recommended = bool(alts)
+                    can_auto_failover = (
+                        job.auto_failover
+                        and not job._failover_attempted
+                        and bool(alts)
+                        and (job._pre_send_is_fresh or job.assistant_turns_count == 1)
+                    )
+                    if can_auto_failover:
+                        job._failover_next_client_id = alts[0]
+                        job.failover_from_client_id = active_cid
+                        job.state = "dispatching"
+                        job.phase_detail = (
+                            f"Gemini blanket refusal detected on {active_cid}; "
+                            f"auto-switching to healthy profile {alts[0]}"
+                        )
+                        self._notify_job(job)
+                        return
+
+        preserve_model = (
+            job.expected_model
+            if ((job.model_downgrade_suspected or job.refusal_suspected) and job.expected_model)
+            else job.model_label
+        )
         if msg.get("thread_url"):
             incoming_url = str(msg["thread_url"])
             job.thread_url = incoming_url
@@ -1342,13 +1525,13 @@ class RelayHub:
             # (e.g. / or /project or /c/local-chatgpt...) -> NEVER hijack an already-permanent /c/<idA> binding
             # if the user manually clicked a different chat /c/<idB> in that same Chrome tab!
             alias = job.target.get("alias")
-            if alias and alias in self.bindings:
+            if alias and alias in self.bindings and not job.refusal_suspected:
                 old_url = str(self.bindings[alias].get("thread_url") or "")
                 old_norm = old_url.split("?")[0].split("#")[0].rstrip("/").lower()
                 new_norm = incoming_url.split("?")[0].split("#")[0].rstrip("/").lower()
                 old_is_perm = is_specific_conversation_url(old_norm) and "/c/local-chatgpt" not in old_norm
                 same_conv = old_norm and (new_norm == old_norm or new_norm.startswith(old_norm + "/"))
-                is_completed = msg.get("event") == "completed"
+                is_completed = ev == "completed"
                 if is_completed or (not old_is_perm) or same_conv:
                     self._upsert_binding(
                         alias,
@@ -1360,7 +1543,7 @@ class RelayHub:
                         client_id=client.client_id if client else None,
                         rollover_reason="auto_nav",
                     )
-        elif preserve_model:
+        elif preserve_model and not job.refusal_suspected:
             alias = job.target.get("alias")
             if alias and alias in self.bindings and self.bindings[alias].get("model_label") != preserve_model:
                 self.bindings[alias]["model_label"] = preserve_model
@@ -1371,7 +1554,6 @@ class RelayHub:
         if msg.get("delivery_mode"):
             job.delivery_mode = msg["delivery_mode"]
 
-        ev = msg.get("event")
         if ev == "progress":
             new_state = msg.get("state") or job.state
             if new_state in {"sending", "generating", "waiting_human"}:
@@ -1419,7 +1601,17 @@ class RelayHub:
                 job.state = "done"
                 job.response_chars = len(final_markdown)
                 job.response_preview = final_markdown[:400]
-                if job.model_downgrade_suspected:
+                if job.refusal_suspected:
+                    alt_hint = (
+                        f" (failover_recommended=true, alternates={job.alternate_profiles})"
+                        if job.failover_recommended
+                        else ""
+                    )
+                    job.phase_detail = (
+                        f"saved markdown output — WARNING: Gemini blanket refusal detected: "
+                        f"{job.refusal_reason}{alt_hint}"
+                    )
+                elif job.model_downgrade_suspected:
                     job.phase_detail = (
                         f"saved markdown output — WARNING: possible model downgrade ({job.model_downgrade_severity}): "
                         f"{job.model_downgrade_reason}"
@@ -1427,6 +1619,11 @@ class RelayHub:
                 elif job.thread_limit_reached:
                     job.phase_detail = (
                         "saved markdown output (thread length limit reached; rollover recommended before next send)"
+                    )
+                elif job.auto_failover_used and job.failover_from_client_id:
+                    job.phase_detail = (
+                        f"saved markdown output (auto-failed over from {job.failover_from_client_id} "
+                        f"to {job.client_id})"
                     )
                 else:
                     job.phase_detail = "saved markdown output"
@@ -1438,10 +1635,47 @@ class RelayHub:
                 job.finished_at = time.time()
             self._notify_job(job)
         elif ev == "failed":
+            err_code = str(msg.get("error_code") or "") or None
+            err_text = str(msg.get("error") or "unknown extension error")
+            if err_code == "gemini_refusal" and (eff_site or "").lower() == "gemini":
+                job.refusal_suspected = True
+                job.refusal_reason = err_text
+                self.mark_profile_cooldown(
+                    active_cid,
+                    "gemini",
+                    reason=err_text,
+                    severity="confirmed",
+                    duration_sec=GEMINI_REFUSAL_COOLDOWN_SEC,
+                )
+                alts = self.find_alternate_profiles(
+                    "gemini",
+                    exclude_client_ids=[active_cid] if active_cid else None,
+                    only_healthy=True,
+                )
+                job.alternate_profiles = alts
+                job.failover_recommended = bool(alts)
+                can_auto_failover = (
+                    job.kind == "send"
+                    and job.auto_failover
+                    and not job._failover_attempted
+                    and bool(alts)
+                    and (job._pre_send_is_fresh or job.assistant_turns_count == 1)
+                )
+                if can_auto_failover:
+                    job._failover_next_client_id = alts[0]
+                    job.failover_from_client_id = active_cid
+                    job.state = "dispatching"
+                    job.phase_detail = (
+                        f"Gemini bootstrap refusal on {active_cid}; "
+                        f"auto-switching to healthy profile {alts[0]}"
+                    )
+                    self._notify_job(job)
+                    return
+
             job.state = "error"
-            job.error = str(msg.get("error") or "unknown extension error")
-            if msg.get("error_code"):
-                job.error_code = str(msg["error_code"])
+            job.error = err_text
+            if err_code:
+                job.error_code = err_code
             if job.error_code == "thread_limit_reached" or msg.get("thread_limit_reached"):
                 job.thread_limit_reached = True
                 if not job.suggested_new_thread_url:
@@ -1854,6 +2088,10 @@ class RelayHub:
             "model_downgrade_suspected": job.model_downgrade_suspected,
             "model_downgrade_severity": job.model_downgrade_severity,
             "model_downgrade_reason": job.model_downgrade_reason,
+            "refusal_suspected": job.refusal_suspected,
+            "refusal_reason": job.refusal_reason,
+            "auto_failover_used": job.auto_failover_used,
+            "failover_from_client_id": job.failover_from_client_id,
             "alternate_profiles": job.alternate_profiles,
             "failover_recommended": job.failover_recommended,
             "thread_limit_reached": job.thread_limit_reached,
@@ -2037,7 +2275,9 @@ class RelayHub:
             tab_id=target.get("tab_id"),
             thread_url=target.get("thread_url"),
             expected_model=expected_model,
+            auto_failover=bool(req.get("auto_failover", True)),
             _payload_attachments=attachments,
+            _pre_send_is_fresh=(kind == "send") and (not is_specific_conversation_url(target.get("thread_url"))),
         )
         self.jobs[job_id] = job
         self._persist_job(job)
@@ -2045,6 +2285,72 @@ class RelayHub:
         task = asyncio.create_task(self._run_job(job))
         self._job_tasks[job_id] = task
         return job
+
+    async def _auto_failover_open_tab(
+        self,
+        job: RelayJob,
+        *,
+        old_client_id: str | None,
+        new_client_id: str,
+        reason: str = "gemini_refusal_failover",
+    ) -> ExtClient | None:
+        """Open a clean background tab on a healthy alternate profile for Turn-1 Gemini failover."""
+        new_client = self.ext_clients.get(new_client_id)
+        if not new_client or new_client.ws.closed:
+            return None
+        target_site = (job.site or "gemini").lower()
+        target_url = "https://gemini.google.com/app" if target_site == "gemini" else "https://chatgpt.com/"
+        def_model, def_effort = default_model_and_effort_for_site(target_site)
+        exp_model = job.expected_model or def_model
+        eff = "max" if (exp_model and re.search(r"\bpro\b|neon", exp_model, re.I)) else def_effort
+        try:
+            res = await self.rpc_extension(
+                "open_new_thread",
+                {
+                    "url": target_url,
+                    "site": target_site,
+                    "expected_model": exp_model,
+                    "select_model": exp_model,
+                    "select_effort": eff,
+                },
+                timeout=45.0,
+                client=new_client,
+            )
+        except Exception:
+            return None
+        if not res.get("ok"):
+            return None
+
+        new_tab_id = res.get("tab_id")
+        new_url = res.get("url") or target_url
+        new_model = res.get("model_label") or exp_model
+        job.target = dict(job.target)
+        job.target["site"] = res.get("site") or target_site
+        job.target["tab_id"] = new_tab_id
+        job.target["thread_url"] = new_url
+        job.target["client_id"] = new_client.client_id
+        job.site = job.target["site"]
+        job.tab_id = new_tab_id
+        job.thread_url = new_url
+        job.client_id = new_client.client_id
+        job.failover_from_client_id = old_client_id
+        job.auto_failover_used = True
+        job._failover_attempted = True
+
+        alias = job.target.get("alias")
+        if alias and not res.get("waiting_human"):
+            self._upsert_binding(
+                alias,
+                site=job.site,
+                tab_id=new_tab_id,
+                thread_url=new_url,
+                title=str(res.get("title") or ""),
+                model_label=new_model,
+                client_id=new_client.client_id,
+                rollover_reason=reason,
+            )
+            await self.broadcast_bindings()
+        return new_client
 
     async def _run_job(self, job: RelayJob) -> None:
         lock = self._get_lock(self._lock_key(job.target))
@@ -2061,76 +2367,160 @@ class RelayHub:
                     self._notify_job(job)
                     return
 
-                self._job_clients[job.job_id] = chosen_client.client_id
-                job.client_id = chosen_client.client_id
-                job.state = "dispatching"
-                job.phase_detail = "dispatching to Chrome extension"
-                self._notify_job(job)
-
-                # Strip textContent before sending over WS unless auto fallback needs it
-                wire_atts = []
-                for a in job._payload_attachments:
-                    item: dict[str, Any] = {
-                        "name": a["name"],
-                        "mimeType": a["mimeType"],
-                        "sizeBytes": a["sizeBytes"],
-                    }
-                    if a.get("attId"):
-                        item["attId"] = a["attId"]
-                    elif a.get("contentBase64") is not None:
-                        item["contentBase64"] = a["contentBase64"]
-                    if job.mode == "auto" and a.get("textContent") is not None:
-                        item["textContent"] = a["textContent"]
-                    wire_atts.append(item)
-
-                payload = {
-                    "type": "run_job",
-                    "job_id": job.job_id,
-                    "kind": job.kind,
-                    "target": job.target,
-                    "prompt": job.prompt,
-                    "mode": job.mode,
-                    "attachments": wire_atts,
-                    "download_attachments": job.download_attachments,
-                    "all_turns": job.all_turns,
-                    "last_n_turns": job.last_n_turns,
-                    "turn_index": job.turn_index,
-                    "reload": job.reload,
-                    "scroll_to_bottom": job.scroll_to_bottom,
-                    "timeout_sec": job.timeout_sec,
-                    "stable_sec": job.stable_sec,
-                }
-                # Release large memory copy once dispatched
-                job._payload_attachments = []
-                await chosen_client.ws.send_json(payload)
-
-                deadline = time.time() + job.timeout_sec + 30.0
-                while job.state not in {"done", "error", "cancelled"}:
-                    rem = deadline - time.time()
-                    if rem <= 0:
-                        job.state = "error"
-                        job.error = f"job timed out after {job.timeout_sec:g}s"
-                        job.finished_at = time.time()
-                        if not chosen_client.ws.closed:
-                            try:
-                                await chosen_client.ws.send_json({"type": "cancel_job", "job_id": job.job_id})
-                            except Exception:
-                                pass
+                # Proactive pre-failover: if a fresh (0-history) Gemini send targets a profile ALREADY
+                # in active gemini cooldown and a healthy alternate profile is connected, switch upfront!
+                if (
+                    job.kind == "send"
+                    and (job.site or "").lower() == "gemini"
+                    and job.auto_failover
+                    and not job._failover_attempted
+                    and job._pre_send_is_fresh
+                    and self.get_profile_cooldown(chosen_client.client_id, "gemini") is not None
+                ):
+                    alts = self.find_alternate_profiles(
+                        "gemini",
+                        exclude_client_ids=[chosen_client.client_id],
+                        only_healthy=True,
+                    )
+                    if alts:
+                        old_cid = chosen_client.client_id
+                        job.state = "dispatching"
+                        job.phase_detail = (
+                            f"Target Gemini profile {old_cid} is in cooldown; "
+                            f"pre-switching fresh thread to healthy profile {alts[0]}"
+                        )
                         self._notify_job(job)
-                        break
-                    ev = job._event
-                    try:
-                        await asyncio.wait_for(ev.wait(), timeout=min(rem, 5.0))
-                    except asyncio.TimeoutError:
-                        # Check if target profile dropped permanently while waiting
-                        if chosen_client.ws.closed and (
-                            chosen_client.last_seen and time.time() - chosen_client.last_seen > 60
-                        ):
+                        switched_client = await self._auto_failover_open_tab(
+                            job,
+                            old_client_id=old_cid,
+                            new_client_id=alts[0],
+                            reason="gemini_cooldown_prefailover",
+                        )
+                        if switched_client is not None:
+                            chosen_client = switched_client
+
+                for _attempt in range(2):
+                    self._job_clients[job.job_id] = chosen_client.client_id
+                    job.client_id = chosen_client.client_id
+                    job.state = "dispatching"
+                    if job.auto_failover_used and job.failover_from_client_id:
+                        job.phase_detail = (
+                            f"dispatching to alternate healthy Chrome profile {chosen_client.client_id} "
+                            f"(failover from {job.failover_from_client_id})"
+                        )
+                    else:
+                        job.phase_detail = "dispatching to Chrome extension"
+                    self._notify_job(job)
+
+                    # Strip textContent before sending over WS unless auto fallback needs it
+                    wire_atts = []
+                    for a in job._payload_attachments:
+                        item: dict[str, Any] = {
+                            "name": a["name"],
+                            "mimeType": a["mimeType"],
+                            "sizeBytes": a["sizeBytes"],
+                        }
+                        if a.get("attId"):
+                            item["attId"] = a["attId"]
+                        elif a.get("contentBase64") is not None:
+                            item["contentBase64"] = a["contentBase64"]
+                        if job.mode == "auto" and a.get("textContent") is not None:
+                            item["textContent"] = a["textContent"]
+                        wire_atts.append(item)
+
+                    payload = {
+                        "type": "run_job",
+                        "job_id": job.job_id,
+                        "kind": job.kind,
+                        "target": job.target,
+                        "prompt": job.prompt,
+                        "mode": job.mode,
+                        "attachments": wire_atts,
+                        "download_attachments": job.download_attachments,
+                        "all_turns": job.all_turns,
+                        "last_n_turns": job.last_n_turns,
+                        "turn_index": job.turn_index,
+                        "reload": job.reload,
+                        "scroll_to_bottom": job.scroll_to_bottom,
+                        "timeout_sec": job.timeout_sec,
+                        "stable_sec": job.stable_sec,
+                    }
+                    # Release large memory copy once dispatched
+                    job._payload_attachments = []
+                    await chosen_client.ws.send_json(payload)
+
+                    retry_dispatch = False
+                    deadline = time.time() + job.timeout_sec + 30.0
+                    while job.state not in {"done", "error", "cancelled"}:
+                        if job._failover_next_client_id:
+                            next_cid = job._failover_next_client_id
+                            old_cid = job.failover_from_client_id or chosen_client.client_id
+                            job._failover_next_client_id = None
+                            job._failover_attempted = True
+                            # Best-effort cancel on previous profile so it drops any lingering poll
+                            if not chosen_client.ws.closed:
+                                try:
+                                    await chosen_client.ws.send_json({"type": "cancel_job", "job_id": job.job_id})
+                                except Exception:
+                                    pass
+                            job.refusal_suspected = False
+                            job.refusal_reason = None
+                            job.failover_recommended = False
+                            job.alternate_profiles = []
+                            if job.attachment_paths and job.mode != "inline":
+                                job._payload_attachments = load_attachments(
+                                    job.attachment_paths,
+                                    inline_mode=False,
+                                    stage_fn=self.stage_attachment,
+                                )
+                            switched = await self._auto_failover_open_tab(
+                                job,
+                                old_client_id=old_cid,
+                                new_client_id=next_cid,
+                                reason="gemini_refusal_failover",
+                            )
+                            if switched is None:
+                                job.state = "error"
+                                job.refusal_suspected = True
+                                job.refusal_reason = (
+                                    f"Gemini refusal on {old_cid}; auto-failover to {next_cid} failed to open new tab"
+                                )
+                                job.error = job.refusal_reason
+                                job.finished_at = time.time()
+                                self._notify_job(job)
+                                break
+                            chosen_client = switched
+                            retry_dispatch = True
+                            break
+
+                        rem = deadline - time.time()
+                        if rem <= 0:
                             job.state = "error"
-                            job.error = "Chrome extension disconnected for >60s during job"
+                            job.error = f"job timed out after {job.timeout_sec:g}s"
                             job.finished_at = time.time()
+                            if not chosen_client.ws.closed:
+                                try:
+                                    await chosen_client.ws.send_json({"type": "cancel_job", "job_id": job.job_id})
+                                except Exception:
+                                    pass
                             self._notify_job(job)
                             break
+                        ev = job._event
+                        try:
+                            await asyncio.wait_for(ev.wait(), timeout=min(rem, 5.0))
+                        except asyncio.TimeoutError:
+                            # Check if target profile dropped permanently while waiting
+                            if chosen_client.ws.closed and (
+                                chosen_client.last_seen and time.time() - chosen_client.last_seen > 60
+                            ):
+                                job.state = "error"
+                                job.error = "Chrome extension disconnected for >60s during job"
+                                job.finished_at = time.time()
+                                self._notify_job(job)
+                                break
+
+                    if not retry_dispatch:
+                        break
         except asyncio.CancelledError:
             if job.state not in {"done", "error", "cancelled"}:
                 job.state = "cancelled"
@@ -2205,6 +2595,7 @@ class RelayHub:
                     "sites": sorted({str(t.get("site")) for t in c.tabs if t.get("site")}),
                     "last_seen_sec_ago": round(time.time() - c.last_seen, 1),
                     "chatgpt_cooldown": self.get_profile_cooldown(c.client_id, "chatgpt"),
+                    "gemini_cooldown": self.get_profile_cooldown(c.client_id, "gemini"),
                 }
                 for c in active_clients
             ],
@@ -2640,6 +3031,38 @@ class RelayServer:
                 await write_http_response(writer, 200, "OK", job.to_public())
             except KeyError as exc:
                 await write_http_response(writer, 404, "Not Found", {"error": str(exc)})
+            return
+
+        if method == "POST" and path == "/api/cooldown":
+            cid = str(body.get("client_id") or "").strip()
+            site_val = str(body.get("site") or "").strip().lower() or None
+            if not cid:
+                await write_http_response(writer, 400, "Bad Request", {"error": "client_id is required"})
+                return
+            if body.get("clear"):
+                removed = self.hub.clear_profile_cooldown(cid, site_val)
+                await write_http_response(
+                    writer,
+                    200,
+                    "OK",
+                    {"ok": True, "cleared": removed, "client_id": cid, "site": site_val},
+                )
+                return
+            if site_val not in {"chatgpt", "gemini"}:
+                await write_http_response(
+                    writer, 400, "Bad Request", {"error": "site must be 'chatgpt' or 'gemini' when setting cooldown"}
+                )
+                return
+            default_cd = GEMINI_REFUSAL_COOLDOWN_SEC if site_val == "gemini" else DEFAULT_PROFILE_COOLDOWN_SEC
+            dur = float(body.get("duration_sec") or default_cd)
+            reason = str(body.get("reason") or "manual_cooldown")
+            self.hub.mark_profile_cooldown(cid, site_val, reason=reason, severity="confirmed", duration_sec=dur)
+            await write_http_response(
+                writer,
+                200,
+                "OK",
+                {"ok": True, "cooldown": self.hub.get_profile_cooldown(cid, site_val)},
+            )
             return
 
         if method == "POST" and path == "/api/shutdown":

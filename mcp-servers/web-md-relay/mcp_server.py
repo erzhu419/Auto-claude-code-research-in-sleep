@@ -145,6 +145,10 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional absolute directory to store downloaded output attachments (defaults to <output_md_parent>/attachments).",
                 },
+                "auto_failover": {
+                    "type": "boolean",
+                    "description": "Default true: if a fresh (Turn-1) Gemini Web send hits an account-level blanket refusal or targets a cooled Gemini profile, automatically cool that profile and retry on a healthy alternate Chrome profile.",
+                },
                 "wait_seconds": {
                     "type": "number",
                     "description": "Optional short initial wait (0-30s, default 0 for immediate async job_id).",
@@ -266,10 +270,11 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "web_relay_rollover",
         "description": (
-            "Handle ChatGPT/Gemini conversation length limits OR cross-profile ChatGPT Pro downgrade failover cleanly: "
-            "silently opens a fresh background tab (in the same Project for length-limit rollover, or on https://chatgpt.com/ "
-            "inside another signed-in Chrome profile when switch_profile=true), verifies expected_model, archives the old thread "
-            "into bindings[alias].previous_threads, and rebinds the alias ready for a context-carryover .md handoff."
+            "Handle ChatGPT/Gemini conversation length limits OR cross-profile failover (ChatGPT Pro downgrade "
+            "or Gemini account-level blanket refusal) cleanly: silently opens a fresh background tab (in the same "
+            "Project for length-limit rollover, or on clean site home inside another signed-in Chrome profile when "
+            "switch_profile=true), verifies expected_model, archives the old thread into bindings[alias].previous_threads, "
+            "and rebinds the alias ready for a context-carryover .md handoff."
         ),
         "inputSchema": {
             "type": "object",

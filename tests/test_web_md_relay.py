@@ -2095,7 +2095,7 @@ def test_gemini_native_attach_and_inline_guard_extension_contract() -> None:
     content_js = (ext_dir / "content.js").read_text(encoding="utf-8")
     bg_js = (ext_dir / "background.js").read_text(encoding="utf-8")
 
-    assert manifest["version"] == "1.3.11"
+    assert manifest["version"] == "1.3.12"
 
     # 0. v1.3.11: Strict scoped Stop-button detection (never matches chat-history resource-card buttons)
     #    + bounded pre-send waiting loop with silent reload & early waiting_human escalation
@@ -2955,6 +2955,299 @@ def test_perf_detour_cprofile_trigger_optimize_resume_and_escalation(
     assert "2D. Auto Performance Optimization Detour" in skill_text
     assert "profile-summary" in skill_text
     assert "--local-test-seconds" in skill_text
+
+
+def test_gemini_refusal_detection_and_auto_cross_profile_failover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Gemini blanket refusal detection, 24h cooldown, Turn-1 auto-failover, pre-failover, and Turn-2+ safe handoff."""
+    # 1. Unit tests for assess_gemini_refusal (true positives + strict false-positive guards)
+    refused, reason = daemon.assess_gemini_refusal(
+        site="gemini",
+        markdown="我只是一个语言模型，理解不了这个问题，因此没法帮上忙。",
+    )
+    assert refused is True
+    assert reason and "blanket refusal" in reason
+
+    refused_en, _ = daemon.assess_gemini_refusal(
+        site="gemini",
+        markdown="I'm just a language model and I can't help with that.",
+    )
+    assert refused_en is True
+
+    refused_err, _ = daemon.assess_gemini_refusal(
+        site="gemini",
+        markdown="Something went wrong. Please try again.",
+    )
+    assert refused_err is True
+
+    # Handshake & long genuine review quoting refusal text must NOT false-positive
+    assert daemon.assess_gemini_refusal(site="gemini", markdown="就绪") == (False, None)
+    long_review = (
+        "## Referee 1 Evaluation\n\n"
+        "In Section 4.2, the baseline model returned '我只是一个语言模型，理解不了这个问题，因此没法帮上忙。' "
+        "on 3 out of 200 edge prompts. " + ("Detailed substantive critique of Theorem 2 and Table 3. " * 12)
+    )
+    assert daemon.assess_gemini_refusal(site="gemini", markdown=long_review) == (False, None)
+    # ChatGPT site is not classified as Gemini refusal
+    assert daemon.assess_gemini_refusal(
+        site="chatgpt",
+        markdown="我只是一个语言模型，理解不了这个问题，因此没法帮上忙。",
+    ) == (False, None)
+
+    # 2. End-to-end two-profile RelayHub failover flow
+    monkeypatch.setattr(daemon, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(daemon, "JOBS_DIR", tmp_path / "state" / "jobs")
+    monkeypatch.setattr(daemon, "BINDINGS_FILE", tmp_path / "state" / "bindings.json")
+    monkeypatch.setattr(daemon, "PROFILE_COOLDOWNS_FILE", tmp_path / "state" / "profile_cooldowns.json")
+    monkeypatch.setattr(daemon, "PID_FILE", tmp_path / "state" / "daemon.pid")
+    daemon.ensure_state_dir()
+
+    token = "gemini-failover-test-token"
+    hub = daemon.RelayHub(token=token)
+    server = daemon.RelayServer(hub=hub, host="127.0.0.1", port=0)
+
+    sample_doc = tmp_path / "manuscript.md"
+    sample_doc.write_text("# Manuscript Draft\nTheorem 1 holds.\n", encoding="utf-8")
+
+    # Bind fresh blank Gemini tab to degraded profile A
+    hub._upsert_binding(
+        "demo-paper-gemini",
+        site="gemini",
+        tab_id=101,
+        thread_url="https://gemini.google.com/app",
+        title="Google Gemini",
+        model_label="Neon 高",
+        client_id="prof-gemini-a",
+    )
+    hub._upsert_binding(
+        "demo2-paper-gemini",
+        site="gemini",
+        tab_id=102,
+        thread_url="https://gemini.google.com/app",
+        title="Google Gemini",
+        model_label="Neon 高",
+        client_id="prof-gemini-a",
+    )
+    hub._upsert_binding(
+        "multi-paper-gemini",
+        site="gemini",
+        tab_id=103,
+        thread_url="https://gemini.google.com/app/existingconv123",
+        title="Existing Thread",
+        model_label="Neon 高",
+        client_id="prof-gemini-a",
+    )
+
+    async def scenario() -> None:
+        await server.start()
+        r_a, w_a, st_a = await ws_connect("127.0.0.1", server.port, f"/ws?token={token}")
+        r_b, w_b, st_b = await ws_connect("127.0.0.1", server.port, f"/ws?token={token}")
+        assert st_a == 101 and st_b == 101
+
+        await ws_send_masked_text(
+            w_a,
+            json.dumps({
+                "type": "hello",
+                "version": "1.3.12",
+                "profile_id": "prof-gemini-a",
+                "tabs": [
+                    {"tab_id": 101, "site": "gemini", "url": "https://gemini.google.com/app", "title": "Google Gemini"},
+                    {"tab_id": 102, "site": "gemini", "url": "https://gemini.google.com/app", "title": "Google Gemini"},
+                    {"tab_id": 103, "site": "gemini", "url": "https://gemini.google.com/app/existingconv123", "title": "Existing Thread"},
+                ],
+            }),
+        )
+        assert (await ws_recv_server_text(r_a))["type"] == "hello_ack"
+
+        await ws_send_masked_text(
+            w_b,
+            json.dumps({
+                "type": "hello",
+                "version": "1.3.12",
+                "profile_id": "prof-gemini-b",
+                "tabs": [
+                    {"tab_id": 201, "site": "gemini", "url": "https://gemini.google.com/app", "title": "Google Gemini"},
+                ],
+            }),
+        )
+        assert (await ws_recv_server_text(r_b))["type"] == "hello_ack"
+
+        events_a: list[dict] = []
+        events_b: list[dict] = []
+        next_b_tab = {"id": 210}
+
+        async def mock_profile_a() -> None:
+            while True:
+                try:
+                    msg = await ws_recv_server_text(r_a)
+                except Exception:
+                    break
+                events_a.append(msg)
+                if msg.get("type") == "run_job":
+                    t_url = (msg.get("target") or {}).get("thread_url") or "https://gemini.google.com/app"
+                    is_multi = "existingconv123" in t_url
+                    await ws_send_masked_text(
+                        w_a,
+                        json.dumps({
+                            "type": "job_event",
+                            "job_id": msg["job_id"],
+                            "event": "completed",
+                            "site": "gemini",
+                            "tab_id": (msg.get("target") or {}).get("tab_id") or 101,
+                            "thread_url": t_url,
+                            "model_label": "Neon 高",
+                            "assistant_turns_count": 3 if is_multi else 1,
+                            "markdown": "我只是一个语言模型，理解不了这个问题，因此没法帮上忙。",
+                        }),
+                    )
+
+        async def mock_profile_b() -> None:
+            while True:
+                try:
+                    msg = await ws_recv_server_text(r_b)
+                except Exception:
+                    break
+                events_b.append(msg)
+                if msg.get("type") == "rpc" and msg.get("action") == "open_new_thread":
+                    next_b_tab["id"] += 1
+                    tid = next_b_tab["id"]
+                    await ws_send_masked_text(
+                        w_b,
+                        json.dumps({
+                            "type": "rpc_result",
+                            "req_id": msg["req_id"],
+                            "ok": True,
+                            "tab_id": tid,
+                            "site": "gemini",
+                            "url": "https://gemini.google.com/app",
+                            "title": "Google Gemini",
+                            "model_label": "Neon 高",
+                            "expected_model": msg["params"].get("expected_model") or "Neon",
+                            "model_matches": True,
+                            "composer_ready": True,
+                            "waiting_human": None,
+                        }),
+                    )
+                elif msg.get("type") == "run_job":
+                    assert len(msg.get("attachments") or []) == 1
+                    tid = (msg.get("target") or {}).get("tab_id") or 211
+                    await ws_send_masked_text(
+                        w_b,
+                        json.dumps({
+                            "type": "job_event",
+                            "job_id": msg["job_id"],
+                            "event": "completed",
+                            "site": "gemini",
+                            "tab_id": tid,
+                            "thread_url": f"https://gemini.google.com/app/healthy_{tid}",
+                            "title": "Healthy Gemini Review",
+                            "model_label": "Neon 高",
+                            "assistant_turns_count": 1,
+                            "markdown": "## Full Peer Review\n\nTheorem 1 proof is solid and clearly structured.",
+                        }),
+                    )
+
+        ta = asyncio.create_task(mock_profile_a())
+        tb = asyncio.create_task(mock_profile_b())
+
+        # Scenario A: Turn-1 send hits refusal on prof-gemini-a -> auto-switches to prof-gemini-b!
+        out1 = tmp_path / "review_turn1.md"
+        j1 = await hub.submit_job(
+            {
+                "alias": "demo-paper-gemini",
+                "prompt": "Please review manuscript.md",
+                "md_files": [str(sample_doc)],
+                "output_md": str(out1),
+            },
+            kind="send",
+        )
+        done1 = await hub.wait_job(j1.job_id, wait_seconds=10)
+        assert done1.state == "done"
+        assert done1.auto_failover_used is True
+        assert done1.failover_from_client_id == "prof-gemini-a"
+        assert done1.client_id == "prof-gemini-b"
+        assert done1.refusal_suspected is False
+        assert "Theorem 1 proof is solid" in out1.read_text(encoding="utf-8")
+        assert hub.bindings["demo-paper-gemini"]["client_id"] == "prof-gemini-b"
+
+        # Status snapshot exposes gemini_cooldown on prof-gemini-a and None on prof-gemini-b
+        snap = hub.status_snapshot()
+        by_cid = {p["client_id"]: p for p in snap["connected_profiles"]}
+        assert by_cid["prof-gemini-a"]["gemini_cooldown"] is not None
+        assert by_cid["prof-gemini-b"]["gemini_cooldown"] is None
+
+        # Scenario B: Fresh alias still pointing at cooled prof-gemini-a -> pre-switches directly without hitting prof-gemini-a!
+        a_jobs_before = sum(1 for e in events_a if e.get("type") == "run_job")
+        out2 = tmp_path / "review_prefailover.md"
+        j2 = await hub.submit_job(
+            {
+                "alias": "demo2-paper-gemini",
+                "prompt": "Second review",
+                "md_files": [str(sample_doc)],
+                "output_md": str(out2),
+            },
+            kind="send",
+        )
+        done2 = await hub.wait_job(j2.job_id, wait_seconds=10)
+        assert done2.state == "done"
+        assert done2.auto_failover_used is True
+        assert done2.failover_from_client_id == "prof-gemini-a"
+        assert done2.client_id == "prof-gemini-b"
+        a_jobs_after = sum(1 for e in events_a if e.get("type") == "run_job")
+        assert a_jobs_after == a_jobs_before  # Never even touched degraded profile A!
+
+        # Scenario C: Turn-2+ multi-turn thread refusal does NOT drop prior context; flags failover_recommended=True!
+        assert hub.clear_profile_cooldown("prof-gemini-a", "gemini") == 1
+        out3 = tmp_path / "review_multiturn.md"
+        j3 = await hub.submit_job(
+            {
+                "alias": "multi-paper-gemini",
+                "prompt": "Follow-up turn 3",
+                "output_md": str(out3),
+            },
+            kind="send",
+        )
+        done3 = await hub.wait_job(j3.job_id, wait_seconds=10)
+        assert done3.state == "done"
+        assert done3.auto_failover_used is False
+        assert done3.refusal_suspected is True
+        assert done3.failover_recommended is True
+        assert done3.alternate_profiles == ["prof-gemini-b"]
+        assert hub.get_profile_cooldown("prof-gemini-a", "gemini") is not None
+
+        # Rollover with switch_profile=True cleanly moves multi-paper-gemini to prof-gemini-b
+        ro = await hub.rollover_alias(
+            "multi-paper-gemini",
+            site="gemini",
+            expected_model="Neon",
+            switch_profile=True,
+            reason="gemini_refusal_failover",
+        )
+        assert ro["rebound"] is True
+        assert ro["switched_profile"] is True
+        assert ro["client_id"] == "prof-gemini-b"
+        assert hub.bindings["multi-paper-gemini"]["client_id"] == "prof-gemini-b"
+
+        ta.cancel()
+        tb.cancel()
+        w_a.close()
+        w_b.close()
+        await server.stop()
+
+    asyncio.run(scenario())
+
+    # 3. Skill & extension parity checks
+    paper_skill = (REPO_ROOT / "skills" / "paper-writing-relay" / "SKILL.md").read_text(encoding="utf-8")
+    assert "Gemini Web Blanket-Refusal Guard & Cross-Profile Failover" in paper_skill
+    review_skill = (REPO_ROOT / "skills" / "gpt-web-review" / "SKILL.md").read_text(encoding="utf-8")
+    assert "Gemini Web Blanket-Refusal Guard & Auto Cross-Profile Failover" in review_skill
+    content_js = (REPO_ROOT / "mcp-servers" / "web-md-relay" / "chrome-extension" / "content.js").read_text(encoding="utf-8")
+    assert "根据图片和文件生成内容" in content_js
+    assert "assistant_turns_count" in content_js
+    bg_js = (REPO_ROOT / "mcp-servers" / "web-md-relay" / "chrome-extension" / "background.js").read_text(encoding="utf-8")
+    assert "gemini_refusal" in bg_js
+
 
 
 

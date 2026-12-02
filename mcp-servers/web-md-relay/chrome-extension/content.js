@@ -168,6 +168,26 @@
       return "Sign-in required in browser tab. Please log in manually in Chrome.";
     }
 
+    if (site === "gemini") {
+      const dialogs = Array.from(
+        document.querySelectorAll(
+          '.cdk-overlay-pane .mat-mdc-dialog-panel, .cdk-overlay-pane [role="dialog"], mat-dialog-container'
+        )
+      );
+      for (const dlg of dialogs) {
+        if (!isVisible(dlg)) continue;
+        const txt = (dlg.innerText || "").replace(/\s+/g, " ").trim();
+        if (
+          txt &&
+          /(根据图片和文件生成内容|上传的所有图片或文件均拥有必要权利|generate content from images|necessary rights to|before you continue|terms of service|使用条款)/i.test(
+            txt
+          )
+        ) {
+          return `Gemini one-time consent/terms dialog is blocking this Chrome profile ("${txt.slice(0, 90)}"). Please click Agree/同意 once manually in Chrome.`;
+        }
+      }
+    }
+
     // If neither composer nor assistant messages exist, check for explicit login banners
     const composer = findComposer(site);
     if (!composer) {
@@ -3717,6 +3737,11 @@
         );
         if (msg.transferId) clearStagedTransfer(msg.transferId);
         if (!clicked) {
+          const postGate = detectHumanGate(site);
+          if (postGate) {
+            sendResponse({ ok: false, waiting_human: postGate, error: postGate, site, url: location.href });
+            return;
+          }
           sendResponse({ ok: false, error: `Could not trigger Send button on ${site}`, site });
           return;
         }
@@ -3817,6 +3842,7 @@
           thread_limit_reached: Boolean(limitReason),
           thread_limit_reason: limitReason,
           suggested_new_thread_url: deriveNewChatUrl(site, location.href),
+          assistant_turns_count: turns.length,
           site,
           url: location.href,
           title: document.title,
