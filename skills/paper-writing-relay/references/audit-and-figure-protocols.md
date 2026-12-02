@@ -16,16 +16,22 @@ Send manuscript + attachments with `web_relay_send` (`download_attachments=true`
 ```bash
 wsl -- bash -lc 'python3 "$HOME/.aris/relay-dir/relay_cli.py" poll <job_id> --wait --exit-on-human'
 ```
-> **Upload Tip**: Never upload a huge raw binary ZIP (>100MB or mixed binary) to Gemini Web if Gemini cannot decompress Deflate streams cleanly — prefer uploading clean `.pdf` + `.md`/`.tex` handoff files directly (or public GitHub repo URL + focused `.md`/`.pdf`).
+> **Upload & Bandwidth Hygiene Rule (3-Tier Media Policy)**:
+> 1. **Routine Content/Logic/De-AI Rounds (Mode A1 & A2)**: Upload **text-only `.tex` full source** (no image binaries) OR **plain source `.md`** (no images) — NEVER upload heavy image-laden PDFs or raw binary ZIPs on routine prose/structure rounds.
+> 2. **Local Figure / Page Image Audits**: NEVER bulk-`read_file` (`> 3–5`) high-res 300 DPI PNGs inside a long-running main Neon conversation (every subsequent turn re-uploads all historical images!). Always spawn a **short-lived isolated `subagent`** reading **96–110 DPI JPEGs** (`pdftoppm -jpeg -jpegopt quality=75 -r 100 ...`, ~40–80 KB/page) and returning ONLY a plain-text defect report to Neon.
+> 3. **Rendered PDF Layout Scan (Mode A3 — 1–2 Times Only: Core Freeze & Final Pre-Submission)**: Downsample the compiled PDF to a **150 DPI lightweight review copy** (~2–4 MB) before uploading once to Gemini Web:
+>    ```bash
+>    gs -sDEVICE=pdfwrite -dCompatibilityLevel=1.4 -dPDFSETTINGS=/ebook -dNOPAUSE -dQUIET -dBATCH -sOutputFile=paper/main_review_150dpi.pdf paper/main.pdf
+>    ```
 
 ### Mode A1 — Simulated Top-Venue 3-Referee Panel (`tier_s` / `tier_a`)
-Prompt structure (NEVER include "we already fixed X" coaching):
+Prompt structure (upload **text-only `.tex` or `.md` without images**; NEVER include "we already fixed X" coaching):
 - Target venue & tier (e.g., *Operations Research*, *JMLR*, *NeurIPS*, *TR-C*).
 - Ask Gemini Web `Neon` Max to role-play **3 distinct domain referees** (R1: Theory/Methodology, R2: Empirical/Baseline/Rigor, R3: Story/Positioning/Readability) + **Associate Editor / Area Chair synthesis**.
 - Require: (1) Major vs Minor weaknesses with exact section/line/table anchors, (2) Positioning gap vs closest prior works, (3) Cohesion / "拧巴" check across sections, (4) Structured closing convergence block (`P0`, `P1`, `P2`, `new_direction_proposed`, `disagreement_status`, `goal_achieved`, `verdict`).
 
 ### Mode A2 — De-AI & Code-Agent-Scar Magnifying Glass
-Upload current full `.tex`/`.md`/`.docx` and instruct Gemini Web:
+Upload current **image-free full `.tex` or source `.md`** (text-only; no figures) and instruct Gemini Web:
 - Act as a strict senior editor / university blind-review & AIGC inspector.
 - Scan every chapter, table, caption, appendix, and acknowledgments for:
   1. Defensive audit-report / disclaimer phrasing;
@@ -36,8 +42,8 @@ Upload current full `.tex`/`.md`/`.docx` and instruct Gemini Web:
   6. Cross-paragraph logical contradictions or awkward revision seams.
 - Return exact quoted sentence + location + concrete natural human rewrite.
 
-### Mode A3 — Rendered PDF Page-by-Page Visual & Layout Scan (Mandatory Before Submission)
-Upload the **actual compiled `.pdf`** (NOT only source text!) and instruct Gemini Web:
+### Mode A3 — Rendered PDF Page-by-Page Visual & Layout Scan (1–2 Gates Only: Core Freeze & Pre-Submission)
+Run ONLY at major structural freeze and final pre-submission (NOT on every routine content round!). Upload a **150 DPI compressed review `.pdf`** (`main_review_150dpi.pdf`, ~2–4 MB; or use an isolated ephemeral subagent scanning 96–110 DPI JPEGs locally) and instruct Gemini Web:
 - Inspect the rendered pages with a magnifying glass for visual defects invisible in source code:
   - Figure text too small at print scale, overlapping legends/axes, excessive box whitespace;
   - Missing CJK glyphs (`□`), stray English words inside Chinese figures, inconsistent font family;
