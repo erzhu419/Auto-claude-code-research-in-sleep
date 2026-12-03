@@ -25,6 +25,7 @@ End-to-end pipelines that chain many sub-skills. Most users start here.
 | Skill | Role | Requires |
 |---|---|---|
 | [`/research-pipeline`](../skills/research-pipeline/SKILL.md) | **Full chain** — Workflow 1 → 1.5 → 2 → 3, from research direction to submission-ready paper | Codex MCP, LaTeX, GPU |
+| [`/research-relay-workflow`](../skills/research-relay-workflow/SKILL.md) | Gemini Neon coordinates the relay. The [Codex entry](../skills/skills-codex/research-relay-workflow/SKILL.md) executes one scoped audit or code fix. | Gemini handoff for Codex |
 | [`/idea-discovery`](../skills/idea-discovery/SKILL.md) | **Workflow 1** — research-lit → idea-creator → novelty-check → research-review → research-refine-pipeline | Codex MCP |
 | [`/idea-discovery-robot`](../skills/idea-discovery-robot/SKILL.md) | Workflow 1 adapter for robotics / embodied AI — robotics-aware literature survey + benchmark-anchored ideation | Codex MCP |
 | [`/experiment-bridge`](../skills/experiment-bridge/SKILL.md) | **Workflow 1.5** — read experiment plan → implement code → sanity check → deploy to GPU → collect initial results | GPU (local / remote / Vast / Modal) |
