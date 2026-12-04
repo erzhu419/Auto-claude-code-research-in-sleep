@@ -2095,7 +2095,7 @@ def test_gemini_native_attach_and_inline_guard_extension_contract() -> None:
     content_js = (ext_dir / "content.js").read_text(encoding="utf-8")
     bg_js = (ext_dir / "background.js").read_text(encoding="utf-8")
 
-    assert manifest["version"] == "1.3.15"
+    assert manifest["version"] == "1.3.16"
 
     # 0. v1.3.11: Strict scoped Stop-button detection (never matches chat-history resource-card buttons)
     #    + bounded pre-send waiting loop with silent reload & early waiting_human escalation
@@ -3247,9 +3247,13 @@ def test_gemini_refusal_detection_and_auto_cross_profile_failover(
     content_js = (REPO_ROOT / "mcp-servers" / "web-md-relay" / "chrome-extension" / "content.js").read_text(encoding="utf-8")
     assert "根据图片和文件生成内容" in content_js
     assert "assistant_turns_count" in content_js
+    assert "isChatGPTEmbeddedEditor" in content_js
+    assert "chatgpt-writing-block" in content_js
+    assert "writing-block-open-link" in content_js
     bg_js = (REPO_ROOT / "mcp-servers" / "web-md-relay" / "chrome-extension" / "background.js").read_text(encoding="utf-8")
     assert "gemini_refusal" in bg_js
     assert "在这方面没法帮到你" in bg_js
+    assert "didPostGenReload" in bg_js
     assert "unfocusedPrevTab" in bg_js
     assert "focused: true" not in bg_js
     assert "GEMINI_STREAM_FREEZE_MS" in bg_js

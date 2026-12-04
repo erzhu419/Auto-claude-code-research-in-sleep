@@ -204,23 +204,49 @@
 
   // ─── Site-Specific Selectors ──────────────────────────────────────────────
 
+  function isChatGPTEmbeddedEditor(el) {
+    if (!el) return false;
+    const cls = typeof el.className === "string" ? el.className : "";
+    if (/\b(cm-content|writing-block-open-link)\b/.test(cls)) return true;
+    if (
+      el.closest &&
+      el.closest(
+        '[data-testid="chatgpt-writing-block"], [data-testid*="writing-block"], [data-testid*="canvas"], [data-message-author-role="assistant"]'
+      )
+    ) {
+      return true;
+    }
+    const aria = (el.getAttribute && el.getAttribute("aria-label") ? el.getAttribute("aria-label") : "").trim();
+    if (/^(开始写作|start writing|write|document|canvas|editor)$/i.test(aria)) return true;
+    return false;
+  }
+
   function findComposer(site) {
     if (site === "chatgpt") {
-      // Strictly avoid .cm-content (CodeMirror blocks inside assistant replies!)
-      const candidates = [
+      // Strictly avoid .cm-content (CodeMirror) AND div[data-testid="chatgpt-writing-block"]
+      // inline ProseMirror editors inside assistant replies! Always prefer the real bottom chat composer.
+      const prioritized = [
         "#prompt-textarea",
-        'div.ProseMirror[role="textbox"]',
-        'div.ProseMirror[contenteditable="true"]',
         'div[contenteditable="true"][aria-label*="ChatGPT" i]',
         'div[contenteditable="true"][aria-label*="询问"]',
         'div[contenteditable="true"][aria-label*="Ask" i]',
+        'form div.ProseMirror[role="textbox"]',
+        'form div.ProseMirror[contenteditable="true"]',
         'form div[contenteditable="true"]',
         "form textarea",
       ];
-      for (const sel of candidates) {
-        for (const el of document.querySelectorAll(sel)) {
-          const cls = typeof el.className === "string" ? el.className : "";
-          if (/\bcm-content\b/.test(cls)) continue;
+      for (const sel of prioritized) {
+        const nodes = Array.from(document.querySelectorAll(sel)).reverse();
+        for (const el of nodes) {
+          if (isChatGPTEmbeddedEditor(el)) continue;
+          if (isVisible(el)) return el;
+        }
+      }
+      // Generic ProseMirror fallback: scan bottom-up (real bottom composer sits below all turns)
+      for (const sel of ['div.ProseMirror[role="textbox"]', 'div.ProseMirror[contenteditable="true"]']) {
+        const nodes = Array.from(document.querySelectorAll(sel)).reverse();
+        for (const el of nodes) {
+          if (isChatGPTEmbeddedEditor(el)) continue;
           if (isVisible(el)) return el;
         }
       }
@@ -789,6 +815,14 @@
           if (STRICT_STOP_LABEL_RE.test(label)) return btn;
         }
       }
+      // Fallback across document (bottom-up) in case composer wrapper changed or writing-block mounted
+      const allBtns = Array.from(document.querySelectorAll("button[aria-label]")).reverse();
+      for (const btn of allBtns) {
+        if (!isVisible(btn) || isExcludedStopAncestor(btn)) continue;
+        if (btn.closest && btn.closest('[data-testid*="writing-block"]')) continue;
+        const label = String(btn.getAttribute("aria-label") || "").trim();
+        if (STRICT_STOP_LABEL_RE.test(label)) return btn;
+      }
       return null;
     }
     if (site === "gemini") {
@@ -913,6 +947,7 @@
     // Use isLaidOut (allows opacity-0 hover-revealed action bars on older turns, skips display:none SPA caches).
     const copyBtns = Array.from(main.querySelectorAll("button[aria-label]")).filter((b) => {
       if (!isLaidOut(b)) return false;
+      if (b.closest && b.closest('[data-testid*="writing-block"]')) return false;
       const lbl = (b.getAttribute("aria-label") || "").trim();
       return /^(copy|copy response|copy message|复制|复制消息|复制回复)$/i.test(lbl);
     });
@@ -1051,6 +1086,7 @@
     const composer = findComposer("chatgpt");
     const copyBtns = Array.from(main.querySelectorAll("button[aria-label]")).filter((b) => {
       if (!isLaidOut(b)) return false;
+      if (b.closest && b.closest('[data-testid*="writing-block"]')) return false;
       const lbl = (b.getAttribute("aria-label") || "").trim();
       return /^(copy|copy response|copy message|复制|复制消息|复制回复)$/i.test(lbl);
     });
@@ -2184,7 +2220,12 @@
   }
 
   function isInsideChatHistory(el) {
-    return Boolean(el && el.closest("user-query, model-response, message-content, .conversation-turn, article"));
+    return Boolean(
+      el &&
+        el.closest(
+          'user-query, model-response, message-content, .conversation-turn, article, [data-testid*="writing-block"]'
+        )
+    );
   }
 
   function countAttachmentChips(site, filenames) {

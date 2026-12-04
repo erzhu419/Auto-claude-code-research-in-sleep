@@ -1397,6 +1397,7 @@ async function runRelayJob(msg) {
     let genLastSig = "";
     let genLastGrowthAt = 0;
     let didMidGenReload = false;
+    let didPostGenReload = false;
     const GEMINI_STREAM_FREEZE_MS = 180000; // 3 min frozen with >0 streamed chars
     const GEMINI_ZERO_CHAR_STALL_MS = 360000; // 6 min frozen with 0 chars & Stop stuck lit
     const GEMINI_POST_RELOAD_GRACE_MS = 90000; // 90s grace after reload to confirm server-side zombie Stop
@@ -1532,6 +1533,7 @@ async function runRelayJob(msg) {
       if (poll.phase === "generating") {
         sawGenerating = true;
         sendingSince = Date.now();
+        didPostGenReload = false;
         lastStableSig = null;
         stableSince = null;
 
@@ -1645,17 +1647,39 @@ async function runRelayJob(msg) {
       if (poll.phase === "sending") {
         lastStableSig = null;
         stableSince = null;
+        const pollSite = poll.site || tab.site;
         // Before generation ever starts: 90s grace. After Pro already started thinking:
-        // allow up to 180s continuous flicker/transition between deep-thinking tool calls!
-        const graceMs = sawGenerating ? 180000 : 90000;
+        // allow 180s continuous transition, then on ChatGPT silently reload once to recover
+        // any dropped SSE stream or mounted writing-block UI before allowing another 240s!
+        const graceMs = sawGenerating ? (didPostGenReload ? 240000 : 180000) : 90000;
         if (Date.now() - sendingSince > graceMs) {
+          const reloadableUrl = expectedConvUrl || (isPermanentConvUrl(poll.url) ? normalizeThreadUrl(poll.url) : null);
+          if (sawGenerating && pollSite === "chatgpt" && !didPostGenReload && reloadableUrl) {
+            didPostGenReload = true;
+            sendingSince = Date.now();
+            emit({
+              event: "progress",
+              state: "generating",
+              detail: "ChatGPT spinner absent for 180s; silently reloading thread once to resync Pro thinking/reply state",
+              tab_id: tab.tab_id,
+              site: pollSite,
+              thread_url: reloadableUrl,
+            });
+            try {
+              await chrome.tabs.reload(tab.tab_id);
+              await waitTabComplete(tab.tab_id, 30000);
+              await ensureContentScript(tab.tab_id);
+              await sleep(2500);
+            } catch (_postReloadErr) {}
+            continue;
+          }
           emit({
             event: "failed",
             error: sawGenerating
-              ? "Generation spinner disappeared for >180s without producing a new reply. Check the Chrome tab."
+              ? "Generation spinner disappeared without producing a new reply (even after reload). Check the Chrome tab."
               : "No response started within 90s after clicking Send. Check if the tab requires input or hit a limit.",
             tab_id: tab.tab_id,
-            site: poll.site || tab.site,
+            site: pollSite,
             thread_url: poll.url,
           });
           return;
@@ -1664,10 +1688,10 @@ async function runRelayJob(msg) {
           event: "progress",
           state: sawGenerating ? "generating" : "sending",
           detail: sawGenerating
-            ? "Waiting across thinking-step UI transition"
+            ? (didPostGenReload ? "Waiting after reload for ChatGPT Pro reply to settle" : "Waiting across thinking-step UI transition")
             : (poll.detail || "Waiting for generation to begin"),
           tab_id: tab.tab_id,
-          site: poll.site || tab.site,
+          site: pollSite,
           thread_url: poll.url,
         });
         continue;
