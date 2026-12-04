@@ -3779,6 +3779,7 @@
             phase: "generating",
             detail: gen.detail,
             current_chars: hasNewTurn ? lastMd.length : 0,
+            signature: hasNewTurn ? lastSig : "",
             site,
             url: location.href,
           });

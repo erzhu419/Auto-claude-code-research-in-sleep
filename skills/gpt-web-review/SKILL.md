@@ -101,6 +101,7 @@ Use this skill for **fast, single-shot web review** of a local document or just-
      - `daemon.py` flags `refusal_suspected=true`, places the degraded profile into 24h `gemini` cooldown (`gemini_cooldown`), and on fresh/Turn-1 sends **automatically switches to a healthy alternate signed-in Chrome profile and retries** (`auto_failover_used=true`).
      - On Turn-2+ reused threads where `refusal_suspected=true` and `failover_recommended=true`, NEVER treat the refusal as a valid review: package a concise context-carryover brief, call `web_relay_rollover(alias=..., site="gemini", expected_model="Neon", switch_profile=true, reason="gemini_refusal_failover")`, and resend on the healthy alternate profile.
      - If the alternate profile enters `waiting_human` for Gemini's one-time upload consent dialog, pause cleanly and ask the user to click Agree/同意 once in Chrome. If no healthy Gemini profile remains, stop and report the refusal or offer to route the review to ChatGPT `6 Pro`.
+     - If a Gemini reply hits a server-side zombie `Stop` freeze (`stream_stalled=true` or `error_code="gemini_stream_stalled"`), inspect any rescued partial Markdown tail for truncation and open a fresh thread (`web_relay_rollover`) before retrying rather than reusing the wedged thread.
 
 ### Step 4 — Read Everything Back & Present Actionable Synthesis
 

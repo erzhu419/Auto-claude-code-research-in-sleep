@@ -570,6 +570,8 @@ class RelayJob:
     model_downgrade_reason: str | None = None
     refusal_suspected: bool = False
     refusal_reason: str | None = None
+    stream_stalled: bool = False
+    stream_stall_reason: str | None = None
     auto_failover: bool = True
     auto_failover_used: bool = False
     failover_from_client_id: str | None = None
@@ -616,6 +618,8 @@ class RelayJob:
             "model_downgrade_reason": self.model_downgrade_reason,
             "refusal_suspected": self.refusal_suspected,
             "refusal_reason": self.refusal_reason,
+            "stream_stalled": self.stream_stalled,
+            "stream_stall_reason": self.stream_stall_reason,
             "auto_failover": self.auto_failover,
             "auto_failover_used": self.auto_failover_used,
             "failover_from_client_id": self.failover_from_client_id,
@@ -982,6 +986,8 @@ class RelayHub:
                     model_label=d.get("model_label"),
                     refusal_suspected=bool(d.get("refusal_suspected", False)),
                     refusal_reason=d.get("refusal_reason"),
+                    stream_stalled=bool(d.get("stream_stalled", False)),
+                    stream_stall_reason=d.get("stream_stall_reason"),
                     auto_failover=bool(d.get("auto_failover", True)),
                     auto_failover_used=bool(d.get("auto_failover_used", False)),
                     failover_from_client_id=d.get("failover_from_client_id"),
@@ -1431,6 +1437,10 @@ class RelayHub:
             job.thread_limit_reached = True
         if msg.get("suggested_new_thread_url"):
             job.suggested_new_thread_url = str(msg["suggested_new_thread_url"])
+        if msg.get("stream_stalled"):
+            job.stream_stalled = True
+        if msg.get("stream_stall_reason"):
+            job.stream_stall_reason = str(msg["stream_stall_reason"])
         if msg.get("assistant_turns_count") is not None:
             try:
                 job.assistant_turns_count = int(msg["assistant_turns_count"])
@@ -1610,6 +1620,11 @@ class RelayHub:
                     job.phase_detail = (
                         f"saved markdown output — WARNING: Gemini blanket refusal detected: "
                         f"{job.refusal_reason}{alt_hint}"
+                    )
+                elif job.stream_stalled:
+                    job.phase_detail = (
+                        f"saved partial markdown output — WARNING: Gemini stream stalled (zombie Stop button): "
+                        f"{job.stream_stall_reason or 'inspect tail for truncation and open a fresh thread before next send'}"
                     )
                 elif job.model_downgrade_suspected:
                     job.phase_detail = (
@@ -2090,6 +2105,8 @@ class RelayHub:
             "model_downgrade_reason": job.model_downgrade_reason,
             "refusal_suspected": job.refusal_suspected,
             "refusal_reason": job.refusal_reason,
+            "stream_stalled": job.stream_stalled,
+            "stream_stall_reason": job.stream_stall_reason,
             "auto_failover_used": job.auto_failover_used,
             "failover_from_client_id": job.failover_from_client_id,
             "alternate_profiles": job.alternate_profiles,

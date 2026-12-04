@@ -2095,7 +2095,7 @@ def test_gemini_native_attach_and_inline_guard_extension_contract() -> None:
     content_js = (ext_dir / "content.js").read_text(encoding="utf-8")
     bg_js = (ext_dir / "background.js").read_text(encoding="utf-8")
 
-    assert manifest["version"] == "1.3.13"
+    assert manifest["version"] == "1.3.14"
 
     # 0. v1.3.11: Strict scoped Stop-button detection (never matches chat-history resource-card buttons)
     #    + bounded pre-send waiting loop with silent reload & early waiting_human escalation
@@ -3249,6 +3249,128 @@ def test_gemini_refusal_detection_and_auto_cross_profile_failover(
     assert "gemini_refusal" in bg_js
     assert "unfocusedPrevTab" in bg_js
     assert "focused: true" not in bg_js
+    assert "GEMINI_STREAM_FREEZE_MS" in bg_js
+    assert "GEMINI_ZERO_CHAR_STALL_MS" in bg_js
+    assert "gemini_stream_stalled" in bg_js
+    assert 'pollSite === "gemini"' in bg_js
+
+
+def test_gemini_zombie_stop_stream_stalled_rescue_and_fast_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify daemon propagates stream_stalled rescued partial output AND 0-char gemini_stream_stalled fast-fail."""
+    monkeypatch.setattr(daemon, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(daemon, "JOBS_DIR", tmp_path / "state" / "jobs")
+    monkeypatch.setattr(daemon, "BINDINGS_FILE", tmp_path / "state" / "bindings.json")
+    monkeypatch.setattr(daemon, "PROFILE_COOLDOWNS_FILE", tmp_path / "state" / "profile_cooldowns.json")
+    monkeypatch.setattr(daemon, "PID_FILE", tmp_path / "state" / "daemon.pid")
+    daemon.ensure_state_dir()
+
+    token = "zombie-stop-test-token"
+    hub = daemon.RelayHub(token=token)
+    server = daemon.RelayServer(hub=hub, host="127.0.0.1", port=0)
+
+    hub._upsert_binding(
+        "fig-gemini",
+        site="gemini",
+        tab_id=301,
+        thread_url="https://gemini.google.com/app/conv_partial",
+        title="Figure Critique",
+        model_label="Neon",
+        client_id="prof-gem-1",
+    )
+
+    async def scenario() -> None:
+        await server.start()
+        r_ext, w_ext, st = await ws_connect("127.0.0.1", server.port, f"/ws?token={token}")
+        assert st == 101
+        await ws_send_masked_text(
+            w_ext,
+            json.dumps({
+                "type": "hello",
+                "version": "1.3.14",
+                "profile_id": "prof-gem-1",
+                "tabs": [
+                    {"tab_id": 301, "site": "gemini", "url": "https://gemini.google.com/app/conv_partial", "title": "Figure Critique"},
+                ],
+            }),
+        )
+        assert (await ws_recv_server_text(r_ext))["type"] == "hello_ack"
+
+        calls = {"n": 0}
+
+        async def mock_ext() -> None:
+            while True:
+                try:
+                    msg = await ws_recv_server_text(r_ext)
+                except Exception:
+                    break
+                if msg.get("type") == "run_job":
+                    calls["n"] += 1
+                    if calls["n"] == 1:
+                        # Case 1: mid-stream zombie Stop with >0 chars -> rescued partial output saved!
+                        await ws_send_masked_text(
+                            w_ext,
+                            json.dumps({
+                                "type": "job_event",
+                                "job_id": msg["job_id"],
+                                "event": "completed",
+                                "site": "gemini",
+                                "tab_id": 301,
+                                "thread_url": "https://gemini.google.com/app/conv_partial",
+                                "model_label": "Neon",
+                                "reloaded": True,
+                                "stream_stalled": True,
+                                "stream_stall_reason": "Gemini server-side zombie Stop detected (stream froze at 142 chars even after reload).",
+                                "markdown": "## Figure 1 Review\n\nCut the bullets by 60% and let the geometry",
+                            }),
+                        )
+                    else:
+                        # Case 2: 0-char zombie Stop -> fast-fail with gemini_stream_stalled!
+                        await ws_send_masked_text(
+                            w_ext,
+                            json.dumps({
+                                "type": "job_event",
+                                "job_id": msg["job_id"],
+                                "event": "failed",
+                                "error_code": "gemini_stream_stalled",
+                                "stream_stalled": True,
+                                "stream_stall_reason": "Gemini server-side zombie Stop detected (0 chars after reload).",
+                                "error": "Gemini server-side zombie Stop detected (0 chars after reload).",
+                                "site": "gemini",
+                                "tab_id": 301,
+                                "thread_url": "https://gemini.google.com/app/conv_partial",
+                            }),
+                        )
+
+        t = asyncio.create_task(mock_ext())
+
+        out1 = tmp_path / "rescued_partial.md"
+        j1 = await hub.submit_job({"alias": "fig-gemini", "prompt": "Review figs", "output_md": str(out1)}, kind="send")
+        d1 = await hub.wait_job(j1.job_id, wait_seconds=5)
+        assert d1.state == "done"
+        assert d1.stream_stalled is True
+        assert d1.stream_stall_reason and "zombie Stop" in d1.stream_stall_reason
+        assert "WARNING: Gemini stream stalled" in d1.phase_detail
+        assert "let the geometry" in out1.read_text(encoding="utf-8")
+        meta1 = json.loads(out1.with_suffix(".md.meta.json").read_text(encoding="utf-8"))
+        assert meta1["stream_stalled"] is True
+        assert "zombie Stop" in meta1["stream_stall_reason"]
+
+        out2 = tmp_path / "zero_stall.md"
+        j2 = await hub.submit_job({"alias": "fig-gemini", "prompt": "Review full", "output_md": str(out2)}, kind="send")
+        d2 = await hub.wait_job(j2.job_id, wait_seconds=5)
+        assert d2.state == "error"
+        assert d2.error_code == "gemini_stream_stalled"
+        assert d2.stream_stalled is True
+        assert not out2.exists()
+
+        t.cancel()
+        w_ext.close()
+        await server.stop()
+
+    asyncio.run(scenario())
+
 
 
 

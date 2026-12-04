@@ -1031,6 +1031,7 @@ async function runRelayJob(msg) {
     let didPreSendReload = false;
     const PRE_SEND_RELOAD_MS = 120000; // 2 min stuck pre-send -> silent reload saved thread
     const PRE_SEND_STUCK_HUMAN_MS = 180000; // +3 min after reload (or non-reloadable) -> waiting_human wakeup
+    const PRE_SEND_GEMINI_POST_RELOAD_STUCK_MS = 60000; // +1 min after reload on Gemini -> fast-fail zombie Stop
     while (!ctx.cancelled && Date.now() < deadline) {
       const st = await chrome.tabs.sendMessage(tab.tab_id, { action: "check_state" });
       lastCheckState = st;
@@ -1114,6 +1115,28 @@ async function runRelayJob(msg) {
             // Fall through to next check_state tick
           }
           continue;
+        }
+
+        if (
+          (st.site || tab.site) === "gemini" &&
+          didPreSendReload &&
+          stalledMs >= PRE_SEND_GEMINI_POST_RELOAD_STUCK_MS
+        ) {
+          const zombieErr =
+            `Gemini tab is wedged in a server-side zombie Stop state (${st.generating_detail || "stop active"}) ` +
+            `for ${waitedSec}s even after page reload. Open a fresh Gemini thread (web_relay_rollover) and retry.`;
+          emit({
+            event: "failed",
+            error_code: "gemini_stream_stalled",
+            stream_stalled: true,
+            stream_stall_reason: zombieErr,
+            error: zombieErr,
+            detail: zombieErr,
+            tab_id: tab.tab_id,
+            site: "gemini",
+            thread_url: curUrl,
+          });
+          return;
         }
 
         if (stalledMs >= PRE_SEND_STUCK_HUMAN_MS && (didPreSendReload || !isPersistedThreadUrl)) {
@@ -1369,6 +1392,14 @@ async function runRelayJob(msg) {
     let sawGenerating = false;
     let humanNotifiedDuringRun = false;
     let detachedRecoveryCount = 0;
+    // Gemini mid-generation zombie-Stop detection (strictly Gemini-only; never interrupts ChatGPT 6 Pro deep thinking!)
+    let genLastChars = -1;
+    let genLastSig = "";
+    let genLastGrowthAt = 0;
+    let didMidGenReload = false;
+    const GEMINI_STREAM_FREEZE_MS = 180000; // 3 min frozen with >0 streamed chars
+    const GEMINI_ZERO_CHAR_STALL_MS = 360000; // 6 min frozen with 0 chars & Stop stuck lit
+    const GEMINI_POST_RELOAD_GRACE_MS = 90000; // 90s grace after reload to confirm server-side zombie Stop
 
     while (!ctx.cancelled && Date.now() < deadline) {
       await sleep(3000);
@@ -1503,14 +1534,109 @@ async function runRelayJob(msg) {
         sendingSince = Date.now();
         lastStableSig = null;
         stableSince = null;
+
+        const pollSite = poll.site || tab.site;
+        const curChars = Number(poll.current_chars || 0);
+        const curSig = String(poll.signature || curChars);
+        if (genLastGrowthAt === 0 || curChars !== genLastChars || (curChars > 0 && curSig !== genLastSig)) {
+          genLastChars = curChars;
+          genLastSig = curSig;
+          genLastGrowthAt = Date.now();
+          didMidGenReload = false;
+        } else if (pollSite === "gemini") {
+          const stalledMs = Date.now() - genLastGrowthAt;
+          const stallLimitMs = didMidGenReload
+            ? GEMINI_POST_RELOAD_GRACE_MS
+            : curChars > 0
+            ? GEMINI_STREAM_FREEZE_MS
+            : GEMINI_ZERO_CHAR_STALL_MS;
+          if (stalledMs >= stallLimitMs) {
+            const reloadableUrl = expectedConvUrl || (isPermanentConvUrl(poll.url) ? normalizeThreadUrl(poll.url) : null);
+            if (!didMidGenReload && reloadableUrl) {
+              didMidGenReload = true;
+              genLastGrowthAt = Date.now();
+              emit({
+                event: "progress",
+                state: "generating",
+                detail: `Gemini output frozen at ${curChars} chars for ${Math.round(stalledMs / 1000)}s with Stop active; silently reloading thread once to verify server state`,
+                current_chars: curChars,
+                delivery_mode: deliveryMode,
+                tab_id: tab.tab_id,
+                site: "gemini",
+                thread_url: reloadableUrl,
+              });
+              try {
+                await chrome.tabs.reload(tab.tab_id);
+                await waitTabComplete(tab.tab_id, 30000);
+                await ensureContentScript(tab.tab_id);
+                await sleep(2500);
+              } catch (_midReloadErr) {}
+              continue;
+            }
+            // Confirmed server-side zombie Stop button: rescue partial output if >0 chars, else fast-fail!
+            if (curChars > 0) {
+              let rescued = null;
+              try {
+                rescued = await chrome.tabs.sendMessage(tab.tab_id, {
+                  action: "read_last",
+                  scroll_to_bottom: true,
+                });
+              } catch (_rescueErr) {}
+              if (rescued && rescued.ok && rescued.markdown) {
+                const stallReason =
+                  `Gemini server-side zombie Stop detected (stream froze at ${rescued.markdown.length} chars ` +
+                  `even after reload); saved rescued partial output cleanly. Inspect tail for truncation and open a fresh thread before next send.`;
+                emit({
+                  event: "completed",
+                  markdown: rescued.markdown,
+                  thoughts: rescued.thoughts || "",
+                  downloaded_files: Array.isArray(rescued.inline_svgs) ? rescued.inline_svgs : [],
+                  download_debug: [],
+                  tab_id: tab.tab_id,
+                  site: "gemini",
+                  thread_url: rescued.url || poll.url || tab.url,
+                  title: rescued.title || poll.title || "",
+                  model_label: rescued.model_label || poll.model_label || null,
+                  turn_model_slug: rescued.turn_model_slug || null,
+                  thinking_sec: rescued.thinking_sec != null ? rescued.thinking_sec : null,
+                  downgrade_notice: rescued.downgrade_notice || null,
+                  thread_limit_reached: Boolean(rescued.thread_limit_reached),
+                  suggested_new_thread_url: rescued.suggested_new_thread_url || null,
+                  assistant_turns_count: rescued.assistant_turns_count != null ? rescued.assistant_turns_count : null,
+                  reloaded: didMidGenReload,
+                  stream_stalled: true,
+                  stream_stall_reason: stallReason,
+                  delivery_mode: deliveryMode,
+                });
+                return;
+              }
+            }
+            const zeroErr =
+              `Gemini server-side zombie Stop detected (${curChars} chars with Stop button stuck lit after reload); ` +
+              `open a fresh Gemini thread (web_relay_rollover) and retry.`;
+            emit({
+              event: "failed",
+              error_code: "gemini_stream_stalled",
+              stream_stalled: true,
+              stream_stall_reason: zeroErr,
+              error: zeroErr,
+              detail: zeroErr,
+              tab_id: tab.tab_id,
+              site: "gemini",
+              thread_url: poll.url || tab.url,
+            });
+            return;
+          }
+        }
+
         emit({
           event: "progress",
           state: "generating",
           detail: poll.detail || "Generating response",
-          current_chars: poll.current_chars || 0,
+          current_chars: curChars,
           delivery_mode: deliveryMode,
           tab_id: tab.tab_id,
-          site: poll.site || tab.site,
+          site: pollSite,
           thread_url: poll.url,
         });
         continue;
