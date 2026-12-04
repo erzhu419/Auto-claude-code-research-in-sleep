@@ -2095,7 +2095,7 @@ def test_gemini_native_attach_and_inline_guard_extension_contract() -> None:
     content_js = (ext_dir / "content.js").read_text(encoding="utf-8")
     bg_js = (ext_dir / "background.js").read_text(encoding="utf-8")
 
-    assert manifest["version"] == "1.3.14"
+    assert manifest["version"] == "1.3.15"
 
     # 0. v1.3.11: Strict scoped Stop-button detection (never matches chat-history resource-card buttons)
     #    + bounded pre-send waiting loop with silent reload & early waiting_human escalation
@@ -3239,14 +3239,17 @@ def test_gemini_refusal_detection_and_auto_cross_profile_failover(
 
     # 3. Skill & extension parity checks
     paper_skill = (REPO_ROOT / "skills" / "paper-writing-relay" / "SKILL.md").read_text(encoding="utf-8")
-    assert "Gemini Web Blanket-Refusal Guard & Cross-Profile Failover" in paper_skill
+    assert "Gemini Web Token-Limit & Blanket-Refusal Guard" in paper_skill
+    assert "我只是一个文本 AI，在这方面没法帮到你。" in paper_skill
     review_skill = (REPO_ROOT / "skills" / "gpt-web-review" / "SKILL.md").read_text(encoding="utf-8")
-    assert "Gemini Web Blanket-Refusal Guard & Auto Cross-Profile Failover" in review_skill
+    assert "Gemini Web Token-Limit & Blanket-Refusal Guard" in review_skill
+    assert "我只是一个文本 AI，在这方面没法帮到你。" in review_skill
     content_js = (REPO_ROOT / "mcp-servers" / "web-md-relay" / "chrome-extension" / "content.js").read_text(encoding="utf-8")
     assert "根据图片和文件生成内容" in content_js
     assert "assistant_turns_count" in content_js
     bg_js = (REPO_ROOT / "mcp-servers" / "web-md-relay" / "chrome-extension" / "background.js").read_text(encoding="utf-8")
     assert "gemini_refusal" in bg_js
+    assert "在这方面没法帮到你" in bg_js
     assert "unfocusedPrevTab" in bg_js
     assert "focused: true" not in bg_js
     assert "GEMINI_STREAM_FREEZE_MS" in bg_js
@@ -3370,6 +3373,298 @@ def test_gemini_zombie_stop_stream_stalled_rescue_and_fast_fail(
         await server.stop()
 
     asyncio.run(scenario())
+
+
+def test_gemini_token_limit_refusal_auto_routes_to_chatgpt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Gemini text-AI / token-limit refusals route directly to ChatGPT (6 Pro) without 24h-banning Gemini."""
+    # 1. Classification unit tests
+    refused, kind, reason = daemon.classify_gemini_refusal(
+        site="gemini",
+        markdown="我只是一个文本 AI，在这方面没法帮到你。",
+    )
+    assert refused is True
+    assert kind == "token_limit_likely"
+    assert reason and "token-limit" in reason
+
+    refused_cap, kind_cap, _ = daemon.classify_gemini_refusal(
+        site="gemini",
+        markdown="我只是一个语言模型，不具备这方面的信息或能力，因此没法帮到你。",
+    )
+    assert refused_cap is True
+    assert kind_cap == "token_limit_likely"
+
+    refused_ht, kind_ht, _ = daemon.classify_gemini_refusal(
+        site="gemini",
+        markdown="I'm having a hard time fulfilling your request. Can I help you with something else instead?",
+    )
+    assert refused_ht is True
+    assert kind_ht == "token_limit_likely"
+
+    refused_en_txt, kind_en_txt, _ = daemon.classify_gemini_refusal(
+        site="gemini",
+        markdown="I'm just a text-based AI, and I can't assist with that.",
+    )
+    assert refused_en_txt is True
+    assert kind_en_txt == "token_limit_likely"
+
+    # Large payload escalates generic blanket refusal to token_limit_likely; small payload stays account_blanket_refusal
+    r_big, k_big, _ = daemon.classify_gemini_refusal(
+        site="gemini",
+        markdown="我只是一个语言模型，理解不了这个问题，因此没法帮上忙。",
+        payload_bytes=120_000,
+    )
+    assert r_big is True and k_big == "token_limit_likely"
+
+    r_small, k_small, _ = daemon.classify_gemini_refusal(
+        site="gemini",
+        markdown="我只是一个语言模型，理解不了这个问题，因此没法帮上忙。",
+        payload_bytes=500,
+    )
+    assert r_small is True and k_small == "account_blanket_refusal"
+
+    # Long structured review quoting the phrase must NOT false-positive
+    long_review = (
+        "## Referee 2 Audit\n\n"
+        "Appendix B notes that Gemini occasionally replies '我只是一个文本 AI，在这方面没法帮到你。' when "
+        "prompt tokens exceed its limit. " + ("Detailed substantive critique of Section 3 and Table 2. " * 10)
+    )
+    assert daemon.classify_gemini_refusal(site="gemini", markdown=long_review) == (False, None, None)
+
+    # 2. End-to-end RelayHub: Gemini profile + ChatGPT profile (no healthy alternate Gemini)
+    monkeypatch.setattr(daemon, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(daemon, "JOBS_DIR", tmp_path / "state" / "jobs")
+    monkeypatch.setattr(daemon, "BINDINGS_FILE", tmp_path / "state" / "bindings.json")
+    monkeypatch.setattr(daemon, "PROFILE_COOLDOWNS_FILE", tmp_path / "state" / "profile_cooldowns.json")
+    monkeypatch.setattr(daemon, "PID_FILE", tmp_path / "state" / "daemon.pid")
+    daemon.ensure_state_dir()
+
+    token = "gemini-to-gpt-token"
+    hub = daemon.RelayHub(token=token)
+    server = daemon.RelayServer(hub=hub, host="127.0.0.1", port=0)
+
+    sample_doc = tmp_path / "big_manuscript.md"
+    sample_doc.write_text("# Manuscript\n" + ("Proof of Lemma 1. " * 200), encoding="utf-8")
+
+    hub._upsert_binding(
+        "paper-fresh-gemini",
+        site="gemini",
+        tab_id=401,
+        thread_url="https://gemini.google.com/app",
+        title="Google Gemini",
+        model_label="Neon 高",
+        client_id="prof-gemini-only",
+    )
+    hub._upsert_binding(
+        "paper-multi-gemini",
+        site="gemini",
+        tab_id=402,
+        thread_url="https://gemini.google.com/app/existing_conv_77",
+        title="Existing Paper Thread",
+        model_label="Neon 高",
+        client_id="prof-gemini-only",
+    )
+
+    async def scenario() -> None:
+        await server.start()
+        r_gem, w_gem, st_gem = await ws_connect("127.0.0.1", server.port, f"/ws?token={token}")
+        r_gpt, w_gpt, st_gpt = await ws_connect("127.0.0.1", server.port, f"/ws?token={token}")
+        assert st_gem == 101 and st_gpt == 101
+
+        await ws_send_masked_text(
+            w_gem,
+            json.dumps({
+                "type": "hello",
+                "version": "1.3.15",
+                "profile_id": "prof-gemini-only",
+                "tabs": [
+                    {"tab_id": 401, "site": "gemini", "url": "https://gemini.google.com/app", "title": "Google Gemini"},
+                    {"tab_id": 402, "site": "gemini", "url": "https://gemini.google.com/app/existing_conv_77", "title": "Existing Paper Thread"},
+                ],
+            }),
+        )
+        assert (await ws_recv_server_text(r_gem))["type"] == "hello_ack"
+
+        await ws_send_masked_text(
+            w_gpt,
+            json.dumps({
+                "type": "hello",
+                "version": "1.3.15",
+                "profile_id": "prof-chatgpt-pro",
+                "tabs": [
+                    {"tab_id": 501, "site": "chatgpt", "url": "https://chatgpt.com/", "title": "ChatGPT"},
+                ],
+            }),
+        )
+        assert (await ws_recv_server_text(r_gpt))["type"] == "hello_ack"
+
+        gpt_open_calls: list[dict] = []
+        gem_mode = {"reply": "我只是一个文本 AI，在这方面没法帮到你。"}
+        next_gpt_tab = {"id": 510}
+
+        async def mock_gemini() -> None:
+            while True:
+                try:
+                    msg = await ws_recv_server_text(r_gem)
+                except Exception:
+                    break
+                if msg.get("type") == "run_job":
+                    t_url = (msg.get("target") or {}).get("thread_url") or "https://gemini.google.com/app"
+                    is_multi = "existing_conv_77" in t_url
+                    await ws_send_masked_text(
+                        w_gem,
+                        json.dumps({
+                            "type": "job_event",
+                            "job_id": msg["job_id"],
+                            "event": "completed",
+                            "site": "gemini",
+                            "tab_id": (msg.get("target") or {}).get("tab_id") or 401,
+                            "thread_url": t_url,
+                            "model_label": "Neon 高",
+                            "assistant_turns_count": 3 if is_multi else 1,
+                            "markdown": gem_mode["reply"],
+                        }),
+                    )
+
+        async def mock_chatgpt() -> None:
+            while True:
+                try:
+                    msg = await ws_recv_server_text(r_gpt)
+                except Exception:
+                    break
+                if msg.get("type") == "rpc" and msg.get("action") == "open_new_thread":
+                    gpt_open_calls.append(msg["params"])
+                    next_gpt_tab["id"] += 1
+                    tid = next_gpt_tab["id"]
+                    await ws_send_masked_text(
+                        w_gpt,
+                        json.dumps({
+                            "type": "rpc_result",
+                            "req_id": msg["req_id"],
+                            "ok": True,
+                            "tab_id": tid,
+                            "site": "chatgpt",
+                            "url": "https://chatgpt.com/",
+                            "title": "ChatGPT",
+                            "model_label": "6 Pro",
+                            "expected_model": "6 Pro",
+                            "model_matches": True,
+                            "composer_ready": True,
+                            "waiting_human": None,
+                        }),
+                    )
+                elif msg.get("type") == "run_job":
+                    assert len(msg.get("attachments") or []) == 1
+                    tid = (msg.get("target") or {}).get("tab_id") or 511
+                    await ws_send_masked_text(
+                        w_gpt,
+                        json.dumps({
+                            "type": "job_event",
+                            "job_id": msg["job_id"],
+                            "event": "completed",
+                            "site": "chatgpt",
+                            "tab_id": tid,
+                            "thread_url": f"https://chatgpt.com/c/routed_{tid}",
+                            "title": "ChatGPT Pro Review",
+                            "model_label": "6 Pro",
+                            "thinking_sec": 240,
+                            "assistant_turns_count": 1,
+                            "markdown": "## ChatGPT 6 Pro Review\n\nFull manuscript critique delivered cleanly.",
+                        }),
+                    )
+
+        t_gem = asyncio.create_task(mock_gemini())
+        t_gpt = asyncio.create_task(mock_chatgpt())
+
+        # Case A: Fresh Turn-1 Gemini send hits "我只是一个文本 AI，在这方面没法帮到你。"
+        # -> auto-routes straight to ChatGPT 6 Pro WITHOUT 24h-banning Gemini or hijacking Gemini alias!
+        out_a = tmp_path / "case_a_routed.md"
+        j_a = await hub.submit_job(
+            {
+                "alias": "paper-fresh-gemini",
+                "prompt": "Perform full 3-referee manuscript critique.",
+                "md_files": [str(sample_doc)],
+                "output_md": str(out_a),
+            },
+            kind="send",
+        )
+        d_a = await hub.wait_job(j_a.job_id, wait_seconds=10)
+        assert d_a.state == "done"
+        assert d_a.site == "chatgpt"
+        assert d_a.client_id == "prof-chatgpt-pro"
+        assert d_a.auto_failover_used is True
+        assert d_a.failover_from_site == "gemini"
+        assert d_a.fallback_site == "chatgpt"
+        assert d_a.refusal_suspected is False
+        assert "auto-routed from gemini" in d_a.phase_detail
+        assert "ChatGPT 6 Pro Review" in out_a.read_text(encoding="utf-8")
+        # Gemini profile was NOT put into 24h cooldown!
+        assert hub.get_profile_cooldown("prof-gemini-only", "gemini") is None
+        # Gemini alias binding was NOT overwritten to ChatGPT!
+        assert hub.bindings["paper-fresh-gemini"]["site"] == "gemini"
+        assert hub.bindings["paper-fresh-gemini"]["client_id"] == "prof-gemini-only"
+        # open_new_thread requested ChatGPT 6 Pro + max effort (NOT "Neon"!)
+        assert len(gpt_open_calls) == 1
+        assert gpt_open_calls[0]["site"] == "chatgpt"
+        assert gpt_open_calls[0]["select_model"] == "6 Pro"
+        assert gpt_open_calls[0]["select_effort"] == "max"
+        meta_a = json.loads(out_a.with_suffix(".md.meta.json").read_text(encoding="utf-8"))
+        assert meta_a["failover_from_site"] == "gemini"
+        assert meta_a["fallback_site"] == "chatgpt"
+        assert meta_a["auto_failover_used"] is True
+
+        # Case B: Turn-2+ existing Gemini thread hits "我只是一个文本 AI，在这方面没法帮到你。"
+        # -> does NOT auto-route blind incremental prompt; flags token_limit_likely + fallback_site="chatgpt"
+        out_b = tmp_path / "case_b_multi.md"
+        j_b = await hub.submit_job(
+            {
+                "alias": "paper-multi-gemini",
+                "prompt": "Now review Section 5.",
+                "md_files": [str(sample_doc)],
+                "output_md": str(out_b),
+            },
+            kind="send",
+        )
+        d_b = await hub.wait_job(j_b.job_id, wait_seconds=10)
+        assert d_b.state == "done"
+        assert d_b.site == "gemini"
+        assert d_b.refusal_suspected is True
+        assert d_b.refusal_kind == "token_limit_likely"
+        assert d_b.fallback_site == "chatgpt"
+        assert d_b.failover_recommended is True
+        assert d_b.alternate_profiles == ["prof-chatgpt-pro"]
+        assert "route directly to ChatGPT (6 Pro)" in d_b.phase_detail
+        assert hub.get_profile_cooldown("prof-gemini-only", "gemini") is None
+
+        # Case C: Account-level blanket refusal when NO alternate Gemini exists -> cools Gemini AND auto-routes to ChatGPT 6 Pro!
+        gem_mode["reply"] = "我只是一个语言模型，理解不了这个问题，因此没法帮上忙。"
+        out_c = tmp_path / "case_c_acct_to_gpt.md"
+        j_c = await hub.submit_job(
+            {
+                "alias": "paper-fresh-gemini",
+                "prompt": "Quick review.",
+                "md_files": [str(sample_doc)],
+                "output_md": str(out_c),
+            },
+            kind="send",
+        )
+        d_c = await hub.wait_job(j_c.job_id, wait_seconds=10)
+        assert d_c.state == "done"
+        assert d_c.site == "chatgpt"
+        assert d_c.auto_failover_used is True
+        assert d_c.failover_from_site == "gemini"
+        assert d_c.fallback_site == "chatgpt"
+        assert hub.get_profile_cooldown("prof-gemini-only", "gemini") is not None
+
+        t_gem.cancel()
+        t_gpt.cancel()
+        w_gem.close()
+        w_gpt.close()
+        await server.stop()
+
+    asyncio.run(scenario())
+
 
 
 

@@ -1224,7 +1224,7 @@ async function runRelayJob(msg) {
     const looksLikeGeminiRefusal = (md) => {
       const compact = String(md || "").replace(/\s+/g, " ").trim();
       if (!compact || compact.length > 420) return false;
-      return /(我只是一个语言模型.{0,24}(?:理解不了|无法|不能|没法|帮不上|帮上忙|回答|协助)|作为(?:一个)?(?:大型)?(?:人工智能|ai|语言)模型.{0,30}(?:无法|不能|没法|帮不上|帮上忙)|(?:很?抱歉|对不起)[，,\s]*(?:我)?(?:目前|现在|暂时)?(?:还)?(?:无法|不能|没法)(?:回答|协助|提供|帮助|处理|帮上忙)|(?:理解不了这个问题|没法帮上忙|无法回答这个问题|暂时无法回答)|\bi(?:'m| am)\s+(?:just\s+)?a\s+(?:large\s+)?(?:text-based\s+)?(?:ai|language\s+model)\b.{0,80}\b(?:can't|cannot|unable)\b|\bi\s+(?:can't|cannot|am unable to|'m unable to)\s+(?:help|assist|answer|respond)\s+(?:with\s+)?(?:that|this)\b|\bsomething\s+went\s+wrong\.?(?:\s+please\s+try\s+again\.?)?$)/i.test(
+      return /(我只是一个(?:大型)?(?:文本|文字|语言|对话)?\s*(?:ai|人工智能|语言模型|模型|助手).{0,32}(?:理解不了|不具备|无法|不能|没法|帮不上|帮上忙|帮到你|帮不到|回答|协助|处理)|作为(?:一个)?(?:大型)?(?:人工智能|ai|文本|语言)模型.{0,30}(?:无法|不能|没法|帮不上|帮上忙|帮到你|帮不到)|(?:很?抱歉|对不起)[，,\s]*(?:我)?(?:目前|现在|暂时)?(?:还)?(?:无法|不能|没法)(?:回答|协助|提供|帮助|处理|帮上忙|帮到你)|(?:理解不了这个问题|没法帮上忙|在这方面没法帮到你|在这方面无法帮到你|无法回答这个问题|暂时无法回答)|\bi(?:'m| am)\s+(?:just\s+|only\s+)?a\s+(?:large\s+)?(?:text(?:-based)?\s+)?(?:ai|language\s+model)\b.{0,80}\b(?:can't|cannot|unable|not able)\b|\bi(?:'m| am)\s+having\s+(?:a\s+)?(?:hard|difficult|trouble)\s+time\s+(?:fulfilling|processing|completing|handling|answering)\b|\bi\s+(?:can't|cannot|am unable to|'m unable to)\s+(?:help|assist|answer|respond|fulfill)\s+(?:you\s+)?(?:with\s+)?(?:that|this|your request)\b|\bsomething\s+went\s+wrong\.?(?:\s+please\s+try\s+again\.?)?$)/i.test(
         compact
       );
     };

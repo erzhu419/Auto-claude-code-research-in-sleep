@@ -446,13 +446,43 @@ def assess_model_downgrade(
     return False, None, None
 
 
-_GEMINI_REFUSAL_PATTERNS: tuple[re.Pattern[str], ...] = (
+GEMINI_LARGE_PAYLOAD_TOKEN_LIMIT_BYTES = int(
+    os.environ.get("WEB_MD_RELAY_GEMINI_TOKEN_LIMIT_PAYLOAD_BYTES", str(64 * 1024))
+)
+
+_GEMINI_TOKEN_LIMIT_REFUSAL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # Observed Gemini Web silent token-limit / context-overflow canned fallbacks
     re.compile(
-        r"我只是一个语言模型.{0,24}(?:理解不了|无法|不能|没法|帮不上|帮上忙|回答|协助|处理)",
+        r"我只是一个(?:大型)?(?:文本|文字)\s*(?:ai|人工智能|模型|助手).{0,32}"
+        r"(?:理解不了|不具备|无法|不能|没法|帮不上|帮上忙|帮到你|帮不到|回答|协助|处理)",
         re.IGNORECASE,
     ),
     re.compile(
-        r"作为(?:一个)?(?:大型)?(?:人工智能|ai|语言)模型.{0,30}(?:无法|不能|没法|帮不上|帮上忙|回答|协助|提供)",
+        r"我只是一个语言模型.{0,24}不具备这方面的(?:信息|能力)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bi(?:'m| am)\s+(?:just\s+|only\s+)?a\s+text(?:-based)?\s+(?:ai|model|assistant)\b"
+        r".{0,80}\b(?:can't|cannot|unable|don't have the ability|not able|won't be able)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bi(?:'m| am)\s+having\s+(?:a\s+)?(?:hard|difficult|trouble)\s+time\s+"
+        r"(?:fulfilling|processing|completing|handling|answering)\b",
+        re.IGNORECASE,
+    ),
+)
+
+_GEMINI_REFUSAL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    *_GEMINI_TOKEN_LIMIT_REFUSAL_PATTERNS,
+    re.compile(
+        r"我只是一个(?:大型)?(?:文本|文字|语言|对话)?\s*(?:ai|人工智能|语言模型|模型|助手).{0,32}"
+        r"(?:理解不了|不具备|无法|不能|没法|帮不上|帮上忙|帮到你|帮不到|回答|协助|处理)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"作为(?:一个)?(?:大型)?(?:人工智能|ai|文本|语言)模型.{0,30}"
+        r"(?:无法|不能|没法|帮不上|帮上忙|帮到你|帮不到|回答|协助|提供)",
         re.IGNORECASE,
     ),
     re.compile(
@@ -462,11 +492,11 @@ _GEMINI_REFUSAL_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
     re.compile(
         r"我(?:目前|现在|暂时)?(?:还)?(?:无法|不能|没法)"
-        r"(?:回答这个问题|回答该问题|回答你的问题|回答|协助处理|帮你|帮上忙|为您提供帮助|处理这个请求)",
+        r"(?:回答这个问题|回答该问题|回答你的问题|回答|协助处理|帮你|帮上忙|帮到你|为您提供帮助|处理这个请求)",
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?:理解不了这个问题|没法帮上忙|无法回答这个问题|暂时无法回答|我无法为你提供这方面的帮助)",
+        r"(?:理解不了这个问题|没法帮上忙|在这方面没法帮到你|在这方面无法帮到你|无法回答这个问题|暂时无法回答|我无法为你提供这方面的帮助)",
         re.IGNORECASE,
     ),
     re.compile(
@@ -474,8 +504,13 @@ _GEMINI_REFUSAL_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"\bi(?:'m| am)\s+(?:just\s+)?a\s+(?:large\s+)?(?:text-based\s+)?(?:ai|language\s+model)\b"
-        r".{0,80}\b(?:can't|cannot|unable|don't have the ability|not able)\b",
+        r"\bi(?:'m| am)\s+(?:just\s+|only\s+)?a\s+(?:large\s+)?(?:text(?:-based)?\s+)?(?:ai|language\s+model)\b"
+        r".{0,80}\b(?:can't|cannot|unable|don't have the ability|not able|won't be able)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bas\s+an?\s+(?:large\s+)?(?:text(?:-based)?\s+)?(?:ai|language\s+model)\b"
+        r".{0,80}\b(?:can't|cannot|unable|not able|won't be able)\b",
         re.IGNORECASE,
     ),
     re.compile(
@@ -484,8 +519,8 @@ _GEMINI_REFUSAL_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"\bi\s+(?:can't|cannot|am unable to|'m unable to)\s+"
-        r"(?:help|assist|answer|respond)\s+(?:with\s+)?(?:that|this|your request|this question)\b",
+        r"\bi\s+(?:can't|cannot|am unable to|'m unable to|am not able to|'m not able to)\s+"
+        r"(?:help|assist|answer|respond|fulfill)\s+(?:you\s+)?(?:with\s+)?(?:that|this|your request|this question)\b",
         re.IGNORECASE,
     ),
     re.compile(
@@ -495,36 +530,73 @@ _GEMINI_REFUSAL_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 
+def classify_gemini_refusal(
+    *,
+    site: str | None,
+    markdown: str | None,
+    max_refusal_chars: int = 420,
+    payload_bytes: int = 0,
+) -> tuple[bool, str | None, str | None]:
+    """Detect and classify short Gemini Web refusals without false-positiving real reviews.
+
+    Returns ``(refused, kind, reason)`` where ``kind`` is:
+    - ``"token_limit_likely"``: canned text-AI / capability / hard-time fallback (e.g.
+      *'我只是一个文本 AI，在这方面没法帮到你。'* or *'I'm having a hard time fulfilling your request.'*)
+      or a blanket refusal triggered on an oversized payload (>= 64 KB). Typically indicates Gemini
+      hit its context/token limit; route directly to ChatGPT (6 Pro) without 24h-banning the profile.
+    - ``"account_blanket_refusal"``: account-level blanket refusal on a small/normal prompt; cool the
+      Gemini profile for 24h and fail over to an alternate Gemini profile (or ChatGPT if none remain).
+    """
+    if (site or "").lower() != "gemini":
+        return False, None, None
+    raw = str(markdown or "").strip()
+    if not raw:
+        return False, None, None
+    compact = re.sub(r"\s+", " ", raw).strip()
+    if len(compact) > max_refusal_chars:
+        return False, None, None
+    has_rich_md = any(tok in raw for tok in ("\n## ", "\n### ", "\n| ", "```"))
+    if has_rich_md and len(compact) > 160:
+        return False, None, None
+    for pat in _GEMINI_TOKEN_LIMIT_REFUSAL_PATTERNS:
+        if pat.search(compact):
+            return (
+                True,
+                "token_limit_likely",
+                f"Gemini returned likely token-limit / text-AI refusal ({len(compact)} chars): {compact[:160]}",
+            )
+    for pat in _GEMINI_REFUSAL_PATTERNS:
+        if pat.search(compact):
+            if payload_bytes >= GEMINI_LARGE_PAYLOAD_TOKEN_LIMIT_BYTES:
+                return (
+                    True,
+                    "token_limit_likely",
+                    f"Gemini returned blanket refusal on large payload ({payload_bytes} bytes, "
+                    f"{len(compact)} chars; likely token limit): {compact[:160]}",
+                )
+            return (
+                True,
+                "account_blanket_refusal",
+                f"Gemini returned blanket refusal ({len(compact)} chars): {compact[:160]}",
+            )
+    return False, None, None
+
+
 def assess_gemini_refusal(
     *,
     site: str | None,
     markdown: str | None,
     max_refusal_chars: int = 420,
+    payload_bytes: int = 0,
 ) -> tuple[bool, str | None]:
-    """Detect short account-level / blanket Gemini Web refusals without false-positiving real reviews.
-
-    A genuine peer review or analysis that merely quotes a refusal phrase is long and structured
-    (headings, tables, lists, code fences). Blanket Gemini refusals are compact standalone
-    boilerplate replies (e.g. '我只是一个语言模型，理解不了这个问题，因此没法帮上忙。').
-    """
-    if (site or "").lower() != "gemini":
-        return False, None
-    raw = str(markdown or "").strip()
-    if not raw:
-        return False, None
-    compact = re.sub(r"\s+", " ", raw).strip()
-    if len(compact) > max_refusal_chars:
-        return False, None
-    has_rich_md = any(tok in raw for tok in ("\n## ", "\n### ", "\n| ", "```"))
-    if has_rich_md and len(compact) > 160:
-        return False, None
-    for pat in _GEMINI_REFUSAL_PATTERNS:
-        if pat.search(compact):
-            return (
-                True,
-                f"Gemini returned blanket refusal ({len(compact)} chars): {compact[:160]}",
-            )
-    return False, None
+    """Backward-compatible wrapper around :func:`classify_gemini_refusal`."""
+    refused, _kind, reason = classify_gemini_refusal(
+        site=site,
+        markdown=markdown,
+        max_refusal_chars=max_refusal_chars,
+        payload_bytes=payload_bytes,
+    )
+    return refused, reason
 
 
 # ─── Relay State & Job Manager ───────────────────────────────────────────────
@@ -569,12 +641,15 @@ class RelayJob:
     model_downgrade_severity: str | None = None  # "confirmed" | "suspected_fast_reply" | None
     model_downgrade_reason: str | None = None
     refusal_suspected: bool = False
+    refusal_kind: str | None = None  # "token_limit_likely" | "account_blanket_refusal" | None
     refusal_reason: str | None = None
     stream_stalled: bool = False
     stream_stall_reason: str | None = None
     auto_failover: bool = True
     auto_failover_used: bool = False
     failover_from_client_id: str | None = None
+    failover_from_site: str | None = None
+    fallback_site: str | None = None  # e.g. "chatgpt" when Gemini hits token limit / has no healthy backup
     alternate_profiles: list[str] = field(default_factory=list)
     failover_recommended: bool = False
     delivery_mode: str | None = None
@@ -592,9 +667,12 @@ class RelayJob:
     finished_at: float | None = None
     _event: asyncio.Event = field(default_factory=asyncio.Event, repr=False, compare=False)
     _payload_attachments: list[dict[str, Any]] = field(default_factory=list, repr=False, compare=False)
+    _payload_bytes: int = field(default=0, repr=False, compare=False)
     _pre_send_is_fresh: bool = field(default=False, repr=False, compare=False)
     _failover_attempted: bool = field(default=False, repr=False, compare=False)
     _failover_next_client_id: str | None = field(default=None, repr=False, compare=False)
+    _failover_next_site: str | None = field(default=None, repr=False, compare=False)
+    _failover_next_reason: str | None = field(default=None, repr=False, compare=False)
 
     def to_public(self) -> dict[str, Any]:
         now = time.time()
@@ -617,12 +695,15 @@ class RelayJob:
             "model_downgrade_severity": self.model_downgrade_severity,
             "model_downgrade_reason": self.model_downgrade_reason,
             "refusal_suspected": self.refusal_suspected,
+            "refusal_kind": self.refusal_kind,
             "refusal_reason": self.refusal_reason,
             "stream_stalled": self.stream_stalled,
             "stream_stall_reason": self.stream_stall_reason,
             "auto_failover": self.auto_failover,
             "auto_failover_used": self.auto_failover_used,
             "failover_from_client_id": self.failover_from_client_id,
+            "failover_from_site": self.failover_from_site,
+            "fallback_site": self.fallback_site,
             "alternate_profiles": self.alternate_profiles,
             "failover_recommended": self.failover_recommended,
             "target": self.target,
@@ -985,12 +1066,15 @@ class RelayHub:
                     client_id=d.get("client_id"),
                     model_label=d.get("model_label"),
                     refusal_suspected=bool(d.get("refusal_suspected", False)),
+                    refusal_kind=d.get("refusal_kind"),
                     refusal_reason=d.get("refusal_reason"),
                     stream_stalled=bool(d.get("stream_stalled", False)),
                     stream_stall_reason=d.get("stream_stall_reason"),
                     auto_failover=bool(d.get("auto_failover", True)),
                     auto_failover_used=bool(d.get("auto_failover_used", False)),
                     failover_from_client_id=d.get("failover_from_client_id"),
+                    failover_from_site=d.get("failover_from_site"),
+                    fallback_site=d.get("fallback_site"),
                     alternate_profiles=list(d.get("alternate_profiles") or []),
                     failover_recommended=bool(d.get("failover_recommended", False)),
                     delivery_mode=d.get("delivery_mode"),
@@ -1484,44 +1568,111 @@ class RelayHub:
                 job.alternate_profiles = alts
                 job.failover_recommended = bool(alts)
 
-            refused, refusal_reason = assess_gemini_refusal(
+            refused, refusal_kind, refusal_reason = classify_gemini_refusal(
                 site=eff_site,
                 markdown=str(msg.get("markdown") or ""),
+                payload_bytes=job._payload_bytes,
             )
             if refused:
                 job.refusal_suspected = True
+                job.refusal_kind = refusal_kind
                 job.refusal_reason = refusal_reason
                 if job.kind == "send":
-                    self.mark_profile_cooldown(
-                        active_cid,
-                        "gemini",
-                        reason=refusal_reason or "gemini_refusal",
-                        severity="confirmed",
-                        duration_sec=GEMINI_REFUSAL_COOLDOWN_SEC,
-                    )
-                    alts = self.find_alternate_profiles(
-                        "gemini",
-                        exclude_client_ids=[active_cid] if active_cid else None,
-                        only_healthy=True,
-                    )
-                    job.alternate_profiles = alts
-                    job.failover_recommended = bool(alts)
-                    can_auto_failover = (
-                        job.auto_failover
-                        and not job._failover_attempted
-                        and bool(alts)
-                        and (job._pre_send_is_fresh or job.assistant_turns_count == 1)
-                    )
-                    if can_auto_failover:
-                        job._failover_next_client_id = alts[0]
-                        job.failover_from_client_id = active_cid
-                        job.state = "dispatching"
-                        job.phase_detail = (
-                            f"Gemini blanket refusal detected on {active_cid}; "
-                            f"auto-switching to healthy profile {alts[0]}"
+                    is_fresh_turn1 = job._pre_send_is_fresh or job.assistant_turns_count == 1
+                    if refusal_kind == "token_limit_likely":
+                        # Likely Gemini token/context ceiling (e.g. "我只是一个文本 AI，在这方面没法帮到你。"
+                        # or "I'm having a hard time fulfilling your request." or >= 64KB payload):
+                        # Do NOT 24h-ban the Gemini profile — route directly to ChatGPT (6 Pro)!
+                        gpt_alts = self.find_alternate_profiles(
+                            "chatgpt",
+                            exclude_client_ids=None,
+                            only_healthy=True,
                         )
-                        self._notify_job(job)
-                        return
+                        job.fallback_site = "chatgpt"
+                        job.alternate_profiles = gpt_alts
+                        job.failover_recommended = bool(gpt_alts)
+                        can_auto_gpt = (
+                            job.auto_failover
+                            and not job._failover_attempted
+                            and bool(gpt_alts)
+                            and is_fresh_turn1
+                        )
+                        if can_auto_gpt:
+                            job._failover_next_client_id = gpt_alts[0]
+                            job._failover_next_site = "chatgpt"
+                            job._failover_next_reason = "gemini_token_limit_to_chatgpt"
+                            job.failover_from_client_id = active_cid
+                            job.failover_from_site = "gemini"
+                            job.state = "dispatching"
+                            job.phase_detail = (
+                                f"Gemini likely hit token limit on {active_cid} ({refusal_reason}); "
+                                f"auto-routing directly to ChatGPT (6 Pro) on {gpt_alts[0]}"
+                            )
+                            self._notify_job(job)
+                            return
+                    else:
+                        self.mark_profile_cooldown(
+                            active_cid,
+                            "gemini",
+                            reason=refusal_reason or "gemini_refusal",
+                            severity="confirmed",
+                            duration_sec=GEMINI_REFUSAL_COOLDOWN_SEC,
+                        )
+                        alts = self.find_alternate_profiles(
+                            "gemini",
+                            exclude_client_ids=[active_cid] if active_cid else None,
+                            only_healthy=True,
+                        )
+                        if alts:
+                            job.alternate_profiles = alts
+                            job.failover_recommended = True
+                            can_auto_failover = (
+                                job.auto_failover
+                                and not job._failover_attempted
+                                and is_fresh_turn1
+                            )
+                            if can_auto_failover:
+                                job._failover_next_client_id = alts[0]
+                                job._failover_next_site = "gemini"
+                                job._failover_next_reason = "gemini_refusal_failover"
+                                job.failover_from_client_id = active_cid
+                                job.failover_from_site = "gemini"
+                                job.state = "dispatching"
+                                job.phase_detail = (
+                                    f"Gemini blanket refusal detected on {active_cid}; "
+                                    f"auto-switching to healthy profile {alts[0]}"
+                                )
+                                self._notify_job(job)
+                                return
+                        else:
+                            # No healthy alternate Gemini profile remains -> fall back directly to ChatGPT (6 Pro)
+                            gpt_alts = self.find_alternate_profiles(
+                                "chatgpt",
+                                exclude_client_ids=None,
+                                only_healthy=True,
+                            )
+                            job.fallback_site = "chatgpt" if gpt_alts else None
+                            job.alternate_profiles = gpt_alts
+                            job.failover_recommended = bool(gpt_alts)
+                            can_auto_gpt = (
+                                job.auto_failover
+                                and not job._failover_attempted
+                                and bool(gpt_alts)
+                                and is_fresh_turn1
+                            )
+                            if can_auto_gpt:
+                                job._failover_next_client_id = gpt_alts[0]
+                                job._failover_next_site = "chatgpt"
+                                job._failover_next_reason = "gemini_refusal_to_chatgpt"
+                                job.failover_from_client_id = active_cid
+                                job.failover_from_site = "gemini"
+                                job.state = "dispatching"
+                                job.phase_detail = (
+                                    f"Gemini blanket refusal on {active_cid} with no healthy Gemini backup; "
+                                    f"auto-routing directly to ChatGPT (6 Pro) on {gpt_alts[0]}"
+                                )
+                                self._notify_job(job)
+                                return
 
         preserve_model = (
             job.expected_model
@@ -1612,15 +1763,26 @@ class RelayHub:
                 job.response_chars = len(final_markdown)
                 job.response_preview = final_markdown[:400]
                 if job.refusal_suspected:
-                    alt_hint = (
-                        f" (failover_recommended=true, alternates={job.alternate_profiles})"
-                        if job.failover_recommended
-                        else ""
-                    )
-                    job.phase_detail = (
-                        f"saved markdown output — WARNING: Gemini blanket refusal detected: "
-                        f"{job.refusal_reason}{alt_hint}"
-                    )
+                    if job.refusal_kind == "token_limit_likely" or job.fallback_site == "chatgpt":
+                        alt_hint = (
+                            f" (fallback_site=chatgpt, failover_recommended=true, alternates={job.alternate_profiles})"
+                            if job.failover_recommended
+                            else " (fallback_site=chatgpt)"
+                        )
+                        job.phase_detail = (
+                            f"saved markdown output — WARNING: Gemini likely hit token limit / text-AI refusal: "
+                            f"{job.refusal_reason} — route directly to ChatGPT (6 Pro){alt_hint}"
+                        )
+                    else:
+                        alt_hint = (
+                            f" (failover_recommended=true, alternates={job.alternate_profiles})"
+                            if job.failover_recommended
+                            else ""
+                        )
+                        job.phase_detail = (
+                            f"saved markdown output — WARNING: Gemini blanket refusal detected: "
+                            f"{job.refusal_reason}{alt_hint}"
+                        )
                 elif job.stream_stalled:
                     job.phase_detail = (
                         f"saved partial markdown output — WARNING: Gemini stream stalled (zombie Stop button): "
@@ -1634,6 +1796,12 @@ class RelayHub:
                 elif job.thread_limit_reached:
                     job.phase_detail = (
                         "saved markdown output (thread length limit reached; rollover recommended before next send)"
+                    )
+                elif job.auto_failover_used and job.failover_from_site and job.failover_from_site != job.site:
+                    job.phase_detail = (
+                        f"saved markdown output (auto-routed from {job.failover_from_site} "
+                        f"on {job.failover_from_client_id} to {job.site} "
+                        f"({job.model_label or job.expected_model or '6 Pro'}) on {job.client_id})"
                     )
                 elif job.auto_failover_used and job.failover_from_client_id:
                     job.phase_detail = (
@@ -1654,6 +1822,7 @@ class RelayHub:
             err_text = str(msg.get("error") or "unknown extension error")
             if err_code == "gemini_refusal" and (eff_site or "").lower() == "gemini":
                 job.refusal_suspected = True
+                job.refusal_kind = "account_blanket_refusal"
                 job.refusal_reason = err_text
                 self.mark_profile_cooldown(
                     active_cid,
@@ -1667,25 +1836,58 @@ class RelayHub:
                     exclude_client_ids=[active_cid] if active_cid else None,
                     only_healthy=True,
                 )
-                job.alternate_profiles = alts
-                job.failover_recommended = bool(alts)
-                can_auto_failover = (
-                    job.kind == "send"
-                    and job.auto_failover
-                    and not job._failover_attempted
-                    and bool(alts)
-                    and (job._pre_send_is_fresh or job.assistant_turns_count == 1)
-                )
-                if can_auto_failover:
-                    job._failover_next_client_id = alts[0]
-                    job.failover_from_client_id = active_cid
-                    job.state = "dispatching"
-                    job.phase_detail = (
-                        f"Gemini bootstrap refusal on {active_cid}; "
-                        f"auto-switching to healthy profile {alts[0]}"
+                is_fresh_turn1 = job._pre_send_is_fresh or job.assistant_turns_count == 1
+                if alts:
+                    job.alternate_profiles = alts
+                    job.failover_recommended = True
+                    can_auto_failover = (
+                        job.kind == "send"
+                        and job.auto_failover
+                        and not job._failover_attempted
+                        and is_fresh_turn1
                     )
-                    self._notify_job(job)
-                    return
+                    if can_auto_failover:
+                        job._failover_next_client_id = alts[0]
+                        job._failover_next_site = "gemini"
+                        job._failover_next_reason = "gemini_refusal_failover"
+                        job.failover_from_client_id = active_cid
+                        job.failover_from_site = "gemini"
+                        job.state = "dispatching"
+                        job.phase_detail = (
+                            f"Gemini bootstrap refusal on {active_cid}; "
+                            f"auto-switching to healthy profile {alts[0]}"
+                        )
+                        self._notify_job(job)
+                        return
+                else:
+                    gpt_alts = self.find_alternate_profiles(
+                        "chatgpt",
+                        exclude_client_ids=None,
+                        only_healthy=True,
+                    )
+                    job.fallback_site = "chatgpt" if gpt_alts else None
+                    job.alternate_profiles = gpt_alts
+                    job.failover_recommended = bool(gpt_alts)
+                    can_auto_gpt = (
+                        job.kind == "send"
+                        and job.auto_failover
+                        and not job._failover_attempted
+                        and bool(gpt_alts)
+                        and is_fresh_turn1
+                    )
+                    if can_auto_gpt:
+                        job._failover_next_client_id = gpt_alts[0]
+                        job._failover_next_site = "chatgpt"
+                        job._failover_next_reason = "gemini_refusal_to_chatgpt"
+                        job.failover_from_client_id = active_cid
+                        job.failover_from_site = "gemini"
+                        job.state = "dispatching"
+                        job.phase_detail = (
+                            f"Gemini bootstrap refusal on {active_cid} with no healthy Gemini backup; "
+                            f"auto-routing directly to ChatGPT (6 Pro) on {gpt_alts[0]}"
+                        )
+                        self._notify_job(job)
+                        return
 
             job.state = "error"
             job.error = err_text
@@ -2104,11 +2306,14 @@ class RelayHub:
             "model_downgrade_severity": job.model_downgrade_severity,
             "model_downgrade_reason": job.model_downgrade_reason,
             "refusal_suspected": job.refusal_suspected,
+            "refusal_kind": job.refusal_kind,
             "refusal_reason": job.refusal_reason,
             "stream_stalled": job.stream_stalled,
             "stream_stall_reason": job.stream_stall_reason,
             "auto_failover_used": job.auto_failover_used,
             "failover_from_client_id": job.failover_from_client_id,
+            "failover_from_site": job.failover_from_site,
+            "fallback_site": job.fallback_site,
             "alternate_profiles": job.alternate_profiles,
             "failover_recommended": job.failover_recommended,
             "thread_limit_reached": job.thread_limit_reached,
@@ -2265,6 +2470,7 @@ class RelayHub:
             str(bound_model).strip() if bound_model else None
         )
 
+        payload_bytes = len(prompt.encode("utf-8")) + sum(int(a.get("sizeBytes") or 0) for a in attachments)
         job_id = uuid.uuid4().hex[:16]
         now = time.time()
         job = RelayJob(
@@ -2294,6 +2500,7 @@ class RelayHub:
             expected_model=expected_model,
             auto_failover=bool(req.get("auto_failover", True)),
             _payload_attachments=attachments,
+            _payload_bytes=payload_bytes,
             _pre_send_is_fresh=(kind == "send") and (not is_specific_conversation_url(target.get("thread_url"))),
         )
         self.jobs[job_id] = job
@@ -2309,23 +2516,28 @@ class RelayHub:
         *,
         old_client_id: str | None,
         new_client_id: str,
+        target_site: str | None = None,
         reason: str = "gemini_refusal_failover",
     ) -> ExtClient | None:
-        """Open a clean background tab on a healthy alternate profile for Turn-1 Gemini failover."""
+        """Open a clean background tab for Turn-1 failover (same-site alternate profile OR cross-site to ChatGPT)."""
         new_client = self.ext_clients.get(new_client_id)
         if not new_client or new_client.ws.closed:
             return None
-        target_site = (job.site or "gemini").lower()
-        target_url = "https://gemini.google.com/app" if target_site == "gemini" else "https://chatgpt.com/"
-        def_model, def_effort = default_model_and_effort_for_site(target_site)
-        exp_model = job.expected_model or def_model
-        eff = "max" if (exp_model and re.search(r"\bpro\b|neon", exp_model, re.I)) else def_effort
+        orig_site = (job.site or "gemini").lower()
+        eff_target_site = (target_site or orig_site).lower()
+        cross_site = eff_target_site != orig_site
+        target_url = "https://gemini.google.com/app" if eff_target_site == "gemini" else "https://chatgpt.com/"
+        def_model, def_effort = default_model_and_effort_for_site(eff_target_site)
+        exp_model = def_model if cross_site else (job.expected_model or def_model)
+        eff = def_effort if cross_site else (
+            "max" if (exp_model and re.search(r"\bpro\b|neon", exp_model, re.I)) else def_effort
+        )
         try:
             res = await self.rpc_extension(
                 "open_new_thread",
                 {
                     "url": target_url,
-                    "site": target_site,
+                    "site": eff_target_site,
                     "expected_model": exp_model,
                     "select_model": exp_model,
                     "select_effort": eff,
@@ -2342,10 +2554,16 @@ class RelayHub:
         new_url = res.get("url") or target_url
         new_model = res.get("model_label") or exp_model
         job.target = dict(job.target)
-        job.target["site"] = res.get("site") or target_site
+        job.target["site"] = res.get("site") or eff_target_site
         job.target["tab_id"] = new_tab_id
         job.target["thread_url"] = new_url
         job.target["client_id"] = new_client.client_id
+        if cross_site:
+            # Never hijack a Gemini alias binding to point to ChatGPT!
+            job.target.pop("alias", None)
+            job.expected_model = exp_model
+            job.failover_from_site = orig_site
+            job.fallback_site = eff_target_site
         job.site = job.target["site"]
         job.tab_id = new_tab_id
         job.thread_url = new_url
@@ -2355,7 +2573,7 @@ class RelayHub:
         job._failover_attempted = True
 
         alias = job.target.get("alias")
-        if alias and not res.get("waiting_human"):
+        if alias and not cross_site and not res.get("waiting_human"):
             self._upsert_binding(
                 alias,
                 site=job.site,
@@ -2411,16 +2629,45 @@ class RelayHub:
                             job,
                             old_client_id=old_cid,
                             new_client_id=alts[0],
+                            target_site="gemini",
                             reason="gemini_cooldown_prefailover",
                         )
                         if switched_client is not None:
                             chosen_client = switched_client
+                    else:
+                        gpt_alts = self.find_alternate_profiles(
+                            "chatgpt",
+                            exclude_client_ids=None,
+                            only_healthy=True,
+                        )
+                        if gpt_alts:
+                            old_cid = chosen_client.client_id
+                            job.state = "dispatching"
+                            job.phase_detail = (
+                                f"Target Gemini profile {old_cid} is in cooldown with no healthy Gemini backup; "
+                                f"pre-routing fresh thread directly to ChatGPT (6 Pro) on {gpt_alts[0]}"
+                            )
+                            self._notify_job(job)
+                            switched_client = await self._auto_failover_open_tab(
+                                job,
+                                old_client_id=old_cid,
+                                new_client_id=gpt_alts[0],
+                                target_site="chatgpt",
+                                reason="gemini_cooldown_to_chatgpt",
+                            )
+                            if switched_client is not None:
+                                chosen_client = switched_client
 
                 for _attempt in range(2):
                     self._job_clients[job.job_id] = chosen_client.client_id
                     job.client_id = chosen_client.client_id
                     job.state = "dispatching"
-                    if job.auto_failover_used and job.failover_from_client_id:
+                    if job.auto_failover_used and job.failover_from_site and job.failover_from_site != job.site:
+                        job.phase_detail = (
+                            f"dispatching to {job.site} ({job.expected_model or '6 Pro'}) on {chosen_client.client_id} "
+                            f"(auto-routed from {job.failover_from_site} on {job.failover_from_client_id})"
+                        )
+                    elif job.auto_failover_used and job.failover_from_client_id:
                         job.phase_detail = (
                             f"dispatching to alternate healthy Chrome profile {chosen_client.client_id} "
                             f"(failover from {job.failover_from_client_id})"
@@ -2471,8 +2718,13 @@ class RelayHub:
                     while job.state not in {"done", "error", "cancelled"}:
                         if job._failover_next_client_id:
                             next_cid = job._failover_next_client_id
+                            next_site = job._failover_next_site
+                            next_reason = job._failover_next_reason or "gemini_refusal_failover"
+                            prev_kind = job.refusal_kind
                             old_cid = job.failover_from_client_id or chosen_client.client_id
                             job._failover_next_client_id = None
+                            job._failover_next_site = None
+                            job._failover_next_reason = None
                             job._failover_attempted = True
                             # Best-effort cancel on previous profile so it drops any lingering poll
                             if not chosen_client.ws.closed:
@@ -2481,6 +2733,7 @@ class RelayHub:
                                 except Exception:
                                     pass
                             job.refusal_suspected = False
+                            job.refusal_kind = None
                             job.refusal_reason = None
                             job.failover_recommended = False
                             job.alternate_profiles = []
@@ -2494,13 +2747,16 @@ class RelayHub:
                                 job,
                                 old_client_id=old_cid,
                                 new_client_id=next_cid,
-                                reason="gemini_refusal_failover",
+                                target_site=next_site,
+                                reason=next_reason,
                             )
                             if switched is None:
                                 job.state = "error"
                                 job.refusal_suspected = True
+                                job.refusal_kind = prev_kind
+                                target_label = f"{next_site} on {next_cid}" if next_site else next_cid
                                 job.refusal_reason = (
-                                    f"Gemini refusal on {old_cid}; auto-failover to {next_cid} failed to open new tab"
+                                    f"Gemini refusal on {old_cid}; auto-failover to {target_label} failed to open new tab"
                                 )
                                 job.error = job.refusal_reason
                                 job.finished_at = time.time()

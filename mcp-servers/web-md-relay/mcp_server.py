@@ -147,7 +147,7 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "auto_failover": {
                     "type": "boolean",
-                    "description": "Default true: if a fresh (Turn-1) Gemini Web send hits an account-level blanket refusal or targets a cooled Gemini profile, automatically cool that profile and retry on a healthy alternate Chrome profile.",
+                    "description": "Default true: if a fresh (Turn-1) Gemini Web send hits a likely token-limit / text-AI refusal (e.g. '我只是一个文本 AI，在这方面没法帮到你。' or 'I'm having a hard time fulfilling your request.'), auto-route directly to ChatGPT (6 Pro) without 24h-banning the Gemini profile; if it hits an account-level blanket refusal, cool that profile and retry on a healthy alternate Gemini profile (or ChatGPT 6 Pro if no healthy Gemini profile remains).",
                 },
                 "wait_seconds": {
                     "type": "number",
