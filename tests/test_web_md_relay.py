@@ -2095,7 +2095,7 @@ def test_gemini_native_attach_and_inline_guard_extension_contract() -> None:
     content_js = (ext_dir / "content.js").read_text(encoding="utf-8")
     bg_js = (ext_dir / "background.js").read_text(encoding="utf-8")
 
-    assert manifest["version"] == "1.3.16"
+    assert manifest["version"] == "1.3.17"
 
     # 0. v1.3.11: Strict scoped Stop-button detection (never matches chat-history resource-card buttons)
     #    + bounded pre-send waiting loop with silent reload & early waiting_human escalation
@@ -3668,6 +3668,339 @@ def test_gemini_token_limit_refusal_auto_routes_to_chatgpt(
         await server.stop()
 
     asyncio.run(scenario())
+
+
+def test_chatgpt_broken_download_link_auto_backup_link_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify ChatGPT broken attachment-link detection, 1-shot backup-link auto-recovery, primary preservation, and false-positive guards."""
+    import base64
+
+    # 1. Pure unit tests for assess_broken_download_links
+    # Dead sandbox:/mnt/data/... Markdown link -> caught
+    broken = daemon.assess_broken_download_links(
+        site="chatgpt",
+        markdown="Here is the revised report: [下载 03_revised.md](sandbox:/mnt/data/03_revised.md)",
+        downloaded_files=[],
+        extension_failed_downloads=[],
+        uploaded_filenames=["01_input.md"],
+        download_attachments=True,
+    )
+    assert len(broken) == 1 and broken[0]["filename"] == "03_revised.md"
+
+    # Already downloaded -> NOT flagged
+    assert (
+        daemon.assess_broken_download_links(
+            site="chatgpt",
+            markdown="[下载 03_revised.md](sandbox:/mnt/data/03_revised.md)",
+            downloaded_files=[{"filename": "03_revised.md", "fileSize": 1200}],
+            extension_failed_downloads=[],
+            uploaded_filenames=["01_input.md"],
+            download_attachments=True,
+        )
+        == []
+    )
+
+    # User-uploaded echo (including ChatGPT "(1)" dedup suffix) -> NOT flagged
+    assert (
+        daemon.assess_broken_download_links(
+            site="chatgpt",
+            markdown="Reviewed attached input.",
+            downloaded_files=[],
+            extension_failed_downloads=[
+                {"filename": "01_r4_closure_bundle.md", "reason": "download_click_produced_no_file"},
+                {"filename": "01_manuscript_text_only(1).md", "reason": "download_click_produced_no_file"},
+            ],
+            uploaded_filenames=["01_r4_closure_bundle.md", "01_manuscript_text_only.md"],
+            download_attachments=True,
+        )
+        == []
+    )
+
+    # Code blocks / inline backticks mentioning sandbox:/mnt/data/... -> NOT flagged
+    assert (
+        daemon.assess_broken_download_links(
+            site="chatgpt",
+            markdown=(
+                "Use `sandbox:/mnt/data/example.md` in docs.\n\n"
+                "```python\npath = 'sandbox:/mnt/data/out.csv'\n```\n"
+            ),
+            downloaded_files=[],
+            extension_failed_downloads=[],
+            uploaded_filenames=[],
+            download_attachments=True,
+        )
+        == []
+    )
+
+    # download_attachments=False -> NOT flagged
+    assert (
+        daemon.assess_broken_download_links(
+            site="chatgpt",
+            markdown="[下载 03_revised.md](sandbox:/mnt/data/03_revised.md)",
+            downloaded_files=[],
+            extension_failed_downloads=[{"filename": "03_revised.md", "reason": "http_404"}],
+            uploaded_filenames=[],
+            download_attachments=False,
+        )
+        == []
+    )
+
+    # 2. End-to-end RelayHub test
+    monkeypatch.setattr(daemon, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(daemon, "JOBS_DIR", tmp_path / "state" / "jobs")
+    monkeypatch.setattr(daemon, "BINDINGS_FILE", tmp_path / "state" / "bindings.json")
+    monkeypatch.setattr(daemon, "PROFILE_COOLDOWNS_FILE", tmp_path / "state" / "profile_cooldowns.json")
+    monkeypatch.setattr(daemon, "PID_FILE", tmp_path / "state" / "daemon.pid")
+    daemon.ensure_state_dir()
+
+    token = "gpt-backup-link-test-token"
+    hub = daemon.RelayHub(token=token)
+    server = daemon.RelayServer(hub=hub, host="127.0.0.1", port=0)
+
+    in_doc = tmp_path / "01_input.md"
+    in_doc.write_text("# Input Manuscript\nBody text.\n", encoding="utf-8")
+
+    hub._upsert_binding(
+        "gpt-backup-demo",
+        site="chatgpt",
+        tab_id=601,
+        thread_url="https://chatgpt.com/c/conv_backup_601",
+        title="GPT Backup Demo",
+        model_label="6 Pro",
+        client_id="prof-gpt-main",
+    )
+
+    async def scenario() -> None:
+        await server.start()
+        r_ext, w_ext, st = await ws_connect("127.0.0.1", server.port, f"/ws?token={token}")
+        assert st == 101
+
+        await ws_send_masked_text(
+            w_ext,
+            json.dumps({
+                "type": "hello",
+                "version": "1.3.17",
+                "profile_id": "prof-gpt-main",
+                "tabs": [
+                    {
+                        "tab_id": 601,
+                        "site": "chatgpt",
+                        "url": "https://chatgpt.com/c/conv_backup_601",
+                        "title": "GPT Backup Demo",
+                    }
+                ],
+            }),
+        )
+        assert (await ws_recv_server_text(r_ext))["type"] == "hello_ack"
+
+        dispatched: list[dict] = []
+        mode_box = {"case": "A"}
+        recovered_bytes = b"# Recovered Detailed Patch\n\nAll equations and diffs verified.\n"
+        recovered_b64 = base64.b64encode(recovered_bytes).decode("ascii")
+
+        async def mock_ext() -> None:
+            while True:
+                try:
+                    msg = await ws_recv_server_text(r_ext)
+                except Exception:
+                    break
+                if msg.get("type") != "run_job":
+                    continue
+                dispatched.append(msg)
+                kind = msg.get("kind")
+                prompt_text = str(msg.get("prompt") or "")
+                is_backup_prompt = "备用下载链接" in prompt_text
+
+                if mode_box["case"] == "A":
+                    if not is_backup_prompt:
+                        # Primary 6 Pro reply has broken download link
+                        await ws_send_masked_text(
+                            w_ext,
+                            json.dumps({
+                                "type": "job_event",
+                                "job_id": msg["job_id"],
+                                "event": "completed",
+                                "site": "chatgpt",
+                                "tab_id": 601,
+                                "thread_url": "https://chatgpt.com/c/conv_backup_601",
+                                "model_label": "6 Pro",
+                                "thinking_sec": 265,
+                                "downloaded_files": [],
+                                "failed_downloads": [
+                                    {"filename": "03_patch.md", "reason": "download_click_produced_no_file"}
+                                ],
+                                "markdown": "## Primary 6 Pro Deep Critique\n\nKey verdict preserved here.\n[下载 03_patch.md](sandbox:/mnt/data/03_patch.md)",
+                            }),
+                        )
+                    else:
+                        # Backup follow-up returns working file quickly (18s thinking — must NOT trigger fast-reply downgrade!)
+                        assert msg.get("attachments") == []
+                        await ws_send_masked_text(
+                            w_ext,
+                            json.dumps({
+                                "type": "job_event",
+                                "job_id": msg["job_id"],
+                                "event": "completed",
+                                "site": "chatgpt",
+                                "tab_id": 601,
+                                "thread_url": "https://chatgpt.com/c/conv_backup_601",
+                                "model_label": "6 Pro",
+                                "thinking_sec": 18,
+                                "downloaded_files": [
+                                    {
+                                        "filename": "03_patch.md",
+                                        "contentBase64": recovered_b64,
+                                        "fileSize": len(recovered_bytes),
+                                        "mime": "text/markdown",
+                                    }
+                                ],
+                                "failed_downloads": [],
+                                "markdown": "这是重新生成的备用下载链接：[03_patch.md](sandbox:/mnt/data/03_patch.md)",
+                            }),
+                        )
+                elif mode_box["case"] == "B":
+                    if not is_backup_prompt:
+                        await ws_send_masked_text(
+                            w_ext,
+                            json.dumps({
+                                "type": "job_event",
+                                "job_id": msg["job_id"],
+                                "event": "completed",
+                                "site": "chatgpt",
+                                "tab_id": 601,
+                                "thread_url": "https://chatgpt.com/c/conv_backup_601",
+                                "model_label": "6 Pro",
+                                "thinking_sec": 310,
+                                "downloaded_files": [],
+                                "failed_downloads": [{"filename": "broken.md", "reason": "sw(omit):http_404"}],
+                                "markdown": "## Preserved Primary Review B\n\nNever lose this 20-minute review.",
+                            }),
+                        )
+                    else:
+                        await ws_send_masked_text(
+                            w_ext,
+                            json.dumps({
+                                "type": "job_event",
+                                "job_id": msg["job_id"],
+                                "event": "failed",
+                                "site": "chatgpt",
+                                "tab_id": 601,
+                                "error": "Simulated transient network error during backup-link follow-up",
+                            }),
+                        )
+                elif mode_box["case"] == "C":
+                    # Read-last with broken link: must NOT send a follow-up!
+                    assert kind == "read_last"
+                    await ws_send_masked_text(
+                        w_ext,
+                        json.dumps({
+                            "type": "job_event",
+                            "job_id": msg["job_id"],
+                            "event": "completed",
+                            "site": "chatgpt",
+                            "tab_id": 601,
+                            "thread_url": "https://chatgpt.com/c/conv_backup_601",
+                            "model_label": "6 Pro",
+                            "downloaded_files": [],
+                            "failed_downloads": [],
+                            "markdown": "## Existing Reply\n\nDownload: [patch.zip](sandbox:/mnt/data/patch.zip)",
+                        }),
+                    )
+
+        t_ext = asyncio.create_task(mock_ext())
+
+        # Case A: Auto backup-link succeeds, preserves primary markdown + thinking_sec, saves recovered attachment
+        out_a = tmp_path / "case_a" / "03_review.md"
+        att_a = tmp_path / "case_a" / "attachments"
+        j_a = await hub.submit_job(
+            {
+                "alias": "gpt-backup-demo",
+                "prompt": "Audit the manuscript and attach 03_patch.md",
+                "md_files": [str(in_doc)],
+                "output_md": str(out_a),
+                "download_attachments": True,
+                "attachments_dir": str(att_a),
+            },
+            kind="send",
+        )
+        d_a = await hub.wait_job(j_a.job_id, wait_seconds=10)
+        assert d_a.state == "done"
+        assert d_a.backup_link_requested is True
+        assert d_a.attachment_download_failed is False
+        assert d_a.failed_downloads == []
+        assert d_a.thinking_sec == 265
+        assert d_a.model_downgrade_suspected is False
+        assert "auto-recovered broken attachment link" in d_a.phase_detail
+        saved_md_a = out_a.read_text(encoding="utf-8")
+        assert "Primary 6 Pro Deep Critique" in saved_md_a
+        assert "这是重新生成的备用下载链接" not in saved_md_a
+        assert len(d_a.downloaded_attachments) == 1
+        assert (att_a / "03_patch.md").read_bytes() == recovered_bytes
+        assert len(dispatched) == 2
+        assert dispatched[0]["uploaded_filenames"] == ["01_input.md"]
+        assert "03_patch.md" in dispatched[1]["prompt"]
+
+        # Case B: Backup-link follow-up fails -> primary 6 Pro review is STILL saved cleanly as done with warning!
+        mode_box["case"] = "B"
+        out_b = tmp_path / "case_b" / "03_review.md"
+        j_b = await hub.submit_job(
+            {
+                "alias": "gpt-backup-demo",
+                "prompt": "Second review",
+                "md_files": [str(in_doc)],
+                "output_md": str(out_b),
+                "download_attachments": True,
+            },
+            kind="send",
+        )
+        d_b = await hub.wait_job(j_b.job_id, wait_seconds=10)
+        assert d_b.state == "done"
+        assert d_b.backup_link_requested is True
+        assert d_b.attachment_download_failed is True
+        assert d_b.thinking_sec == 310
+        assert "Preserved Primary Review B" in out_b.read_text(encoding="utf-8")
+        assert "automatic backup-link request failed" in d_b.phase_detail
+        meta_b = json.loads(out_b.with_suffix(".md.meta.json").read_text(encoding="utf-8"))
+        assert meta_b["attachment_download_failed"] is True
+        assert meta_b["backup_link_requested"] is True
+
+        # Case C: Read-only read_last flags broken link without sending any follow-up
+        mode_box["case"] = "C"
+        dispatched_before_c = len(dispatched)
+        out_c = tmp_path / "case_c" / "03_read.md"
+        j_c = await hub.submit_job(
+            {
+                "alias": "gpt-backup-demo",
+                "output_md": str(out_c),
+                "download_attachments": True,
+            },
+            kind="read_last",
+        )
+        d_c = await hub.wait_job(j_c.job_id, wait_seconds=10)
+        assert d_c.state == "done"
+        assert d_c.backup_link_requested is False
+        assert d_c.attachment_download_failed is True
+        assert d_c.failed_downloads and d_c.failed_downloads[0]["filename"] == "patch.zip"
+        assert "backup download link" in d_c.phase_detail
+        assert len(dispatched) == dispatched_before_c + 1
+
+        t_ext.cancel()
+        w_ext.close()
+        await server.stop()
+
+    asyncio.run(scenario())
+
+    # 3. Extension & skill parity checks
+    bg_js = (REPO_ROOT / "mcp-servers" / "web-md-relay" / "chrome-extension" / "background.js").read_text(encoding="utf-8")
+    assert "isPoisonedDownloadPayload" in bg_js
+    assert "failed_downloads" in bg_js
+    content_js = (REPO_ROOT / "mcp-servers" / "web-md-relay" / "chrome-extension" / "content.js").read_text(encoding="utf-8")
+    assert "uploaded_filenames" in content_js
+    assert "dead_sandbox_link" in content_js
+    for rel in ("skills/gpt-web-review/SKILL.md", "skills/paper-writing-relay/SKILL.md", "skills/research-relay-workflow/SKILL.md"):
+        assert "backup download link" in (REPO_ROOT / rel).read_text(encoding="utf-8")
+
 
 
 

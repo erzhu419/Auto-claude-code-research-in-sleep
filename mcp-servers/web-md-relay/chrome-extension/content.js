@@ -3424,11 +3424,55 @@
         }
         const turns = findAssistantTurnContainers(site);
         if (!turns.length) {
-          sendResponse({ ok: true, clickedCount: 0, directUrls: [], hints: [], site });
+          sendResponse({
+            ok: true,
+            clickedCount: 0,
+            clickedHints: [],
+            directUrls: [],
+            sandboxLinks: [],
+            toastErrors: [],
+            hints: [],
+            site,
+          });
           return;
         }
         const lastTurn = turns[turns.length - 1];
         const maxFiles = Math.min(Number(msg.max_files) || 25, 40);
+
+        const normFilename = (raw) => {
+          let s = String(raw || "").trim();
+          s = s.replace(/^打开\s+/, "").replace(/\s+的预览$/, "");
+          s = s.replace(/^preview\s+/i, "").replace(/^download\s+/i, "");
+          s = s.split(/[\\/]/).pop() || s;
+          s = s.split(/[?#]/)[0].trim();
+          // Normalize ChatGPT "(1)" duplicate upload suffix: foo(1).md -> foo.md
+          s = s.replace(/\(\d+\)(?=\.[a-z0-9]{1,8}$)/i, "");
+          return s.toLowerCase();
+        };
+        const uploadedSet = new Set(
+          (Array.isArray(msg.uploaded_filenames) ? msg.uploaded_filenames : [])
+            .map((f) => normFilename(f))
+            .filter(Boolean)
+        );
+        const isUploadedEcho = (raw) => {
+          const n = normFilename(raw);
+          return Boolean(n && uploadedSet.has(n));
+        };
+        const inferCardFilename = (btn) => {
+          const card = btn.closest('[data-testid*="attachment"], [data-testid*="file"], li, div') || btn.parentElement;
+          const prev =
+            (btn.parentElement &&
+              btn.parentElement.querySelector('button[aria-label*="预览"], button[aria-label*="Preview" i]')) ||
+            (card && card.querySelector('button[aria-label*="预览"], button[aria-label*="Preview" i]'));
+          if (prev) {
+            const raw = String(prev.getAttribute("aria-label") || "").trim();
+            const cleaned = raw.replace(/^打开\s+/, "").replace(/\s+的预览$/, "").replace(/^preview\s+/i, "").trim();
+            if (cleaned) return cleaned;
+          }
+          const cardTxt = (card && card.innerText) ? card.innerText : "";
+          const m = cardTxt.match(/([A-Za-z0-9_\u4e00-\u9fff.\-()]+\.(?:md|zip|tex|csv|tsv|json|txt|py|pdf|docx|xlsx|png|svg))/i);
+          return m ? m[1] : "";
+        };
 
         // Restrict strictly to assistant block(s) — never re-download user-uploaded inputs!
         const roots = [];
@@ -3455,23 +3499,48 @@
           }
         }
 
-        // 2. Collect direct URLs (no click needed!) and button targets (captured silently by MAIN hook!)
+        // 2. Collect direct URLs (no click needed!), dead sandbox links, and button targets
         const directUrls = [];
+        const sandboxLinks = [];
+        const seenSandbox = new Set();
         const targets = [];
+        const targetHints = [];
         const seen = new Set();
         const hints = [];
+        const fileExtRe = /\.(?:md|zip|tex|csv|tsv|json|txt|py|pdf|docx|xlsx|tar\.gz|tgz)$/i;
         for (const r of roots) {
           for (const a of Array.from(r.querySelectorAll("a[href]"))) {
-            const href = a.href || a.getAttribute("href") || "";
+            const rawHref = a.getAttribute("href") || "";
+            const href = a.href || rawHref || "";
+            const aText = (a.innerText || "").trim();
+            if (/^sandbox:/i.test(rawHref) || /^sandbox:/i.test(href)) {
+              const sbName = (rawHref || href).replace(/^sandbox:/i, "").split(/[?#]/)[0].split("/").pop() || aText;
+              const key = normFilename(sbName || aText);
+              if (key && !seenSandbox.has(key) && !isUploadedEcho(sbName)) {
+                seenSandbox.add(key);
+                sandboxLinks.push({ filename: sbName || aText, href: rawHref || href, reason: "dead_sandbox_link" });
+              }
+              continue;
+            }
             if (!href || /\/library\b/i.test(href)) continue;
+            if ((rawHref === "" || rawHref === "#") && fileExtRe.test(aText) && !isUploadedEcho(aText)) {
+              const key = normFilename(aText);
+              if (key && !seenSandbox.has(key)) {
+                seenSandbox.add(key);
+                sandboxLinks.push({ filename: aText, href: rawHref, reason: "dead_file_link" });
+              }
+              continue;
+            }
             const isDirectDl =
               a.hasAttribute("download") ||
-              /\/backend-api\/estuary\/content|oaiusercontent\.com/i.test(href);
+              /\/backend-api\/estuary\/content|\/backend-api\/files\/[^/]+\/download|oaiusercontent\.com/i.test(href);
             if (isDirectDl && !seen.has(href)) {
+              const fn = a.getAttribute("download") || aText;
+              if (isUploadedEcho(fn)) continue;
               seen.add(href);
               directUrls.push({
                 url: href,
-                filename: a.getAttribute("download") || (a.innerText || "").trim(),
+                filename: fn,
                 source: "direct_anchor",
               });
             }
@@ -3479,30 +3548,56 @@
           for (const btn of Array.from(r.querySelectorAll("button[aria-label]"))) {
             const lbl = (btn.getAttribute("aria-label") || "").trim();
             if (/^(下载文件|download file|download)$/i.test(lbl) && !seen.has(btn)) {
+              const inferred = inferCardFilename(btn);
+              // Skip user-uploaded file reference cards echoed at the bottom of assistant turns
+              if (inferred && isUploadedEcho(inferred)) continue;
               seen.add(btn);
               targets.push(btn);
               const card = btn.parentElement;
               const prev = card && card.querySelector('button[aria-label*="预览"], button[aria-label*="Preview" i]');
-              hints.push(prev ? (prev.getAttribute("aria-label") || "") : lbl);
+              const hint = inferred || (prev ? (prev.getAttribute("aria-label") || "") : lbl);
+              hints.push(hint);
+              targetHints.push(inferred || hint);
             }
           }
         }
 
         const toClick = targets.slice(0, maxFiles);
+        const clickedHints = [];
         let clickedCount = 0;
-        for (const el of toClick) {
+        for (let i = 0; i < toClick.length; i++) {
+          const el = toClick[i];
           try {
             el.click();
             clickedCount += 1;
+            clickedHints.push(targetHints[i] || `attachment_${i + 1}`);
             await sleep(750);
           } catch (_e) {}
         }
+
+        // 3. Check for visible ChatGPT download error toasts right after clicking
+        const toastErrors = [];
+        if (clickedCount > 0) {
+          await sleep(450);
+          const dlErrRe =
+            /(文件未找到|找不到文件|无法下载|下载失败|链接已失效|会话已过期|file\s+not\s+found|failed\s+to\s+download|cannot\s+download|unable\s+to\s+download|download\s+failed|session\s+expired|not\s+available|expired)/i;
+          for (const el of Array.from(document.querySelectorAll('[role="alert"], [role="status"]'))) {
+            const t = (el.innerText || "").replace(/\s+/g, " ").trim();
+            if (t && t.length < 240 && dlErrRe.test(t) && !toastErrors.includes(t)) {
+              toastErrors.push(t);
+            }
+          }
+        }
+
         sendResponse({
           ok: true,
           site,
           clickedCount,
+          clickedHints,
           directUrls: directUrls.slice(0, maxFiles),
-          totalFound: targets.length + directUrls.length,
+          sandboxLinks: sandboxLinks.slice(0, maxFiles),
+          toastErrors,
+          totalFound: targets.length + directUrls.length + sandboxLinks.length,
           hints: hints.slice(0, maxFiles),
         });
         return;

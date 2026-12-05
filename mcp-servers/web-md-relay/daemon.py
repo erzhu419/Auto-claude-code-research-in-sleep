@@ -599,6 +599,93 @@ def assess_gemini_refusal(
     return refused, reason
 
 
+_SANDBOX_MD_LINK_RE = re.compile(
+    r"\[[^\]]{1,240}\]\(\s*sandbox:/mnt/data/([^)\s#?]+)[^)]*\)",
+    re.IGNORECASE,
+)
+_SANDBOX_BARE_LINK_RE = re.compile(
+    r"(?<![A-Za-z0-9_])sandbox:/mnt/data/([A-Za-z0-9_\u4e00-\u9fff.\-()]+\."
+    r"(?:md|zip|tex|csv|tsv|json|txt|py|pdf|docx|xlsx|tar\.gz|tgz))\b",
+    re.IGNORECASE,
+)
+_FENCED_CODE_RE = re.compile(r"```[\s\S]*?```")
+_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+
+
+def _normalize_attachment_basename(raw: str | None) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"^打开\s+", "", s)
+    s = re.sub(r"\s+的预览$", "", s)
+    s = re.sub(r"^(?:preview|download)\s+", "", s, flags=re.IGNORECASE)
+    s = s.split("?")[0].split("#")[0].replace("\\", "/").rsplit("/", 1)[-1].strip()
+    s = re.sub(r"\(\d+\)(?=\.[a-z0-9]{1,8}$)", "", s, flags=re.IGNORECASE)
+    return s.lower()
+
+
+def assess_broken_download_links(
+    *,
+    site: str | None,
+    markdown: str | None,
+    downloaded_files: list[dict[str, Any]] | None = None,
+    extension_failed_downloads: list[dict[str, Any]] | None = None,
+    uploaded_filenames: list[str] | None = None,
+    download_attachments: bool = True,
+) -> list[dict[str, str]]:
+    """Detect broken/un-downloadable attachment links in a ChatGPT (or extension-reported) reply.
+
+    Excludes:
+    - user-uploaded input filenames echoed back in ChatGPT citation cards,
+    - files that actually downloaded successfully, and
+    - ``sandbox:/mnt/data/...`` paths merely quoted inside fenced or inline code spans.
+    """
+    if not download_attachments:
+        return []
+    uploaded_set = {
+        _normalize_attachment_basename(name)
+        for name in (uploaded_filenames or [])
+        if _normalize_attachment_basename(name)
+    }
+    downloaded_set = set()
+    for item in (downloaded_files or []):
+        if not isinstance(item, dict):
+            continue
+        if item.get("source") == "inline_data_svg":
+            continue
+        bn = _normalize_attachment_basename(item.get("filename"))
+        if bn:
+            downloaded_set.add(bn)
+
+    failed: list[dict[str, str]] = []
+    seen_keys: set[str] = set()
+
+    def _add_failed(filename: str, reason: str) -> None:
+        clean_name = str(filename or "").strip() or "attachment"
+        key = _normalize_attachment_basename(clean_name) or clean_name.lower()
+        if key in uploaded_set or key in downloaded_set or key in seen_keys:
+            return
+        seen_keys.add(key)
+        failed.append({"filename": clean_name, "reason": str(reason or "download_failed")})
+
+    for item in (extension_failed_downloads or []):
+        if isinstance(item, dict):
+            _add_failed(str(item.get("filename") or ""), str(item.get("reason") or "download_failed"))
+
+    if (site or "").lower() == "chatgpt" and markdown:
+        prose = _INLINE_CODE_RE.sub(" ", _FENCED_CODE_RE.sub("\n", str(markdown)))
+        for m in _SANDBOX_MD_LINK_RE.finditer(prose):
+            raw_path = m.group(1)
+            fn = raw_path.replace("\\", "/").rsplit("/", 1)[-1]
+            _add_failed(fn, "dead_sandbox_link_in_markdown")
+        for m in _SANDBOX_BARE_LINK_RE.finditer(prose):
+            raw_path = m.group(1)
+            fn = raw_path.replace("\\", "/").rsplit("/", 1)[-1]
+            _add_failed(fn, "dead_sandbox_link_in_markdown")
+
+    return failed
+
+
 # ─── Relay State & Job Manager ───────────────────────────────────────────────
 
 @dataclass
@@ -652,6 +739,10 @@ class RelayJob:
     fallback_site: str | None = None  # e.g. "chatgpt" when Gemini hits token limit / has no healthy backup
     alternate_profiles: list[str] = field(default_factory=list)
     failover_recommended: bool = False
+    auto_retry_broken_downloads: bool = True
+    attachment_download_failed: bool = False
+    failed_downloads: list[dict[str, Any]] = field(default_factory=list)
+    backup_link_requested: bool = False
     delivery_mode: str | None = None
     phase_detail: str = ""
     waiting_reason: str | None = None
@@ -673,6 +764,14 @@ class RelayJob:
     _failover_next_client_id: str | None = field(default=None, repr=False, compare=False)
     _failover_next_site: str | None = field(default=None, repr=False, compare=False)
     _failover_next_reason: str | None = field(default=None, repr=False, compare=False)
+    _backup_link_attempted: bool = field(default=False, repr=False, compare=False)
+    _backup_link_pending: bool = field(default=False, repr=False, compare=False)
+    _backup_link_prompt: str = field(default="", repr=False, compare=False)
+    _saved_primary_markdown: str | None = field(default=None, repr=False, compare=False)
+    _saved_primary_thoughts: str | None = field(default=None, repr=False, compare=False)
+    _saved_primary_downloads: list[dict[str, Any]] = field(default_factory=list, repr=False, compare=False)
+    _saved_primary_download_debug: list[dict[str, Any]] = field(default_factory=list, repr=False, compare=False)
+    _saved_primary_meta: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
     def to_public(self) -> dict[str, Any]:
         now = time.time()
@@ -706,6 +805,10 @@ class RelayJob:
             "fallback_site": self.fallback_site,
             "alternate_profiles": self.alternate_profiles,
             "failover_recommended": self.failover_recommended,
+            "auto_retry_broken_downloads": self.auto_retry_broken_downloads,
+            "attachment_download_failed": self.attachment_download_failed,
+            "failed_downloads": self.failed_downloads,
+            "backup_link_requested": self.backup_link_requested,
             "target": self.target,
             "mode": self.mode,
             "delivery_mode": self.delivery_mode,
@@ -1077,6 +1180,10 @@ class RelayHub:
                     fallback_site=d.get("fallback_site"),
                     alternate_profiles=list(d.get("alternate_profiles") or []),
                     failover_recommended=bool(d.get("failover_recommended", False)),
+                    auto_retry_broken_downloads=bool(d.get("auto_retry_broken_downloads", True)),
+                    attachment_download_failed=bool(d.get("attachment_download_failed", False)),
+                    failed_downloads=list(d.get("failed_downloads") or []),
+                    backup_link_requested=bool(d.get("backup_link_requested", False)),
                     delivery_mode=d.get("delivery_mode"),
                     phase_detail=d.get("phase_detail", ""),
                     waiting_reason=d.get("waiting_reason"),
@@ -1506,17 +1613,19 @@ class RelayHub:
             job.tab_id = msg["tab_id"]
         if client is not None:
             job.client_id = client.client_id
-        if msg.get("model_label"):
-            job.model_label = str(msg["model_label"])
-        if msg.get("turn_model_slug"):
-            job.turn_model_slug = str(msg["turn_model_slug"])
-        if msg.get("thinking_sec") is not None:
-            try:
-                job.thinking_sec = int(msg["thinking_sec"])
-            except (TypeError, ValueError):
-                pass
-        if msg.get("downgrade_notice"):
-            job.downgrade_notice = str(msg["downgrade_notice"])
+        in_backup_pass = job._backup_link_attempted and job._saved_primary_markdown is not None
+        if not in_backup_pass:
+            if msg.get("model_label"):
+                job.model_label = str(msg["model_label"])
+            if msg.get("turn_model_slug"):
+                job.turn_model_slug = str(msg["turn_model_slug"])
+            if msg.get("thinking_sec") is not None:
+                try:
+                    job.thinking_sec = int(msg["thinking_sec"])
+                except (TypeError, ValueError):
+                    pass
+            if msg.get("downgrade_notice"):
+                job.downgrade_notice = str(msg["downgrade_notice"])
         if msg.get("thread_limit_reached"):
             job.thread_limit_reached = True
         if msg.get("suggested_new_thread_url"):
@@ -1537,7 +1646,7 @@ class RelayHub:
         eff_site = msg.get("site") or job.site
         active_cid = job.client_id or (client.client_id if client else None)
 
-        if ev == "completed":
+        if ev == "completed" and not in_backup_pass:
             suspected, sev, reason = assess_model_downgrade(
                 site=eff_site,
                 expected_model=job.expected_model,
@@ -1745,19 +1854,144 @@ class RelayHub:
             if msg.get("reloaded") is not None:
                 job.reloaded = bool(msg["reloaded"])
             markdown = str(msg.get("markdown") or "").strip()
+            raw_downloaded = list(msg.get("downloaded_files") or [])
+            raw_dl_debug = list(msg.get("download_debug") or [])
+            ext_failed = list(msg.get("failed_downloads") or [])
+            uploaded_names = [Path(p).name for p in job.attachment_paths]
+
+            if in_backup_pass:
+                # Merge newly downloaded backup files while ALWAYS preserving the original full primary reply!
+                merged_downloads: list[dict[str, Any]] = []
+                seen_dl_sigs: set[tuple[str, int]] = set()
+                for item in [*job._saved_primary_downloads, *raw_downloaded]:
+                    if not isinstance(item, dict):
+                        continue
+                    sig = (_normalize_attachment_basename(item.get("filename")), int(item.get("fileSize") or 0))
+                    if sig in seen_dl_sigs:
+                        continue
+                    seen_dl_sigs.add(sig)
+                    merged_downloads.append(item)
+                merged_debug = [
+                    *job._saved_primary_download_debug,
+                    {"backup_link_pass": True},
+                    *raw_dl_debug,
+                ]
+                remaining_failed = assess_broken_download_links(
+                    site=eff_site,
+                    markdown=job._saved_primary_markdown,
+                    downloaded_files=merged_downloads,
+                    extension_failed_downloads=[*job.failed_downloads, *ext_failed],
+                    uploaded_filenames=uploaded_names,
+                    download_attachments=job.download_attachments,
+                )
+                job.failed_downloads = remaining_failed
+                job.attachment_download_failed = bool(remaining_failed)
+
+                # Restore primary reply telemetry so fast backup follow-up doesn't overwrite Pro metadata
+                pmeta = job._saved_primary_meta
+                if pmeta.get("model_label") is not None:
+                    job.model_label = pmeta["model_label"]
+                if pmeta.get("turn_model_slug") is not None:
+                    job.turn_model_slug = pmeta["turn_model_slug"]
+                if pmeta.get("thinking_sec") is not None:
+                    job.thinking_sec = pmeta["thinking_sec"]
+
+                save_md = job._saved_primary_markdown or markdown
+                has_non_svg_dl = any(
+                    isinstance(it, dict) and it.get("source") != "inline_data_svg" for it in merged_downloads
+                )
+                if not has_non_svg_dl and len(markdown) >= 240:
+                    save_md = f"{save_md}\n\n---\n\n## Backup Link Follow-Up Reply\n\n{markdown}"
+                try:
+                    final_markdown = self._write_output_files(
+                        job,
+                        save_md,
+                        job._saved_primary_thoughts,
+                        merged_downloads,
+                        merged_debug,
+                    )
+                    job.state = "done"
+                    job.response_chars = len(final_markdown)
+                    job.response_preview = final_markdown[:400]
+                    if remaining_failed:
+                        miss_names = ", ".join(x.get("filename") or "attachment" for x in remaining_failed[:6])
+                        job.phase_detail = (
+                            f"saved markdown output — WARNING: ChatGPT attachment download still failed "
+                            f"after backup-link request ({miss_names}); inspect thread or request inline output"
+                        )
+                    else:
+                        job.phase_detail = (
+                            "saved markdown output (auto-recovered broken attachment link via backup-link follow-up)"
+                        )
+                    job.waiting_reason = None
+                    job.finished_at = time.time()
+                except Exception as exc:
+                    job.state = "error"
+                    job.error = f"failed writing output_md: {exc}"
+                    job.finished_at = time.time()
+                self._notify_job(job)
+                return
+
             if not markdown:
                 job.state = "error"
                 job.error = "extension returned empty markdown response"
                 job.finished_at = time.time()
                 self._notify_job(job)
                 return
+
+            broken_downloads = assess_broken_download_links(
+                site=eff_site,
+                markdown=markdown,
+                downloaded_files=raw_downloaded,
+                extension_failed_downloads=ext_failed,
+                uploaded_filenames=uploaded_names,
+                download_attachments=job.download_attachments,
+            )
+            job.failed_downloads = broken_downloads
+            job.attachment_download_failed = bool(broken_downloads)
+            can_auto_backup = (
+                bool(broken_downloads)
+                and job.kind == "send"
+                and job.download_attachments
+                and job.auto_retry_broken_downloads
+                and (eff_site or "").lower() == "chatgpt"
+                and not job._backup_link_attempted
+                and not job.refusal_suspected
+                and not job.thread_limit_reached
+                and not job.model_downgrade_suspected
+            )
+            if can_auto_backup:
+                missing_names = ", ".join(x.get("filename") or "attachment" for x in broken_downloads[:6])
+                job._saved_primary_markdown = markdown
+                job._saved_primary_thoughts = msg.get("thoughts")
+                job._saved_primary_downloads = raw_downloaded
+                job._saved_primary_download_debug = raw_dl_debug
+                job._saved_primary_meta = {
+                    "model_label": job.model_label,
+                    "turn_model_slug": job.turn_model_slug,
+                    "thinking_sec": job.thinking_sec,
+                }
+                job._backup_link_prompt = (
+                    f"刚才回复中提供的附件下载链接有问题，无法正常下载（{missing_names}）。"
+                    f"请不要重复前文的完整正文分析，直接重新生成一个新的备用下载链接"
+                    f"（保持原文件名和完整内容不变；如果沙盒里的临时文件已过期或丢失，请重新写出文件并给出新的可下载链接）。"
+                )
+                job._backup_link_pending = True
+                job.state = "dispatching"
+                job.phase_detail = (
+                    f"ChatGPT attachment link broken ({missing_names}); "
+                    f"automatically requesting backup download link in same thread"
+                )
+                self._notify_job(job)
+                return
+
             try:
                 final_markdown = self._write_output_files(
                     job,
                     markdown,
                     msg.get("thoughts"),
-                    msg.get("downloaded_files") or [],
-                    msg.get("download_debug") or [],
+                    raw_downloaded,
+                    raw_dl_debug,
                 )
                 job.state = "done"
                 job.response_chars = len(final_markdown)
@@ -1793,6 +2027,12 @@ class RelayHub:
                         f"saved markdown output — WARNING: possible model downgrade ({job.model_downgrade_severity}): "
                         f"{job.model_downgrade_reason}"
                     )
+                elif job.attachment_download_failed:
+                    miss_names = ", ".join(x.get("filename") or "attachment" for x in job.failed_downloads[:6])
+                    job.phase_detail = (
+                        f"saved markdown output — WARNING: ChatGPT attachment link broken / failed to download "
+                        f"({miss_names}); send a follow-up in the same thread asking ChatGPT to generate a backup download link"
+                    )
                 elif job.thread_limit_reached:
                     job.phase_detail = (
                         "saved markdown output (thread length limit reached; rollover recommended before next send)"
@@ -1820,6 +2060,9 @@ class RelayHub:
         elif ev == "failed":
             err_code = str(msg.get("error_code") or "") or None
             err_text = str(msg.get("error") or "unknown extension error")
+            if in_backup_pass:
+                self._finalize_primary_after_backup_failure(job, err_text)
+                return
             if err_code == "gemini_refusal" and (eff_site or "").lower() == "gemini":
                 job.refusal_suspected = True
                 job.refusal_kind = "account_blanket_refusal"
@@ -1900,6 +2143,44 @@ class RelayHub:
             job.phase_detail = str(msg.get("detail") or "")
             job.finished_at = time.time()
             self._notify_job(job)
+
+    def _finalize_primary_after_backup_failure(self, job: RelayJob, err_note: str) -> None:
+        """Preserve and save the already-completed primary reply if backup-link follow-up fails or times out."""
+        pmeta = job._saved_primary_meta
+        if pmeta.get("model_label") is not None:
+            job.model_label = pmeta["model_label"]
+        if pmeta.get("turn_model_slug") is not None:
+            job.turn_model_slug = pmeta["turn_model_slug"]
+        if pmeta.get("thinking_sec") is not None:
+            job.thinking_sec = pmeta["thinking_sec"]
+        save_md = job._saved_primary_markdown or ""
+        miss_names = ", ".join(x.get("filename") or "attachment" for x in job.failed_downloads[:6]) or "attachment"
+        try:
+            final_markdown = self._write_output_files(
+                job,
+                save_md,
+                job._saved_primary_thoughts,
+                job._saved_primary_downloads,
+                [*job._saved_primary_download_debug, {"backup_link_error": err_note}],
+            )
+            job.state = "done"
+            job.error = None
+            job.error_code = None
+            job.attachment_download_failed = True
+            job.backup_link_requested = True
+            job.response_chars = len(final_markdown)
+            job.response_preview = final_markdown[:400]
+            job.phase_detail = (
+                f"saved markdown output — WARNING: ChatGPT attachment link broken ({miss_names}); "
+                f"automatic backup-link request failed ({err_note}); ask ChatGPT in the same thread for a backup link"
+            )
+            job.waiting_reason = None
+            job.finished_at = time.time()
+        except Exception as exc:
+            job.state = "error"
+            job.error = f"failed writing preserved primary output_md: {exc}"
+            job.finished_at = time.time()
+        self._notify_job(job)
 
     @staticmethod
     def _file_sha256(path: Path) -> str:
@@ -2316,6 +2597,9 @@ class RelayHub:
             "fallback_site": job.fallback_site,
             "alternate_profiles": job.alternate_profiles,
             "failover_recommended": job.failover_recommended,
+            "attachment_download_failed": job.attachment_download_failed,
+            "failed_downloads": job.failed_downloads,
+            "backup_link_requested": job.backup_link_requested,
             "thread_limit_reached": job.thread_limit_reached,
             "suggested_new_thread_url": job.suggested_new_thread_url,
             "target": job.target,
@@ -2499,6 +2783,7 @@ class RelayHub:
             thread_url=target.get("thread_url"),
             expected_model=expected_model,
             auto_failover=bool(req.get("auto_failover", True)),
+            auto_retry_broken_downloads=bool(req.get("auto_retry_broken_downloads", True)),
             _payload_attachments=attachments,
             _payload_bytes=payload_bytes,
             _pre_send_is_fresh=(kind == "send") and (not is_specific_conversation_url(target.get("thread_url"))),
@@ -2658,11 +2943,17 @@ class RelayHub:
                             if switched_client is not None:
                                 chosen_client = switched_client
 
-                for _attempt in range(2):
+                for _attempt in range(3):
+                    is_backup_pass = job._backup_link_attempted and job._saved_primary_markdown is not None
                     self._job_clients[job.job_id] = chosen_client.client_id
                     job.client_id = chosen_client.client_id
                     job.state = "dispatching"
-                    if job.auto_failover_used and job.failover_from_site and job.failover_from_site != job.site:
+                    if is_backup_pass:
+                        miss_names = ", ".join(x.get("filename") or "attachment" for x in job.failed_downloads[:6])
+                        job.phase_detail = (
+                            f"requesting backup download link in same ChatGPT thread ({miss_names})"
+                        )
+                    elif job.auto_failover_used and job.failover_from_site and job.failover_from_site != job.site:
                         job.phase_detail = (
                             f"dispatching to {job.site} ({job.expected_model or '6 Pro'}) on {chosen_client.client_id} "
                             f"(auto-routed from {job.failover_from_site} on {job.failover_from_client_id})"
@@ -2678,35 +2969,42 @@ class RelayHub:
 
                     # Strip textContent before sending over WS unless auto fallback needs it
                     wire_atts = []
-                    for a in job._payload_attachments:
-                        item: dict[str, Any] = {
-                            "name": a["name"],
-                            "mimeType": a["mimeType"],
-                            "sizeBytes": a["sizeBytes"],
-                        }
-                        if a.get("attId"):
-                            item["attId"] = a["attId"]
-                        elif a.get("contentBase64") is not None:
-                            item["contentBase64"] = a["contentBase64"]
-                        if job.mode == "auto" and a.get("textContent") is not None:
-                            item["textContent"] = a["textContent"]
-                        wire_atts.append(item)
+                    if not is_backup_pass:
+                        for a in job._payload_attachments:
+                            item: dict[str, Any] = {
+                                "name": a["name"],
+                                "mimeType": a["mimeType"],
+                                "sizeBytes": a["sizeBytes"],
+                            }
+                            if a.get("attId"):
+                                item["attId"] = a["attId"]
+                            elif a.get("contentBase64") is not None:
+                                item["contentBase64"] = a["contentBase64"]
+                            if job.mode == "auto" and a.get("textContent") is not None:
+                                item["textContent"] = a["textContent"]
+                            wire_atts.append(item)
 
+                    eff_timeout = (
+                        (job.timeout_sec if job.timeout_sec < 300.0 else min(600.0, job.timeout_sec))
+                        if is_backup_pass
+                        else job.timeout_sec
+                    )
                     payload = {
                         "type": "run_job",
                         "job_id": job.job_id,
                         "kind": job.kind,
                         "target": job.target,
-                        "prompt": job.prompt,
-                        "mode": job.mode,
+                        "prompt": job._backup_link_prompt if is_backup_pass else job.prompt,
+                        "mode": "inline" if is_backup_pass else job.mode,
                         "attachments": wire_atts,
+                        "uploaded_filenames": [Path(p).name for p in job.attachment_paths],
                         "download_attachments": job.download_attachments,
                         "all_turns": job.all_turns,
                         "last_n_turns": job.last_n_turns,
                         "turn_index": job.turn_index,
                         "reload": job.reload,
                         "scroll_to_bottom": job.scroll_to_bottom,
-                        "timeout_sec": job.timeout_sec,
+                        "timeout_sec": eff_timeout,
                         "stable_sec": job.stable_sec,
                     }
                     # Release large memory copy once dispatched
@@ -2714,8 +3012,22 @@ class RelayHub:
                     await chosen_client.ws.send_json(payload)
 
                     retry_dispatch = False
-                    deadline = time.time() + job.timeout_sec + 30.0
+                    deadline = time.time() + eff_timeout + 30.0
                     while job.state not in {"done", "error", "cancelled"}:
+                        if job._backup_link_pending:
+                            job._backup_link_pending = False
+                            job._backup_link_attempted = True
+                            job.backup_link_requested = True
+                            job.target = dict(job.target)
+                            job.target["site"] = job.site or job.target.get("site") or "chatgpt"
+                            if job.tab_id is not None:
+                                job.target["tab_id"] = job.tab_id
+                            if job.thread_url:
+                                job.target["thread_url"] = job.thread_url
+                            job.target["open_new_tab"] = False
+                            retry_dispatch = True
+                            break
+
                         if job._failover_next_client_id:
                             next_cid = job._failover_next_client_id
                             next_site = job._failover_next_site
@@ -2768,14 +3080,19 @@ class RelayHub:
 
                         rem = deadline - time.time()
                         if rem <= 0:
-                            job.state = "error"
-                            job.error = f"job timed out after {job.timeout_sec:g}s"
-                            job.finished_at = time.time()
                             if not chosen_client.ws.closed:
                                 try:
                                     await chosen_client.ws.send_json({"type": "cancel_job", "job_id": job.job_id})
                                 except Exception:
                                     pass
+                            if is_backup_pass:
+                                self._finalize_primary_after_backup_failure(
+                                    job, f"backup-link follow-up timed out after {eff_timeout:g}s"
+                                )
+                                break
+                            job.state = "error"
+                            job.error = f"job timed out after {job.timeout_sec:g}s"
+                            job.finished_at = time.time()
                             self._notify_job(job)
                             break
                         ev = job._event
@@ -2786,6 +3103,11 @@ class RelayHub:
                             if chosen_client.ws.closed and (
                                 chosen_client.last_seen and time.time() - chosen_client.last_seen > 60
                             ):
+                                if is_backup_pass:
+                                    self._finalize_primary_after_backup_failure(
+                                        job, "Chrome extension disconnected during backup-link follow-up"
+                                    )
+                                    break
                                 job.state = "error"
                                 job.error = "Chrome extension disconnected for >60s during job"
                                 job.finished_at = time.time()

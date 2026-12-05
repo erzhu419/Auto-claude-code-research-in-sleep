@@ -372,6 +372,28 @@ async function trySwFetch(url, credentials, fallbackHint) {
   };
 }
 
+function isPoisonedDownloadPayload(file, fallbackHint) {
+  if (!file || !file.contentBase64) return "empty_payload";
+  const sz = Number(file.fileSize || 0);
+  if (sz <= 0) return "zero_bytes";
+  const name = String(file.filename || fallbackHint || "").toLowerCase();
+  const mime = String(file.mime || "").toLowerCase();
+  const expectsHtml = /\.(html?|xhtml)$/i.test(name);
+  if (!expectsHtml && mime.includes("text/html")) {
+    return "html_error_page";
+  }
+  const expectsNonJson = /\.(md|zip|tex|pdf|csv|tsv|py|txt|docx|xlsx|tar\.gz|tgz)$/i.test(name);
+  if (expectsNonJson && mime.includes("application/json") && sz < 1024) {
+    try {
+      const txt = atob(file.contentBase64).toLowerCase();
+      if (/"(?:detail|error|message)"/.test(txt) && /(not found|expired|failed|invalid|forbidden|gone)/.test(txt)) {
+        return "json_error_payload";
+      }
+    } catch (_e) {}
+  }
+  return null;
+}
+
 async function fetchUrlSilently(tabId, url, fallbackHint, source) {
   const trace = { source: source || "unknown", url: redactUrlForDebug(url), attempts: [] };
   const isBlobOrData = /^(blob:|data:)/i.test(url);
@@ -382,13 +404,19 @@ async function fetchUrlSilently(tabId, url, fallbackHint, source) {
       const r = await chrome.tabs.sendMessage(tabId, { action: "silent_fetch_url", url, credentials });
       if (r && r.ok && r.contentBase64) {
         const name = filenameFromHeadersOrUrl(url, r.contentDisposition || "", fallbackHint);
-        trace.attempts.push(`tab(${credentials}):ok:${r.sizeBytes || 0}B`);
-        return {
+        const candidate = {
           filename: name,
           contentBase64: r.contentBase64,
           fileSize: r.sizeBytes || 0,
           mime: r.mime || "",
         };
+        const bad = isPoisonedDownloadPayload(candidate, fallbackHint);
+        if (bad) {
+          trace.attempts.push(`tab(${credentials}):reject:${bad}`);
+          return null;
+        }
+        trace.attempts.push(`tab(${credentials}):ok:${r.sizeBytes || 0}B`);
+        return candidate;
       }
       trace.attempts.push(`tab(${credentials}):fail:${(r && r.error) || "empty"}`);
     } catch (err) {
@@ -401,6 +429,11 @@ async function fetchUrlSilently(tabId, url, fallbackHint, source) {
     try {
       const r = await trySwFetch(url, credentials, fallbackHint);
       if (r.ok) {
+        const bad = isPoisonedDownloadPayload(r.file, fallbackHint);
+        if (bad) {
+          trace.attempts.push(`sw(${credentials}):reject:${bad}`);
+          return null;
+        }
         trace.attempts.push(`sw(${credentials}):ok:${r.file.fileSize}B`);
         return r.file;
       }
@@ -432,7 +465,7 @@ async function setChromeDownloadUi(enabled) {
   } catch (_e) {}
 }
 
-async function captureTurnDownloads(tabId, jobId, site, timeoutSec = 45) {
+async function captureTurnDownloads(tabId, jobId, site, timeoutSec = 45, uploadedFilenames = []) {
   let release;
   const prev = downloadCaptureLock;
   downloadCaptureLock = new Promise((r) => {
@@ -451,16 +484,30 @@ async function captureTurnDownloads(tabId, jobId, site, timeoutSec = 45) {
   await setChromeDownloadUi(false);
 
   const debug = [];
+  const failedDownloads = [];
+  const normBase = (raw) =>
+    String(raw || "")
+      .split(/[\\/]/)
+      .pop()
+      .split(/[?#]/)[0]
+      .replace(/\(\d+\)(?=\.[a-z0-9]{1,8}$)/i, "")
+      .trim()
+      .toLowerCase();
+  const uploadedSet = new Set((Array.isArray(uploadedFilenames) ? uploadedFilenames : []).map(normBase).filter(Boolean));
   try {
     await installSilentDownloadHook(tabId);
     const trig = await chrome.tabs.sendMessage(tabId, {
       action: "trigger_downloads",
       max_files: 25,
+      uploaded_filenames: Array.isArray(uploadedFilenames) ? uploadedFilenames : [],
     });
     cap.lastClickAt = Date.now();
     const clicked = (trig && trig.clickedCount) || 0;
+    const clickedHints = (trig && Array.isArray(trig.clickedHints)) ? trig.clickedHints : [];
     const hints = (trig && Array.isArray(trig.hints)) ? trig.hints : [];
     const directUrls = (trig && Array.isArray(trig.directUrls)) ? trig.directUrls : [];
+    const sandboxLinks = (trig && Array.isArray(trig.sandboxLinks)) ? trig.sandboxLinks : [];
+    const toastErrors = (trig && Array.isArray(trig.toastErrors)) ? trig.toastErrors : [];
 
     // Wait briefly for ChatGPT's async signed-URL fetch callbacks to invoke the hooked anchor click
     if (clicked > 0) {
@@ -482,18 +529,11 @@ async function captureTurnDownloads(tabId, jobId, site, timeoutSec = 45) {
 
     const hooked = await collectAndRemoveSilentDownloadHook(tabId);
     const candidates = [...directUrls, ...hooked, ...cap.interceptedUrls];
-    debug.push({
-      summary: {
-        clicked,
-        directCount: directUrls.length,
-        hookedCount: hooked.length,
-        interceptedCount: cap.interceptedUrls.length,
-      },
-    });
 
     // Deduplicate by URL and by (filename, fileSize), then silently fetch bytes into memory
     const seenUrl = new Set();
     const seenFileSig = new Set();
+    const downloadedNormSet = new Set();
     const out = [];
     let idx = 0;
     for (const item of candidates) {
@@ -507,11 +547,58 @@ async function captureTurnDownloads(tabId, jobId, site, timeoutSec = 45) {
         const sig = `${file.filename}:${file.fileSize}`;
         if (!seenFileSig.has(sig)) {
           seenFileSig.add(sig);
+          downloadedNormSet.add(normBase(file.filename));
           out.push(file);
+        }
+      } else if (!uploadedSet.has(normBase(hint))) {
+        failedDownloads.push({
+          filename: hint || redactUrlForDebug(item.url),
+          reason: (trace.attempts && trace.attempts.join("; ")) || "fetch_failed",
+        });
+      }
+    }
+
+    // Record dead sandbox:/mnt/data/... or broken file anchors that did not resolve to any downloaded file
+    for (const sb of sandboxLinks) {
+      const fn = (sb && sb.filename) || "";
+      const key = normBase(fn);
+      if (key && !downloadedNormSet.has(key) && !uploadedSet.has(key)) {
+        failedDownloads.push({
+          filename: fn,
+          reason: (sb && sb.reason) || "dead_sandbox_link",
+        });
+      }
+    }
+
+    // Record clicked assistant download buttons that produced fewer files than expected
+    if (clicked > 0 && out.length < clicked) {
+      const clickErrReason = toastErrors.length ? toastErrors.join("; ") : "download_click_produced_no_file";
+      const missingHints = clickedHints.filter((h) => {
+        const key = normBase(h);
+        return !key || (!downloadedNormSet.has(key) && !uploadedSet.has(key));
+      });
+      const deficit = Math.max(1, clicked - out.length);
+      for (let i = 0; i < Math.min(deficit, Math.max(missingHints.length, 1)); i++) {
+        const fn = missingHints[i] || `attachment_${i + 1}`;
+        if (!failedDownloads.some((f) => normBase(f.filename) === normBase(fn))) {
+          failedDownloads.push({ filename: fn, reason: clickErrReason });
         }
       }
     }
-    return { files: out, debug };
+
+    debug.unshift({
+      summary: {
+        clicked,
+        directCount: directUrls.length,
+        hookedCount: hooked.length,
+        interceptedCount: cap.interceptedUrls.length,
+        sandboxLinksCount: sandboxLinks.length,
+        toastErrors,
+        failedCount: failedDownloads.length,
+      },
+    });
+
+    return { files: out, debug, failedDownloads };
   } finally {
     await collectAndRemoveSilentDownloadHook(tabId);
     if (activeDownloadCapture === cap) {
@@ -971,6 +1058,8 @@ async function runRelayJob(msg) {
       }
       let downloadedFiles = [];
       let downloadDebug = [];
+      let failedDownloads = [];
+      const uploadedFilenames = Array.isArray(msg.uploaded_filenames) ? msg.uploaded_filenames : [];
       const inlineSvgs = Array.isArray(res.inline_svgs) ? res.inline_svgs : [];
       if (msg.download_attachments) {
         emit({
@@ -982,9 +1071,10 @@ async function runRelayJob(msg) {
           thread_url: res.url || tab.url,
         });
         try {
-          const dlRes = await captureTurnDownloads(tab.tab_id, jobId, res.site || tab.site, 60);
+          const dlRes = await captureTurnDownloads(tab.tab_id, jobId, res.site || tab.site, 60, uploadedFilenames);
           downloadedFiles = dlRes.files || [];
           downloadDebug = dlRes.debug || [];
+          failedDownloads = dlRes.failedDownloads || [];
         } catch (dlErr) {
           downloadDebug = [{ error: String(dlErr && dlErr.message ? dlErr.message : dlErr) }];
         }
@@ -998,6 +1088,7 @@ async function runRelayJob(msg) {
         thoughts: res.thoughts || "",
         downloaded_files: downloadedFiles,
         download_debug: downloadDebug,
+        failed_downloads: failedDownloads,
         tab_id: tab.tab_id,
         site: res.site || tab.site,
         thread_url: res.url || tab.url,
@@ -1702,6 +1793,12 @@ async function runRelayJob(msg) {
           if (Date.now() - stableSince >= stableMs) {
             let downloadedFiles = [];
             let downloadDebug = [];
+            let failedDownloads = [];
+            const uploadedFilenames = Array.isArray(msg.uploaded_filenames)
+              ? msg.uploaded_filenames
+              : Array.isArray(msg.attachments)
+              ? msg.attachments.map((a) => a && a.name).filter(Boolean)
+              : [];
             const inlineSvgs = Array.isArray(poll.inline_svgs) ? poll.inline_svgs : [];
             if (msg.download_attachments) {
               emit({
@@ -1715,9 +1812,16 @@ async function runRelayJob(msg) {
                 thread_url: poll.url,
               });
               try {
-                const dlRes = await captureTurnDownloads(tab.tab_id, jobId, poll.site || tab.site, 60);
+                const dlRes = await captureTurnDownloads(
+                  tab.tab_id,
+                  jobId,
+                  poll.site || tab.site,
+                  60,
+                  uploadedFilenames
+                );
                 downloadedFiles = dlRes.files || [];
                 downloadDebug = dlRes.debug || [];
+                failedDownloads = dlRes.failedDownloads || [];
               } catch (dlErr) {
                 downloadDebug = [{ error: String(dlErr && dlErr.message ? dlErr.message : dlErr) }];
               }
@@ -1731,6 +1835,7 @@ async function runRelayJob(msg) {
               thoughts: poll.thoughts || "",
               downloaded_files: downloadedFiles,
               download_debug: downloadDebug,
+              failed_downloads: failedDownloads,
               tab_id: tab.tab_id,
               site: poll.site || tab.site,
               thread_url: poll.url,
