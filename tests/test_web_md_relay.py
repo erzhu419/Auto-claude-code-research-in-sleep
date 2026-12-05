@@ -4002,6 +4002,153 @@ def test_chatgpt_broken_download_link_auto_backup_link_recovery(
         assert "backup download link" in (REPO_ROOT / rel).read_text(encoding="utf-8")
 
 
+def test_multi_account_multi_cli_scale_safety_tri_audit_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify mandatory 3-way scale-safety gate (efficiency, network leakage, disk abuse) for >1 account or >=2 CLI threads."""
+    import shutil as _shutil
+    import loop_controller
+
+    proj = tmp_path / "scale_proj"
+    proj.mkdir()
+
+    def _git(*cmd: str) -> str:
+        return subprocess.check_output(["git", "-C", str(proj), *cmd], text=True).strip()
+
+    _git("init")
+    _git("config", "user.email", "test@example.com")
+    _git("config", "user.name", "Test")
+
+    runner = proj / "sweep_runner.py"
+    runner.write_text(
+        "import base64, copy, shutil, subprocess, requests, torch\n"
+        "def run_one(state, img_bytes, src_dir, out_dir):\n"
+        "    s = copy.deepcopy(state)\n"
+        "    subprocess.run(['codex', 'exec', 'hello'])\n"
+        "    payload = {'prompt': base64.b64encode(img_bytes).decode()}\n"
+        "    requests.post('https://example.test/api', json=payload)\n"
+        "    shutil.copytree(src_dir, out_dir)\n"
+        "    torch.save(s, 'ckpt.pt')\n",
+        encoding="utf-8",
+    )
+    _git("add", "sweep_runner.py")
+    _git("commit", "-m", "initial runner")
+    head_sha = _git("rev-parse", "HEAD")
+
+    # Configure code loop and record passing dual audit on HEAD
+    assert loop_controller.main(["configure", str(proj), "--loop-type", "code", "--max-rounds", "5"]) == 0
+    assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "audit1"]) == 0
+    batch_dir = next((proj / "workflow" / "03_diagnosis").glob("batch_001_*"))
+    ev_file = batch_dir / "01_evidence.md"
+    ev_file.write_text("Verified dual audit.\n", encoding="utf-8")
+    assert (
+        loop_controller.main([
+            "record-round", str(proj), "--loop-type", "code",
+            "--verdict", "milestone_passed",
+            "--p0-count", "0", "--p1-count", "0",
+            "--commit-sha", head_sha,
+            "--evidence-file", str(ev_file),
+            "--tests-passed",
+            "--tier1-verdict", "milestone_passed",
+            "--tier2-verdict", "milestone_passed",
+        ])
+        == 0
+    )
+
+    # 1. Static scanner catches all 3 categories (efficiency, network_leak, disk_abuse)
+    scan = loop_controller._scan_scale_safety_risks(proj)
+    assert scan["counts"]["efficiency"] >= 2
+    assert scan["counts"]["network_leak"] >= 2
+    assert scan["counts"]["disk_abuse"] >= 2
+
+    # 2. Disk health check fails closed on low free space OR huge projected output
+    fake_low = _shutil._ntuple_diskusage(total=100 * 1024**3, used=94 * 1024**3, free=6 * 1024**3)
+    monkeypatch.setattr(loop_controller.shutil, "disk_usage", lambda _p: fake_low)
+    dh_low = loop_controller._collect_disk_health(proj, min_free_gb=15.0)
+    assert dh_low["ok"] is False
+    assert any("low_free_disk" in r for r in dh_low["reasons"])
+
+    fake_ok = _shutil._ntuple_diskusage(total=200 * 1024**3, used=100 * 1024**3, free=100 * 1024**3)
+    monkeypatch.setattr(loop_controller.shutil, "disk_usage", lambda _p: fake_ok)
+    dh_proj = loop_controller._collect_disk_health(proj, min_free_gb=15.0, estimated_runs=256, per_run_disk_mb=250.0)
+    assert dh_proj["ok"] is False
+    assert any("projected_disk_abuse" in r for r in dh_proj["reasons"])
+
+    dh_good = loop_controller._collect_disk_health(proj, min_free_gb=15.0, estimated_runs=256, per_run_disk_mb=10.0)
+    assert dh_good["ok"] is True
+
+    # 3. Single-account single-thread check-pre-experiment stays backward-compatible (allowed=True)
+    res_single = loop_controller.evaluate_pre_experiment_gate(proj, experiment_tier="large_sweep")
+    assert res_single["allowed"] is True
+
+    # 4. Multi-account / >=2 CLI threads BLOCKS fail-closed before recording 3-way scale audit!
+    res_blocked = loop_controller.evaluate_pre_experiment_gate(
+        proj, experiment_tier="large_sweep", accounts=2, cli_threads=3, estimated_runs=256, per_run_disk_mb=10.0
+    )
+    assert res_blocked["allowed"] is False
+    assert any("missing_scale_safety_audit" in r for r in res_blocked["reasons"])
+    assert (
+        loop_controller.main([
+            "check-pre-experiment", str(proj), "--experiment-tier", "large_sweep",
+            "--accounts", "2", "--cli-threads", "3",
+        ])
+        == 2
+    )
+
+    # 5. Incomplete audit (missing --disk-ok) STILL BLOCKS
+    assert (
+        loop_controller.main([
+            "record-scale-audit", str(proj), "--accounts", "2", "--cli-threads", "3",
+            "--efficiency-ok", "--network-ok", "--notes", "forgot disk check",
+        ])
+        == 2
+    )
+    res_inc = loop_controller.evaluate_pre_experiment_gate(
+        proj, experiment_tier="large_sweep", accounts=2, cli_threads=3
+    )
+    assert res_inc["allowed"] is False
+    assert any("incomplete_scale_safety_audit" in r for r in res_inc["reasons"])
+
+    # 6. Complete 3-way audit on clean HEAD -> PASSES (exit 0)
+    assert (
+        loop_controller.main([
+            "record-scale-audit", str(proj), "--accounts", "2", "--cli-threads", "3",
+            "--efficiency-ok", "--network-ok", "--disk-ok",
+            "--projected-disk-gb", "2.5", "--projected-net-mb", "45.0",
+            "--estimated-runs", "256",
+            "--notes", "Verified cProfile, timeouts, bounded prompts, and 2.5GB disk budget",
+        ])
+        == 0
+    )
+    assert (
+        loop_controller.main([
+            "check-pre-experiment", str(proj), "--experiment-tier", "large_sweep",
+            "--accounts", "2", "--cli-threads", "3", "--estimated-runs", "256", "--per-run-disk-mb", "10",
+        ])
+        == 0
+    )
+
+    # 7. Editing code after audit automatically invalidates scale-safety audit!
+    runner.write_text("print('clean')\n", encoding="utf-8")
+    res_dirty = loop_controller.evaluate_scale_safety(proj, accounts=2, cli_threads=2)
+    assert res_dirty["allowed"] is False
+    assert any("dirty_code_tree_before_scale_launch" in r for r in res_dirty["reasons"])
+    _git("add", "sweep_runner.py")
+    _git("commit", "-m", "post-audit edit")
+    res_stale = loop_controller.evaluate_scale_safety(proj, accounts=2, cli_threads=2)
+    assert res_stale["allowed"] is False
+    assert any("stale_scale_safety_audit" in r for r in res_stale["reasons"])
+
+    # 8. Skill & prompt injection parity checks
+    wf_skill = (REPO_ROOT / "skills" / "research-relay-workflow" / "SKILL.md").read_text(encoding="utf-8")
+    assert "check-scale-safety" in wf_skill
+    assert "record-scale-audit" in wf_skill
+    assert "网络流量泄漏" in wf_skill
+    assert "磁盘空间滥用" in wf_skill
+    codex_skill = (REPO_ROOT / "skills" / "skills-codex" / "research-relay-workflow" / "SKILL.md").read_text(encoding="utf-8")
+    assert "network/proxy traffic leakage" in codex_skill
+    assert "disk space abuse" in codex_skill
+
+
+
 
 
 

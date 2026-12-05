@@ -32,6 +32,12 @@ Use read-only access for code, tests, experiment ledgers, and evaluation paths.
 Check the handoff's concrete claims against source and raw evidence. Run focused
 checks that leave the audited checkout intact. Paper Loop work is read-only
 verification of reported numbers, citations, and reproducibility evidence.
+When auditing runners or harnesses destined for large multi-account (`> 1`) or
+multi-CLI-thread (`>= 2`) sweeps, explicitly flag (1) code efficiency / hot-loop
+or missing-resume waste, (2) network/proxy traffic leakage (unbounded prompts,
+base64/image blobs, missing timeouts or uncapped retry storms, redundant per-worker
+fetches), and (3) disk space abuse (per-run repo/data duplication, unbounded logs
+or uncompressed checkpoints).
 Send prose or narrative findings back to Gemini for triage.
 
 ## Code Hub fix

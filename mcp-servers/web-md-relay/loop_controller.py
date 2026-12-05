@@ -30,6 +30,7 @@ import json
 import os
 import pstats
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -50,6 +51,9 @@ BATCH_DIR_RE = re.compile(r"^batch_\d+")
 EMPTY_GIT_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 PRE_EXPERIMENT_CODE_LINE_THRESHOLD = 300
 PRE_EXPERIMENT_CORE_TOUCH_LINE_THRESHOLD = 150
+SCALE_SAFETY_MIN_FREE_GB = 15.0
+SCALE_SAFETY_MAX_USED_PCT = 92.0
+SCALE_SAFETY_BLOAT_WARN_MB = 500.0
 CODE_FILE_SUFFIXES = {
     ".py", ".js", ".ts", ".tsx", ".jsx", ".sh", ".bash",
     ".c", ".cc", ".cpp", ".h", ".hpp", ".cu", ".cuh",
@@ -835,6 +839,7 @@ def build_round_prompt_injection(
             "- **Plan Review != Code Review**: A prior blueprint/plan review NEVER waives post-build code audit once implementation is written.",
             "- **Quantified Anti-Skip Line**: NEVER skip external review when changed code lines >= `300` (or >= `150` touching core/runner/eval files), even when unit tests pass 100%.",
             "- **Mandatory Gate Before Launching Paid/Large Live Experiments**: Run `loop_controller.py check-pre-experiment <project_root> --experiment-tier <pilot|confirmation|large_sweep>` before burning live LLM/CLI/GPU runs (requires post-build external audit on current `HEAD` for `pilot`, and BOTH Codex `tier1` + ChatGPT Web `6 Pro` `tier2` post-build audits on frozen `HEAD` for `confirmation`/`large_sweep`).",
+            "- **Mandatory Pre-Launch Scale-Safety Tri-Audit (`> 1` Account OR `>= 2` CLI Threads)**: Before launching ANY large-scale task using `> 1` account or `>= 2` concurrent CLI threads, ALWAYS audit **(1) Code Efficiency** (hot loops/cProfile/idempotent resume), **(2) Network Traffic Leakage** (prompt/context bloat, base64/image blobs, uncapped retries/missing timeouts, per-worker redundant fetches), and **(3) Disk Space Abuse** (free disk >= 15 GB, no per-run repo/data duplication, bounded log/checkpoint size), then run `loop_controller.py check-scale-safety` -> `record-scale-audit` -> `check-pre-experiment --accounts <A> --cli-threads <T>`.",
         ])
     else:
         expert_anchors = st.get("expert_anchors") or []
@@ -2789,12 +2794,366 @@ def _git_code_diff_stats(root: Path, base_commit: str | None) -> dict[str, Any]:
     }
 
 
+_SCALE_SCAN_SKIP_DIRS = {
+    ".git", ".venv", "venv", "env", "node_modules", "__pycache__", ".pytest_cache",
+    ".mypy_cache", "build", "dist", ".worktrees", "workflow", "tests", "test",
+}
+
+
+def _collect_disk_health(
+    root: Path,
+    *,
+    min_free_gb: float = SCALE_SAFETY_MIN_FREE_GB,
+    estimated_runs: int | None = None,
+    per_run_disk_mb: float | None = None,
+) -> dict[str, Any]:
+    """Measure real free disk space on workspace, /tmp, and $HOME; project sweep footprint."""
+    probe_paths: list[tuple[str, Path]] = [("workspace", root)]
+    tmp_path = Path("/tmp")
+    if tmp_path.exists():
+        probe_paths.append(("tmp", tmp_path))
+    home_path = Path.home()
+    if home_path.exists():
+        probe_paths.append(("home", home_path))
+
+    seen_devs: set[int] = set()
+    mounts: list[dict[str, Any]] = []
+    reasons: list[str] = []
+    ws_free_gb: float | None = None
+
+    for label, p in probe_paths:
+        target = p if p.exists() else p.parent
+        try:
+            dev = os.stat(target).st_dev
+        except OSError:
+            dev = -1
+        if dev != -1 and dev in seen_devs and label != "workspace":
+            continue
+        if dev != -1:
+            seen_devs.add(dev)
+        try:
+            du = shutil.disk_usage(target)
+        except OSError:
+            continue
+        total_gb = round(du.total / (1024 ** 3), 2)
+        free_gb = round(du.free / (1024 ** 3), 2)
+        used_pct = round((du.used / du.total) * 100.0, 1) if du.total > 0 else 0.0
+        entry = {
+            "label": label,
+            "path": str(target),
+            "total_gb": total_gb,
+            "free_gb": free_gb,
+            "used_pct": used_pct,
+        }
+        mounts.append(entry)
+        if label == "workspace":
+            ws_free_gb = free_gb
+        if free_gb < min_free_gb:
+            reasons.append(
+                f"low_free_disk_{label}: only {free_gb:.2f} GB free on {target} "
+                f"(< required floor {min_free_gb:.1f} GB); prune stale artifacts before launching large run"
+            )
+        if used_pct >= SCALE_SAFETY_MAX_USED_PCT:
+            reasons.append(
+                f"high_disk_usage_{label}: disk is {used_pct:.1f}% full on {target} "
+                f"(>= {SCALE_SAFETY_MAX_USED_PCT:.0f}% hard limit)"
+            )
+
+    projected_gb: float | None = None
+    if estimated_runs is not None and per_run_disk_mb is not None and estimated_runs > 0 and per_run_disk_mb > 0:
+        projected_gb = round((float(estimated_runs) * float(per_run_disk_mb)) / 1024.0, 3)
+        if ws_free_gb is not None:
+            if projected_gb > ws_free_gb * 0.5:
+                reasons.append(
+                    f"projected_disk_abuse: {estimated_runs} runs x {per_run_disk_mb:g} MB = {projected_gb:.2f} GB "
+                    f"exceeds 50% of available workspace free disk ({ws_free_gb:.2f} GB)"
+                )
+            elif (ws_free_gb - projected_gb) < min_free_gb:
+                reasons.append(
+                    f"projected_disk_breaches_floor: {projected_gb:.2f} GB projected output leaves "
+                    f"{ws_free_gb - projected_gb:.2f} GB (< {min_free_gb:.1f} GB safety floor)"
+                )
+
+    return {
+        "ok": len(reasons) == 0,
+        "min_free_gb": min_free_gb,
+        "mounts": mounts,
+        "projected_disk_gb": projected_gb,
+        "reasons": reasons,
+    }
+
+
+def _scan_scale_safety_risks(
+    root: Path,
+    *,
+    target_paths: list[str] | None = None,
+    max_files: int = 80,
+) -> dict[str, Any]:
+    """Lightweight static scanner surfacing efficiency, network-leak, and disk-abuse hotspots in project Python code."""
+    py_files: list[Path] = []
+    if target_paths:
+        for raw in target_paths:
+            p = Path(raw)
+            if not p.is_absolute():
+                p = root / p
+            if p.is_file() and p.suffix == ".py":
+                py_files.append(p)
+            elif p.is_dir():
+                for child in sorted(p.rglob("*.py")):
+                    if any(part in _SCALE_SCAN_SKIP_DIRS for part in child.parts):
+                        continue
+                    py_files.append(child)
+    else:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in sorted(dirnames) if d not in _SCALE_SCAN_SKIP_DIRS and not d.startswith(".")]
+            for fn in sorted(filenames):
+                if fn.endswith(".py"):
+                    py_files.append(Path(dirpath) / fn)
+                    if len(py_files) >= max_files:
+                        break
+            if len(py_files) >= max_files:
+                break
+
+    py_files = py_files[:max_files]
+    findings: dict[str, list[dict[str, Any]]] = {
+        "efficiency": [],
+        "network_leak": [],
+        "disk_abuse": [],
+    }
+
+    http_call_re = re.compile(r"\b(?:requests\.(?:get|post|put|delete|request)|httpx\.(?:get|post|request)|urllib\.request\.urlopen)\s*\(")
+    subproc_re = re.compile(r"\bsubprocess\.(?:run|check_output|check_call)\s*\(")
+    remote_dl_re = re.compile(r"\b(?:git\s+clone|pip\s+install|hf_hub_download|snapshot_download|wget\s+|curl\s+-)\b")
+    b64_img_re = re.compile(r"\b(?:base64\.b64encode|data:image/)\b")
+    deepcopy_re = re.compile(r"\b(?:copy\.)?deepcopy\s*\(")
+    copytree_re = re.compile(r"\bshutil\.copytree\s*\(")
+    heavy_dump_re = re.compile(r"\b(?:torch\.save|pickle\.dump|np\.savez?|joblib\.dump)\s*\(")
+    while_true_re = re.compile(r"^\s*while\s+True\s*:")
+
+    for fp in py_files:
+        try:
+            text = fp.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        lines = text.splitlines()
+        rel = str(fp.relative_to(root)) if fp.is_relative_to(root) else str(fp)
+        for idx, line in enumerate(lines, start=1):
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            window = "\n".join(lines[idx - 1 : min(len(lines), idx + 5)])
+
+            # 1. Code efficiency signals
+            if deepcopy_re.search(line) and len(findings["efficiency"]) < 20:
+                findings["efficiency"].append({
+                    "file": rel, "line": idx, "kind": "deepcopy_hotspot",
+                    "detail": "deepcopy() detected — verify not inside tight simulation/eval loop",
+                })
+            if subproc_re.search(line) and "timeout" not in window and len(findings["efficiency"]) < 20:
+                findings["efficiency"].append({
+                    "file": rel, "line": idx, "kind": "subprocess_missing_timeout",
+                    "detail": "subprocess call without explicit timeout= — risk of hung CLI worker",
+                })
+            if while_true_re.search(line) and "sleep(" not in window and "break" not in window and len(findings["efficiency"]) < 20:
+                findings["efficiency"].append({
+                    "file": rel, "line": idx, "kind": "unbounded_while_true",
+                    "detail": "while True loop without visible sleep/break guard nearby — verify backoff & retry cap",
+                })
+
+            # 2. Network traffic leakage signals
+            if http_call_re.search(line) and "timeout" not in window and len(findings["network_leak"]) < 20:
+                findings["network_leak"].append({
+                    "file": rel, "line": idx, "kind": "http_missing_timeout",
+                    "detail": "HTTP request without explicit timeout= — risk of hung socket or retry storm",
+                })
+            if remote_dl_re.search(line) and len(findings["network_leak"]) < 20:
+                findings["network_leak"].append({
+                    "file": rel, "line": idx, "kind": "remote_fetch_in_code",
+                    "detail": "Remote fetch/install/clone call found — ensure cached once before multi-worker fan-out",
+                })
+            if b64_img_re.search(line) and any(k in window.lower() for k in ("prompt", "message", "content", "payload", "codex", "openai", "gemini")) and len(findings["network_leak"]) < 20:
+                findings["network_leak"].append({
+                    "file": rel, "line": idx, "kind": "binary_or_image_in_prompt",
+                    "detail": "Base64/image payload near LLM prompt builder — verify no multi-turn proxy bandwidth leak",
+                })
+
+            # 3. Disk space abuse signals
+            if copytree_re.search(line) and len(findings["disk_abuse"]) < 20:
+                findings["disk_abuse"].append({
+                    "file": rel, "line": idx, "kind": "shutil_copytree_duplication",
+                    "detail": "shutil.copytree() found — ensure not duplicating repos/datasets per run (prefer symlinks/read-only share)",
+                })
+            if heavy_dump_re.search(line) and len(findings["disk_abuse"]) < 20:
+                findings["disk_abuse"].append({
+                    "file": rel, "line": idx, "kind": "heavy_binary_dump",
+                    "detail": "Binary artifact serialization found — verify per-run size cap, compression, and retention/cleanup",
+                })
+
+    return {
+        "scanned_files_count": len(py_files),
+        "counts": {k: len(v) for k, v in findings.items()},
+        "findings": findings,
+    }
+
+
+def record_scale_safety_audit(
+    root: Path,
+    *,
+    accounts: int = 2,
+    cli_threads: int = 2,
+    efficiency_ok: bool = False,
+    network_ok: bool = False,
+    disk_ok: bool = False,
+    projected_disk_gb: float | None = None,
+    projected_net_mb: float | None = None,
+    estimated_runs: int | None = None,
+    profile_file: str | None = None,
+    notes: str = "",
+) -> dict[str, Any]:
+    """Persist HEAD-bound 3-way scale-safety audit attestation in workflow/loop_state_code.json."""
+    diff_stats = _git_code_diff_stats(root, None)
+    head_sha = diff_stats["head_sha"]
+    dirty_lines = int(diff_stats["dirty_code_lines"])
+    record = {
+        "head_sha": head_sha,
+        "dirty_code_lines_at_audit": dirty_lines,
+        "accounts": int(accounts),
+        "cli_threads": int(cli_threads),
+        "efficiency_ok": bool(efficiency_ok),
+        "network_ok": bool(network_ok),
+        "disk_ok": bool(disk_ok),
+        "all_passed": bool(efficiency_ok and network_ok and disk_ok),
+        "projected_disk_gb": projected_disk_gb,
+        "projected_net_mb": projected_net_mb,
+        "estimated_runs": estimated_runs,
+        "profile_file": profile_file,
+        "notes": str(notes or "").strip(),
+        "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+    with loop_state_lock(root, "code"):
+        st = load_state(root, "code")
+        if not isinstance(st, dict) or st.get("loop_type") != "code":
+            raise RuntimeError(
+                "workflow/loop_state_code.json is not configured; run `loop_controller.py configure <root> --loop-type code` first."
+            )
+        st["scale_safety_audit"] = record
+        save_state(root, st)
+    return {"ok": True, "scale_safety_audit": record}
+
+
+def evaluate_scale_safety(
+    root: Path,
+    *,
+    accounts: int = 1,
+    cli_threads: int = 1,
+    estimated_runs: int | None = None,
+    per_run_disk_mb: float | None = None,
+    min_free_gb: float = SCALE_SAFETY_MIN_FREE_GB,
+    require_audit: bool = False,
+    target_paths: list[str] | None = None,
+) -> dict[str, Any]:
+    """Pre-launch Scale-Safety Gate for large multi-account (>1) or multi-CLI-thread (>=2) tasks.
+
+    Verifies:
+      1. Live OS free disk space & projected footprint (`>= 15 GB` free, projected output `<= 50%` of free disk).
+      2. Automated static scan across project Python code for code-efficiency, network-leak, and disk-abuse hotspots.
+      3. When `accounts > 1` or `cli_threads >= 2` (or `require_audit=True`): fail-closed requirement that a
+         HEAD-bound 3-way audit (`efficiency_ok`, `network_ok`, `disk_ok`) was recorded on a clean code tree via
+         `loop_controller.py record-scale-audit`.
+    """
+    acct_n = max(1, int(accounts or 1))
+    thr_n = max(1, int(cli_threads or 1))
+    large_scale_cli = (acct_n > 1) or (thr_n >= 2)
+    enforced = bool(require_audit or large_scale_cli)
+
+    disk_health = _collect_disk_health(
+        root,
+        min_free_gb=min_free_gb,
+        estimated_runs=estimated_runs,
+        per_run_disk_mb=per_run_disk_mb,
+    )
+    risk_scan = _scan_scale_safety_risks(root, target_paths=target_paths)
+    diff_stats = _git_code_diff_stats(root, None)
+    head_sha = diff_stats["head_sha"]
+    dirty_lines = int(diff_stats["dirty_code_lines"])
+
+    st = load_state(root, "code")
+    audit = st.get("scale_safety_audit") if isinstance(st, dict) else None
+    audit_valid_for_head = False
+    reasons: list[str] = []
+
+    if enforced:
+        if not disk_health["ok"]:
+            reasons.extend(disk_health["reasons"])
+        if dirty_lines > 0:
+            reasons.append(
+                f"dirty_code_tree_before_scale_launch: {dirty_lines} uncommitted code lines; "
+                "commit audited code before launching multi-account / multi-CLI-thread run"
+            )
+        if not isinstance(audit, dict):
+            reasons.append(
+                f"missing_scale_safety_audit: launching with accounts={acct_n}, cli_threads={thr_n} "
+                "requires inspecting (1) code efficiency, (2) network traffic leakage, and (3) disk space abuse, "
+                "then recording via `loop_controller.py record-scale-audit <root> --accounts <A> --cli-threads <T> --efficiency-ok --network-ok --disk-ok`"
+            )
+        else:
+            if not _sha_matches(audit.get("head_sha"), head_sha):
+                reasons.append(
+                    f"stale_scale_safety_audit: recorded audit was for {str(audit.get('head_sha') or 'none')[:9]}, "
+                    f"not current HEAD {str(head_sha or 'none')[:9]}; re-verify efficiency, network leakage, and disk usage"
+                )
+            else:
+                missing_dims = [
+                    dim
+                    for dim, key in (
+                        ("code_efficiency", "efficiency_ok"),
+                        ("network_traffic_leakage", "network_ok"),
+                        ("disk_space_abuse", "disk_ok"),
+                    )
+                    if not bool(audit.get(key))
+                ]
+                if missing_dims:
+                    reasons.append(
+                        f"incomplete_scale_safety_audit: unchecked dimension(s) {missing_dims}; "
+                        "all 3 checks (--efficiency-ok, --network-ok, --disk-ok) must pass before launch"
+                    )
+                else:
+                    audit_valid_for_head = True
+
+    allowed = len(reasons) == 0
+    return {
+        "ok": allowed,
+        "allowed": allowed,
+        "enforced": enforced,
+        "large_scale_cli": large_scale_cli,
+        "accounts": acct_n,
+        "cli_threads": thr_n,
+        "head_sha": head_sha,
+        "dirty_code_lines": dirty_lines,
+        "audit_valid_for_head": audit_valid_for_head,
+        "recorded_audit": audit,
+        "disk_health": disk_health,
+        "static_risk_scan": risk_scan,
+        "reasons": reasons,
+        "next_action": (
+            f"CLEAR: scale-safety tri-audit passed for accounts={acct_n}, cli_threads={thr_n} on HEAD {str(head_sha)[:9]}."
+            if allowed
+            else "BLOCKED: inspect code efficiency, network traffic leakage, and disk space abuse; fix findings, commit, and run `loop_controller.py record-scale-audit <root> --accounts <A> --cli-threads <T> --efficiency-ok --network-ok --disk-ok`."
+        ),
+    }
+
+
 def evaluate_pre_experiment_gate(
     root: Path,
     *,
     experiment_tier: str = "pilot",
     base_commit: str | None = None,
     code_line_threshold: int = PRE_EXPERIMENT_CODE_LINE_THRESHOLD,
+    accounts: int = 1,
+    cli_threads: int = 1,
+    estimated_runs: int | None = None,
+    per_run_disk_mb: float | None = None,
+    min_free_gb: float = SCALE_SAFETY_MIN_FREE_GB,
 ) -> dict[str, Any]:
     """Programmatic anti-bypass gate blocking paid/large live experiments on unaudited builds.
 
@@ -2804,6 +3163,9 @@ def evaluate_pre_experiment_gate(
       3. Quantified anti-skip floor (`>= 300` changed code lines, or `>= 150` touching core/runner files):
          - `pilot`: requires clean code tree + at least ONE passing post-build audit (`tier1` Codex OR `tier2` Web Pro) on `HEAD`.
          - `confirmation` / `large_sweep`: requires clean code tree + BOTH passing post-build audits (`tier1` Codex AND `tier2` Web Pro) on frozen `HEAD`.
+      4. Multi-Account / Multi-CLI-Thread Scale-Safety Tri-Audit (`accounts > 1` OR `cli_threads >= 2`):
+         requires live free-disk safety AND HEAD-bound verification of code efficiency, network traffic leakage,
+         and disk space abuse recorded via `record-scale-audit`.
     """
     tier = (experiment_tier or "pilot").strip().lower()
     if tier not in ("pilot", "confirmation", "large_sweep"):
@@ -2925,6 +3287,20 @@ def evaluate_pre_experiment_gate(
                     f"({changed_lines} unaudited code lines since last dual-audited commit)"
                 )
 
+    scale_safety = evaluate_scale_safety(
+        root,
+        accounts=accounts,
+        cli_threads=cli_threads,
+        estimated_runs=estimated_runs,
+        per_run_disk_mb=per_run_disk_mb,
+        min_free_gb=min_free_gb,
+        require_audit=False,
+    )
+    if scale_safety["enforced"] and not scale_safety["allowed"]:
+        for r_item in scale_safety["reasons"]:
+            if r_item not in reasons:
+                reasons.append(r_item)
+
     allowed = len(reasons) == 0
     return {
         "ok": allowed,
@@ -2936,15 +3312,20 @@ def evaluate_pre_experiment_gate(
         "has_head_tier1_audit": has_head_t1,
         "has_head_tier2_audit": has_head_t2,
         "diff_stats": diff_stats,
+        "scale_safety": scale_safety,
         "thresholds": {
             "code_line_threshold": code_line_threshold,
             "core_touch_line_threshold": PRE_EXPERIMENT_CORE_TOUCH_LINE_THRESHOLD,
+            "min_free_gb": min_free_gb,
         },
         "reasons": reasons,
         "next_action": (
             f"CLEAR: proceed to launch {tier} experiment on frozen HEAD {str(head_sha)[:9]}."
             if allowed
-            else "BLOCKED: run required post-build external audit(s) on committed HEAD and record with `loop_controller.py record-round` before launching live experiment."
+            else (
+                "BLOCKED: complete required post-build external audit(s) AND (for >1 account / >=2 CLI threads) "
+                "the 3-way scale-safety audit (code efficiency, network leakage, disk abuse) on committed HEAD before launch."
+            )
         ),
     }
 
@@ -2956,9 +3337,49 @@ def cmd_check_pre_experiment(args: argparse.Namespace) -> int:
         experiment_tier=args.experiment_tier,
         base_commit=args.base_commit,
         code_line_threshold=args.threshold,
+        accounts=args.accounts,
+        cli_threads=args.cli_threads,
+        estimated_runs=args.estimated_runs,
+        per_run_disk_mb=args.per_run_disk_mb,
+        min_free_gb=args.min_free_gb,
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0 if res["allowed"] else 2
+
+
+def cmd_check_scale_safety(args: argparse.Namespace) -> int:
+    root = daemon.normalize_local_path(args.project_root)
+    res = evaluate_scale_safety(
+        root,
+        accounts=args.accounts,
+        cli_threads=args.cli_threads,
+        estimated_runs=args.estimated_runs,
+        per_run_disk_mb=args.per_run_disk_mb,
+        min_free_gb=args.min_free_gb,
+        require_audit=bool(args.require_audit),
+        target_paths=list(args.path or []) or None,
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res["allowed"] else 2
+
+
+def cmd_record_scale_audit(args: argparse.Namespace) -> int:
+    root = daemon.normalize_local_path(args.project_root)
+    res = record_scale_safety_audit(
+        root,
+        accounts=args.accounts,
+        cli_threads=args.cli_threads,
+        efficiency_ok=bool(args.efficiency_ok),
+        network_ok=bool(args.network_ok),
+        disk_ok=bool(args.disk_ok),
+        projected_disk_gb=args.projected_disk_gb,
+        projected_net_mb=args.projected_net_mb,
+        estimated_runs=args.estimated_runs,
+        profile_file=args.profile_file,
+        notes=args.notes or "",
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res["scale_safety_audit"]["all_passed"] else 2
 
 
 def cmd_profile_summary(args: argparse.Namespace) -> int:
@@ -3183,7 +3604,7 @@ def main(argv: list[str] | None = None) -> int:
 
     sp = sub.add_parser(
         "check-pre-experiment",
-        help="Fail-closed anti-bypass gate verifying post-build external audit before launching paid/large live experiments",
+        help="Fail-closed anti-bypass gate verifying post-build external audit (and scale-safety tri-audit for >1 account / >=2 CLI threads)",
     )
     sp.add_argument("project_root")
     sp.add_argument(
@@ -3194,7 +3615,43 @@ def main(argv: list[str] | None = None) -> int:
     )
     sp.add_argument("--base-commit", help="Optional explicit base commit SHA for diff line counting")
     sp.add_argument("--threshold", type=int, default=PRE_EXPERIMENT_CODE_LINE_THRESHOLD, help="Changed code-line threshold requiring post-build audit (default 300)")
+    sp.add_argument("--accounts", type=int, default=1, help="Number of accounts used by the upcoming run (>1 enforces 3-way scale-safety audit)")
+    sp.add_argument("--cli-threads", type=int, default=1, help="Number of concurrent CLI threads used (>=2 enforces 3-way scale-safety audit)")
+    sp.add_argument("--estimated-runs", type=int, help="Optional total run count for disk footprint projection")
+    sp.add_argument("--per-run-disk-mb", type=float, help="Optional measured/estimated MB written per run")
+    sp.add_argument("--min-free-gb", type=float, default=SCALE_SAFETY_MIN_FREE_GB, help="Minimum free disk floor in GB (default 15.0)")
     sp.set_defaults(func=cmd_check_pre_experiment)
+
+    sp = sub.add_parser(
+        "check-scale-safety",
+        help="Inspect live free disk, scan code for efficiency/network-leak/disk-abuse hotspots, and verify HEAD-bound scale-safety audit",
+    )
+    sp.add_argument("project_root")
+    sp.add_argument("--accounts", type=int, default=2, help="Number of accounts used (default 2)")
+    sp.add_argument("--cli-threads", type=int, default=2, help="Number of concurrent CLI threads (default 2)")
+    sp.add_argument("--estimated-runs", type=int, help="Optional total run count for disk footprint projection")
+    sp.add_argument("--per-run-disk-mb", type=float, help="Optional measured/estimated MB written per run")
+    sp.add_argument("--min-free-gb", type=float, default=SCALE_SAFETY_MIN_FREE_GB, help="Minimum free disk floor in GB (default 15.0)")
+    sp.add_argument("--require-audit", action="store_true", help="Force fail-closed check even when accounts=1 & cli-threads=1")
+    sp.add_argument("--path", action="append", help="Optional specific file or directory path(s) to scan")
+    sp.set_defaults(func=cmd_check_scale_safety)
+
+    sp = sub.add_parser(
+        "record-scale-audit",
+        help="Record HEAD-bound verification of code efficiency, network leakage, and disk space safety before launching a multi-account / multi-CLI-thread task",
+    )
+    sp.add_argument("project_root")
+    sp.add_argument("--accounts", type=int, default=2)
+    sp.add_argument("--cli-threads", type=int, default=2)
+    sp.add_argument("--efficiency-ok", action="store_true", help="Confirmed code efficiency / hot-loop / resume-cache audit passed")
+    sp.add_argument("--network-ok", action="store_true", help="Confirmed network/proxy traffic leakage audit passed (bounded prompts, no binary bloat, timeouts & retry caps)")
+    sp.add_argument("--disk-ok", action="store_true", help="Confirmed disk space & log/checkpoint footprint audit passed")
+    sp.add_argument("--projected-disk-gb", type=float, help="Estimated total disk output in GB")
+    sp.add_argument("--projected-net-mb", type=float, help="Estimated total network/proxy traffic in MB")
+    sp.add_argument("--estimated-runs", type=int, help="Planned number of runs")
+    sp.add_argument("--profile-file", help="Optional path to cProfile summary file")
+    sp.add_argument("--notes", help="Concise summary of verified checks and mitigations")
+    sp.set_defaults(func=cmd_record_scale_audit)
 
     sp = sub.add_parser("profile-summary", help="Summarize a Python cProfile .prof file into Top-N cumtime & tottime hotspot tables")
     sp.add_argument("prof_file", help="Path to .prof file generated by python3 -m cProfile -o ...")
