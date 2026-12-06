@@ -153,6 +153,14 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "boolean",
                     "description": "Default true (when download_attachments=true on ChatGPT): if ChatGPT generates a broken/dead download link (e.g. dead sandbox:/mnt/data/... link, HTTP 404/0B/HTML error, or download click yielding no file), automatically preserve the original full Markdown reply and send one short follow-up in the same thread asking ChatGPT for a fresh backup download link.",
                 },
+                "include_repo_context": {
+                    "type": "boolean",
+                    "description": "Default true: if prompt does not already mention a repo URL and input/output/repo_dir paths lie inside a Git repository with a hosted origin remote, automatically prepend a 1-line `[Repository Context: Repo: <https_url> | branch: <branch> | commit: <sha>]` header.",
+                },
+                "repo_dir": {
+                    "type": "string",
+                    "description": "Optional local Git repository directory path for automatic repository context header discovery (useful when sending files staged in a temporary/scratch directory).",
+                },
                 "wait_seconds": {
                     "type": "number",
                     "description": "Optional short initial wait (0-30s, default 0 for immediate async job_id).",

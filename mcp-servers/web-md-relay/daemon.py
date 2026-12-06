@@ -28,6 +28,7 @@ import shutil
 import signal
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -686,6 +687,168 @@ def assess_broken_download_links(
     return failed
 
 
+_PROMPT_REPO_URL_RE = re.compile(
+    r"https?://(?:www\.)?(?:github\.com|gitlab\.com|bitbucket\.org|gitee\.com|codeberg\.org|huggingface\.co)/[^\s)\]>]+",
+    re.IGNORECASE,
+)
+_SSH_GIT_REMOTE_RE = re.compile(r"^(?:ssh://)?(?:[^@\s]+@)?([A-Za-z0-9.-]+)(?::\d+)?[:/]([^/\s]+/[^\s]+?)(?:\.git)?/?$")
+_SKIP_REPO_DISCOVERY_MARKERS = ("/.gemini/antigravity/brain/", "/.aris/")
+
+
+def sanitize_git_remote_url(raw_url: str | None) -> str | None:
+    """Normalize a Git remote URL to a clean credential-free HTTPS URL, or None for local paths."""
+    raw = str(raw_url or "").strip()
+    if not raw:
+        return None
+    if raw.startswith(("http://", "https://")):
+        parsed = urllib.parse.urlsplit(raw)
+        host = parsed.hostname or ""
+        if not host or "." not in host:
+            return None
+        path = parsed.path.rstrip("/")
+        if path.endswith(".git"):
+            path = path[:-4]
+        if not path or path == "/":
+            return None
+        scheme = "https" if parsed.scheme.lower() == "https" else parsed.scheme.lower()
+        port_part = f":{parsed.port}" if parsed.port and parsed.port not in (80, 443) else ""
+        return f"{scheme}://{host}{port_part}{path}"
+    if raw.startswith(("file://", "/", "./", "../")):
+        return None
+    m = _SSH_GIT_REMOTE_RE.match(raw)
+    if m:
+        host, repo_path = m.group(1), m.group(2).rstrip("/")
+        if "." not in host or not repo_path:
+            return None
+        return f"https://{host}/{repo_path}"
+    return None
+
+
+def detect_git_repo_context(candidate_paths: list[str | Path]) -> dict[str, Any] | None:
+    """Discover clean Git repository metadata (HTTPS URL, branch, commit SHA, push status) from local paths."""
+    checked_dirs: set[str] = set()
+    for raw in candidate_paths:
+        if not raw:
+            continue
+        try:
+            p = normalize_local_path(str(raw))
+        except Exception:
+            continue
+        p_posix = p.as_posix().lower()
+        if any(marker in p_posix for marker in _SKIP_REPO_DISCOVERY_MARKERS):
+            continue
+        cur = p if p.is_dir() else p.parent
+        while cur and not cur.exists() and cur != cur.parent:
+            cur = cur.parent
+        if not cur or not cur.exists():
+            continue
+        dir_key = str(cur)
+        if dir_key in checked_dirs:
+            continue
+        checked_dirs.add(dir_key)
+        try:
+            top = subprocess.run(
+                ["git", "-C", dir_key, "rev-parse", "--show-toplevel"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            if top.returncode != 0 or not top.stdout.strip():
+                continue
+            repo_root = top.stdout.strip()
+            rem = subprocess.run(
+                ["git", "-C", repo_root, "remote", "get-url", "origin"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            url = sanitize_git_remote_url(rem.stdout if rem.returncode == 0 else "")
+            if not url:
+                continue
+            br = subprocess.run(
+                ["git", "-C", repo_root, "rev-parse", "--abbrev-ref", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            sha = subprocess.run(
+                ["git", "-C", repo_root, "rev-parse", "--short=12", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            branch = br.stdout.strip() if br.returncode == 0 and br.stdout.strip() else "HEAD"
+            commit = sha.stdout.strip() if sha.returncode == 0 and sha.stdout.strip() else ""
+            # Fast offline check whether local HEAD matches local tracking ref origin/<branch>
+            unpushed_hint = False
+            if branch and branch != "HEAD" and commit:
+                full_head = subprocess.run(
+                    ["git", "-C", repo_root, "rev-parse", "HEAD"],
+                    capture_output=True,
+                    text=True,
+                    timeout=2.0,
+                    check=False,
+                )
+                ref_chk = subprocess.run(
+                    ["git", "-C", repo_root, "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}"],
+                    capture_output=True,
+                    text=True,
+                    timeout=2.0,
+                    check=False,
+                )
+                if ref_chk.returncode != 0 or (
+                    full_head.returncode == 0 and ref_chk.stdout.strip() != full_head.stdout.strip()
+                ):
+                    unpushed_hint = True
+            return {
+                "repo_url": url,
+                "branch": branch,
+                "commit": commit,
+                "unpushed_hint": unpushed_hint,
+            }
+        except Exception:
+            continue
+    return None
+
+
+def maybe_prepend_repo_context(
+    prompt: str,
+    *,
+    candidate_paths: list[str | Path],
+    has_attachments: bool = False,
+    enabled: bool = True,
+) -> tuple[str, dict[str, Any] | None, bool]:
+    """Automatically prepend a crisp 1-line Git repository header if the prompt omits a repo URL."""
+    if not enabled:
+        return prompt, None, False
+    stripped = (prompt or "").strip()
+    # Never clutter tiny handshake/ack turns ("就绪", "ok", "继续") that carry no files
+    if not has_attachments and len(stripped) < 25:
+        return prompt, None, False
+    if _PROMPT_REPO_URL_RE.search(stripped):
+        return prompt, None, False
+    ctx = detect_git_repo_context(candidate_paths)
+    if not ctx:
+        return prompt, None, False
+    parts = [f"Repo: {ctx['repo_url']}"]
+    if ctx.get("branch"):
+        parts.append(f"branch: {ctx['branch']}")
+    if ctx.get("commit"):
+        parts.append(f"commit: {ctx['commit']}")
+    suffix = (
+        " (note: local HEAD may be ahead of origin; treat attached files as authoritative)"
+        if ctx.get("unpushed_hint")
+        else ""
+    )
+    header = f"[Repository Context: {' | '.join(parts)}{suffix}]"
+    new_prompt = f"{header}\n\n{prompt}" if stripped else header
+    return new_prompt, ctx, True
+
+
 # ─── Relay State & Job Manager ───────────────────────────────────────────────
 
 @dataclass
@@ -743,6 +906,8 @@ class RelayJob:
     attachment_download_failed: bool = False
     failed_downloads: list[dict[str, Any]] = field(default_factory=list)
     backup_link_requested: bool = False
+    repo_context: dict[str, Any] | None = None
+    repo_context_injected: bool = False
     delivery_mode: str | None = None
     phase_detail: str = ""
     waiting_reason: str | None = None
@@ -809,6 +974,8 @@ class RelayJob:
             "attachment_download_failed": self.attachment_download_failed,
             "failed_downloads": self.failed_downloads,
             "backup_link_requested": self.backup_link_requested,
+            "repo_context": self.repo_context,
+            "repo_context_injected": self.repo_context_injected,
             "target": self.target,
             "mode": self.mode,
             "delivery_mode": self.delivery_mode,
@@ -1184,6 +1351,8 @@ class RelayHub:
                     attachment_download_failed=bool(d.get("attachment_download_failed", False)),
                     failed_downloads=list(d.get("failed_downloads") or []),
                     backup_link_requested=bool(d.get("backup_link_requested", False)),
+                    repo_context=d.get("repo_context"),
+                    repo_context_injected=bool(d.get("repo_context_injected", False)),
                     delivery_mode=d.get("delivery_mode"),
                     phase_detail=d.get("phase_detail", ""),
                     waiting_reason=d.get("waiting_reason"),
@@ -2600,6 +2769,8 @@ class RelayHub:
             "attachment_download_failed": job.attachment_download_failed,
             "failed_downloads": job.failed_downloads,
             "backup_link_requested": job.backup_link_requested,
+            "repo_context": job.repo_context,
+            "repo_context_injected": job.repo_context_injected,
             "thread_limit_reached": job.thread_limit_reached,
             "suggested_new_thread_url": job.suggested_new_thread_url,
             "target": job.target,
@@ -2718,6 +2889,8 @@ class RelayHub:
             raise ValueError("md_files must be a list of absolute file paths")
 
         prompt = str(req.get("prompt") or "")
+        repo_context: dict[str, Any] | None = None
+        repo_context_injected = False
         if kind == "send":
             attachments = load_attachments(
                 md_files,
@@ -2729,6 +2902,20 @@ class RelayHub:
             if not prompt.strip() and attachments:
                 names = ", ".join(a["name"] for a in attachments)
                 prompt = f"请仔细阅读附件（{names}）并给出完整的 Markdown 审查与回复。"
+            candidate_repo_paths: list[str | Path] = []
+            if req.get("repo_dir"):
+                candidate_repo_paths.append(str(req["repo_dir"]))
+            candidate_repo_paths.extend(md_files)
+            if resolved_out:
+                candidate_repo_paths.append(resolved_out)
+            if req.get("cwd"):
+                candidate_repo_paths.append(str(req["cwd"]))
+            prompt, repo_context, repo_context_injected = maybe_prepend_repo_context(
+                prompt,
+                candidate_paths=candidate_repo_paths,
+                has_attachments=bool(attachments),
+                enabled=bool(req.get("include_repo_context", True)),
+            )
             if mode == "inline" and attachments:
                 prompt = build_inline_bundle(prompt, attachments)
                 attachments = []
@@ -2784,6 +2971,8 @@ class RelayHub:
             expected_model=expected_model,
             auto_failover=bool(req.get("auto_failover", True)),
             auto_retry_broken_downloads=bool(req.get("auto_retry_broken_downloads", True)),
+            repo_context=repo_context,
+            repo_context_injected=repo_context_injected,
             _payload_attachments=attachments,
             _payload_bytes=payload_bytes,
             _pre_send_is_fresh=(kind == "send") and (not is_specific_conversation_url(target.get("thread_url"))),

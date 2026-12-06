@@ -4148,6 +4148,179 @@ def test_multi_account_multi_cli_scale_safety_tri_audit_gate(tmp_path: Path, mon
     assert "disk space abuse" in codex_skill
 
 
+def test_auto_repo_context_fallback_injection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify daemon auto-prepends credential-free Git repo URL/branch/commit when prompt omits a repo URL."""
+    # 1. URL sanitization & credential stripping
+    assert daemon.sanitize_git_remote_url("git@github.com:demo-org/demo-repo.git") == "https://github.com/demo-org/demo-repo"
+    assert daemon.sanitize_git_remote_url("ssh://git@gitlab.com/team/proj.git") == "https://gitlab.com/team/proj"
+    assert (
+        daemon.sanitize_git_remote_url("https://user:ghp_secretTOKEN123@github.com/demo-org/demo-repo.git")
+        == "https://github.com/demo-org/demo-repo"
+    )
+    assert daemon.sanitize_git_remote_url("/tmp/local_bare_repo.git") is None
+    assert daemon.sanitize_git_remote_url("file:///tmp/local_repo") is None
+
+    # 2. Build a real temp git repo with an SSH GitHub origin
+    repo = tmp_path / "demo_repo"
+    repo.mkdir()
+
+    def _git(*cmd: str) -> str:
+        return subprocess.check_output(["git", "-C", str(repo), *cmd], text=True).strip()
+
+    _git("init")
+    _git("config", "user.email", "dev@example.com")
+    _git("config", "user.name", "Dev")
+    _git("remote", "add", "origin", "git@github.com:demo-org/demo-repo.git")
+    doc = repo / "docs" / "proposal.md"
+    doc.parent.mkdir(parents=True)
+    doc.write_text("# Proposal\nDetails.\n", encoding="utf-8")
+    _git("add", "docs/proposal.md")
+    _git("commit", "-m", "init proposal")
+    branch = _git("rev-parse", "--abbrev-ref", "HEAD")
+    head_short = _git("rev-parse", "--short=12", "HEAD")
+    head_full = _git("rev-parse", "HEAD")
+
+    # Unpushed branch -> includes unpushed_hint note
+    p1, ctx1, inj1 = daemon.maybe_prepend_repo_context(
+        "Please conduct a thorough critique of the attached proposal.",
+        candidate_paths=[doc],
+        has_attachments=True,
+        enabled=True,
+    )
+    assert inj1 is True
+    assert ctx1 and ctx1["repo_url"] == "https://github.com/demo-org/demo-repo"
+    assert ctx1["branch"] == branch and ctx1["commit"] == head_short
+    assert ctx1["unpushed_hint"] is True
+    assert p1.startswith("[Repository Context: Repo: https://github.com/demo-org/demo-repo |")
+    assert "ahead of origin" in p1
+
+    # Sync local tracking ref refs/remotes/origin/<branch> == HEAD -> clean 1-line banner without unpushed note
+    _git("update-ref", f"refs/remotes/origin/{branch}", head_full)
+    p2, ctx2, inj2 = daemon.maybe_prepend_repo_context(
+        "Please conduct a thorough critique of the attached proposal.",
+        candidate_paths=[doc],
+        has_attachments=True,
+        enabled=True,
+    )
+    assert inj2 is True
+    assert ctx2 and ctx2["unpushed_hint"] is False
+    assert "ahead of origin" not in p2
+
+    # Already contains a GitHub URL -> must NOT duplicate
+    already = "Inspect https://github.com/demo-org/demo-repo and critique the attached proposal."
+    p3, ctx3, inj3 = daemon.maybe_prepend_repo_context(
+        already, candidate_paths=[doc], has_attachments=True, enabled=True
+    )
+    assert inj3 is False and ctx3 is None and p3 == already
+
+    # Tiny handshake with no attachments -> must NOT inject
+    p4, ctx4, inj4 = daemon.maybe_prepend_repo_context(
+        "请仅回复就绪", candidate_paths=[doc], has_attachments=False, enabled=True
+    )
+    assert inj4 is False and p4 == "请仅回复就绪"
+
+    # Explicit opt-out -> must NOT inject
+    p5, ctx5, inj5 = daemon.maybe_prepend_repo_context(
+        "Please conduct a thorough critique of the attached proposal.",
+        candidate_paths=[doc],
+        has_attachments=True,
+        enabled=False,
+    )
+    assert inj5 is False and ctx5 is None
+
+    # 3. End-to-end RelayHub submit_job with scratch attachment + repo_dir fallback
+    monkeypatch.setattr(daemon, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(daemon, "JOBS_DIR", tmp_path / "state" / "jobs")
+    monkeypatch.setattr(daemon, "BINDINGS_FILE", tmp_path / "state" / "bindings.json")
+    monkeypatch.setattr(daemon, "PROFILE_COOLDOWNS_FILE", tmp_path / "state" / "profile_cooldowns.json")
+    monkeypatch.setattr(daemon, "PID_FILE", tmp_path / "state" / "daemon.pid")
+    daemon.ensure_state_dir()
+
+    token = "repo-ctx-test-token"
+    hub = daemon.RelayHub(token=token)
+    server = daemon.RelayServer(hub=hub, host="127.0.0.1", port=0)
+    hub._upsert_binding(
+        "repo-ctx-gpt",
+        site="chatgpt",
+        tab_id=701,
+        thread_url="https://chatgpt.com/c/conv_repo_ctx",
+        title="Repo Ctx",
+        model_label="6 Pro",
+        client_id="prof-repo-ctx",
+    )
+
+    scratch_doc = tmp_path / "scratch_dossier.md"
+    scratch_doc.write_text("# Scratch Dossier\nNo URL inside.\n", encoding="utf-8")
+
+    async def scenario() -> None:
+        await server.start()
+        r_ext, w_ext, st = await ws_connect("127.0.0.1", server.port, f"/ws?token={token}")
+        assert st == 101
+        await ws_send_masked_text(
+            w_ext,
+            json.dumps({
+                "type": "hello",
+                "version": "1.3.17",
+                "profile_id": "prof-repo-ctx",
+                "tabs": [{"tab_id": 701, "site": "chatgpt", "url": "https://chatgpt.com/c/conv_repo_ctx", "title": "Repo Ctx"}],
+            }),
+        )
+        assert (await ws_recv_server_text(r_ext))["type"] == "hello_ack"
+        seen_prompts: list[str] = []
+
+        async def mock_ext() -> None:
+            while True:
+                try:
+                    msg = await ws_recv_server_text(r_ext)
+                except Exception:
+                    break
+                if msg.get("type") == "run_job":
+                    seen_prompts.append(str(msg.get("prompt") or ""))
+                    await ws_send_masked_text(
+                        w_ext,
+                        json.dumps({
+                            "type": "job_event",
+                            "job_id": msg["job_id"],
+                            "event": "completed",
+                            "site": "chatgpt",
+                            "tab_id": 701,
+                            "thread_url": "https://chatgpt.com/c/conv_repo_ctx",
+                            "model_label": "6 Pro",
+                            "thinking_sec": 240,
+                            "markdown": "## Verdict\n\nChecked repo and dossier cleanly.",
+                        }),
+                    )
+
+        t = asyncio.create_task(mock_ext())
+        out_md = tmp_path / "out_review.md"
+        j = await hub.submit_job(
+            {
+                "alias": "repo-ctx-gpt",
+                "prompt": "Audit the attached scratch dossier thoroughly.",
+                "md_files": [str(scratch_doc)],
+                "repo_dir": str(repo),
+                "output_md": str(out_md),
+            },
+            kind="send",
+        )
+        done = await hub.wait_job(j.job_id, wait_seconds=10)
+        assert done.state == "done"
+        assert done.repo_context_injected is True
+        assert done.repo_context and done.repo_context["repo_url"] == "https://github.com/demo-org/demo-repo"
+        assert len(seen_prompts) == 1
+        assert seen_prompts[0].startswith("[Repository Context: Repo: https://github.com/demo-org/demo-repo |")
+        meta = json.loads(out_md.with_suffix(".md.meta.json").read_text(encoding="utf-8"))
+        assert meta["repo_context_injected"] is True
+        assert meta["repo_context"]["commit"] == head_short
+
+        t.cancel()
+        w_ext.close()
+        await server.stop()
+
+    asyncio.run(scenario())
+
+
+
 
 
 
