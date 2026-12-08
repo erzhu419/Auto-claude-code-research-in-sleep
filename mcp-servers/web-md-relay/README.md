@@ -4,7 +4,7 @@ Non-intrusive, background-tab Markdown relay between local coding agents (**Anti
 
 ## Why this exists
 
-- **Unified `.md` in → `.md` out** across every agent: local agent writes one or more `.md` reports → relay attaches them natively in your background Chrome tab → waits up to 40 minutes (default `timeout_sec=2400`, configurable up to `7200`) for GPT-6 Pro / Gemini Deep Think → saves clean Markdown (preserving LaTeX math, GFM tables, fenced code blocks) to `output_md` + `.meta.json`.
+- **Unified `.md` in → `.md` out** across every agent: local agent writes one or more `.md` reports → relay attaches them natively in your background Chrome tab → waits up to 40 minutes (default `timeout_sec=2400`, configurable up to `7200`) for GPT-6.2 Astra Pro / Gemini Deep Think → saves clean Markdown (preserving LaTeX math, GFM tables, fenced code blocks) to `output_md` + `.meta.json`.
 - **Zero interference with your computer & browsing**:
   - Never switches your active Chrome tab or steals window focus.
   - Never touches your system clipboard (`Ctrl+C`/`Ctrl+V`).

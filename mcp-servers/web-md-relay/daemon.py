@@ -2412,7 +2412,7 @@ class RelayHub:
                         job.state = "dispatching"
                         job.phase_detail = (
                             f"Gemini bootstrap refusal on {active_cid} with no healthy Gemini backup; "
-                            f"auto-routing directly to ChatGPT (6 Pro) on {gpt_alts[0]}"
+                            f"auto-routing directly to ChatGPT (6.2 Astra Pro) on {gpt_alts[0]}"
                         )
                         self._notify_job(job)
                         return

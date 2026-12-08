@@ -3610,6 +3610,16 @@ def evaluate_three_referee_gate(
     else:
         recommended_fixer = "neon_prose_direct_or_carbon_x2_then_astra_for_scripts"
 
+    recommended_chatgpt_model = "6.2 Astra Pro"
+    upgrade_notice = _legacy_chatgpt_model_upgrade_notice(st)
+
+    clear_action = (
+        f"CLEAR: all P0s resolved (P0=0) for {lt} loop; proceed immediately to launch 3-referee / Tier-2 review "
+        f"(default ChatGPT Web model: '{recommended_chatgpt_model}' max)."
+    )
+    if upgrade_notice:
+        clear_action += f" UPGRADE NOTICE: {upgrade_notice}"
+
     return {
         "ok": allowed,
         "allowed": allowed,
@@ -3622,9 +3632,11 @@ def evaluate_three_referee_gate(
         "manuscript_p0_placeholders": manuscript_placeholders,
         "p0_escalation_stage": esc_stage,
         "recommended_fixer": recommended_fixer,
+        "recommended_chatgpt_web_model": recommended_chatgpt_model,
+        "web_model_upgrade_notice": upgrade_notice,
         "reasons": reasons,
         "next_action": (
-            f"CLEAR: all P0s resolved (P0=0) for {lt} loop; proceed immediately to launch 3-referee / Tier-2 review."
+            clear_action
             if allowed
             else (
                 "FIX_P0_FIRST (先改好所有已知 P0 再送三审): resolve all open P0s first "
@@ -3691,6 +3703,29 @@ def cmd_profile_summary(args: argparse.Namespace) -> int:
     return 0
 
 
+def _legacy_chatgpt_model_upgrade_notice(state: dict[str, Any] | None) -> str | None:
+    """Warn existing projects whose saved workflow state still pins legacy ChatGPT '6 Pro'."""
+    if not isinstance(state, dict):
+        return None
+    steps = state.get("steps") or {}
+    for step_key in ("web_audit", "kill_argument_web"):
+        step = steps.get(step_key) or {}
+        if not isinstance(step, dict):
+            continue
+        provider = str(step.get("provider") or "").lower()
+        exp = str(step.get("expected_model") or "").strip()
+        if provider == "chatgpt_web" and exp and re.fullmatch(r"(?:gpt[-\s]*)?6\s+pro", exp, re.I):
+            alias = str(step.get("alias") or "<alias>")
+            return (
+                f"Legacy ChatGPT expected_model={exp!r} detected in {step_key} (alias={alias!r}). "
+                f"Global default is now '6.2 Astra Pro' (max). Roll over or open a fresh '6.2 Astra Pro' thread via: "
+                f"`relay_cli.py rollover {alias} --expected-model \"6.2 Astra Pro\" --switch-profile` "
+                f"(or `relay_cli.py new-thread --site chatgpt --model \"6.2 Astra Pro\" --effort max`) "
+                f"and pass `--web-model \"6.2 Astra Pro\"` to `loop_controller.py configure`."
+            )
+    return None
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     root = daemon.normalize_local_path(args.project_root)
     st_code = load_state(root, "code")
@@ -3705,6 +3740,8 @@ def cmd_status(args: argparse.Namespace) -> int:
                 "active_state": st_active or None,
                 "p0_escalation": evaluate_p0_escalation(st_active) if st_active else None,
                 "perf_detour": evaluate_perf_detour(st_active) if st_active else None,
+                "recommended_chatgpt_web_model": "6.2 Astra Pro",
+                "web_model_upgrade_notice": _legacy_chatgpt_model_upgrade_notice(st_active),
                 "code_loop_configured": bool(st_code),
                 "paper_loop_configured": bool(st_paper),
             },

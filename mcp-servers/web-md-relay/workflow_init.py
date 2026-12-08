@@ -89,7 +89,7 @@ DEFAULT_MODEL_ROUTING = {
         "quick_effort": "xhigh",
     },
     "web_reviewers": {
-        "diagnosis_and_strategy": {"provider": "chatgpt_web", "expected_model": "6 Pro"},
+        "diagnosis_and_strategy": {"provider": "chatgpt_web", "expected_model": "6.2 Astra Pro"},
         "paper_review": {"provider": "gemini_web", "expected_model": None},
     },
 }
@@ -154,7 +154,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     codex_effort = args.codex_effort or cfg.get("codex_effort") or "ultra"
     web_alias = args.web_alias or cfg.get("web_alias")
     paper_alias = args.paper_alias or (cfg.get("web_aliases") or {}).get("revise_paper")
-    expected_web_model = args.web_model or cfg.get("web_expected_model") or "6 Pro"
+    expected_web_model = args.web_model or cfg.get("web_expected_model") or "6.2 Astra Pro"
 
     routing = json.loads(json.dumps(DEFAULT_MODEL_ROUTING))
     if isinstance(cfg.get("model_routing"), dict):
@@ -394,7 +394,7 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--web-alias")
     sp.add_argument("--paper-alias", help="Optional Gemini Web alias for independent paper review")
     sp.add_argument("--web-url")
-    sp.add_argument("--web-model", help="Expected web Pro model label (default '6 Pro')")
+    sp.add_argument("--web-model", help="Expected web Pro model label (default '6.2 Astra Pro')")
     sp.add_argument("--codex-model")
     sp.add_argument("--codex-effort")
     sp.set_defaults(func=cmd_init)

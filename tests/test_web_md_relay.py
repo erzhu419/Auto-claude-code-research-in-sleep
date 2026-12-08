@@ -4691,9 +4691,37 @@ def test_chatgpt_62_astra_pro_default_and_gemini_raf_promo_v1318(
         "skills/paper-writing-relay/SKILL.md",
         "skills/research-relay-workflow/SKILL.md",
         "skills/paper-writing-relay/references/audit-and-figure-protocols.md",
+        "skills/paper-writing-relay/references/venue-tiers-and-formats.md",
         "RELAY_KIT_GUIDE_CN.md",
     ):
         assert "6.2 Astra Pro" in (REPO_ROOT / rel).read_text(encoding="utf-8")
+
+    # 5. workflow_init default & legacy '6 Pro' upgrade notice in loop_controller.check-three-referee
+    import workflow_init
+
+    assert workflow_init.DEFAULT_MODEL_ROUTING["web_reviewers"]["diagnosis_and_strategy"]["expected_model"] == "6.2 Astra Pro"
+    legacy_proj = tmp_path / "legacy_6pro_proj"
+    legacy_proj.mkdir()
+    assert (
+        loop_controller.main(
+            [
+                "configure",
+                str(legacy_proj),
+                "--loop-type",
+                "code",
+                "--web-alias",
+                "demo-old-gpt",
+                "--web-model",
+                "6 Pro",
+            ]
+        )
+        == 0
+    )
+    gate = loop_controller.evaluate_three_referee_gate(legacy_proj, loop_type="code")
+    assert gate["allowed"] is True
+    assert gate["recommended_chatgpt_web_model"] == "6.2 Astra Pro"
+    assert gate["web_model_upgrade_notice"] and "6.2 Astra Pro" in gate["web_model_upgrade_notice"]
+    assert "rollover demo-old-gpt" in gate["web_model_upgrade_notice"]
 
 
 def test_gemini_hidden_tab_refusal_preserves_profile_health(
