@@ -60,7 +60,7 @@ Run ONLY at major structural freeze and final pre-submission (NOT on every routi
 
 ---
 
-## 2. Track B — Zero-Context Ground-Truth Audits (`Codex Read-Only` + Optional `GPT-6 Pro`)
+## 2. Track B — Zero-Context Ground-Truth Audits (`Codex Read-Only` + Optional `GPT-6.2 Astra Pro`)
 
 > **HARD INVARIANT**: In `paper` mode, Codex runs **strictly `read-only`** (`sandbox="read-only"`). NEVER grant `workspace-write` to Codex on manuscript files, and NEVER pass executor summaries, `PAPER_PLAN.md`, or `04_revision_log.md` into zero-context truth audits.
 
@@ -82,12 +82,12 @@ First run a fast deterministic BibTeX hygiene script (extract all cited keys vs 
 - Per-entry verdict: `KEEP` / `FIX` (metadata only) / `REPLACE` (wrong context) / `REMOVE` (fabricated/unsupportable).
 - **Rule**: `FIX` metadata edits may be applied directly by Neon; `REPLACE` / `REMOVE` affecting scientific claims require explicit verification/user approval if non-trivial.
 
-### Mode B3 — Hostile Kill-Argument & Deep Theory Gate (Optional `ChatGPT Web 6 Pro Max`, `tier_s` only)
+### Mode B3 — Hostile Kill-Argument & Deep Theory Gate (Optional `ChatGPT Web 6.2 Astra Pro Max`, `tier_s` only)
 > **Fix-All-P0-First Precondition (先改好所有已知 P0 再送三审)**: Actively fix & verify all known P0 defects first (Neon direct for prose/LaTeX; **Carbon `/swarm` ×2 → Codex `gpt-6.2-astra @ ultra`** for code/script P0s) until `P0 = 0` (`loop_controller.py check-three-referee "<wsl_project_root>" --loop-type paper` exits `0`), then immediately run Mode B3.
 
 Run once on a stable near-final `tier_s` draft (push scoped branch commit first if code/repro is linked):
-- **Prompt**: Do NOT ask for a balanced review. Ask `6 Pro` to write the **single strongest 200-word rejection paragraph** a senior Area Chair / OR Referee #2 would write to kill this paper (focusing on tautologies, circular assumptions, unproved steps, killer baselines, or headline-vs-evidence gaps), plus list concrete load-bearing theoretical/methodological defects.
-- **Triage**: Neon reads `6 Pro`'s attack memo, checks every point against actual manuscript text & raw code/proofs, classifies each as `ANSWERED_IN_TEXT` / `NEEDS_STRENGTHENING` / `TRUE_KILLER_FLAW` / `OVER_CONSERVATIVE_VETO`, and patches cohesively without breaking narrative flow.
+- **Prompt**: Do NOT ask for a balanced review. Ask `6.2 Astra Pro` to write the **single strongest 200-word rejection paragraph** a senior Area Chair / OR Referee #2 would write to kill this paper (focusing on tautologies, circular assumptions, unproved steps, killer baselines, or headline-vs-evidence gaps), plus list concrete load-bearing theoretical/methodological defects.
+- **Triage**: Neon reads `6.2 Astra Pro`'s attack memo, checks every point against actual manuscript text & raw code/proofs, classifies each as `ANSWERED_IN_TEXT` / `NEEDS_STRENGTHENING` / `TRUE_KILLER_FLAW` / `OVER_CONSERVATIVE_VETO`, and patches cohesively without breaking narrative flow.
 
 ---
 
@@ -182,7 +182,7 @@ Because `loop_controller.py` stores `workflow/loop_state_code.json` and `workflo
 wsl -- bash -lc 'python3 "$HOME/.aris/relay-dir/loop_controller.py" record-round "<wsl_project_root>" \
   --loop-type paper --verdict strategic_fork --strategic-fork --p0-count 1 \
   --summary "Supplementary experiment underperformed; escalating back to Code Hub for method/ablation iteration"'
-# 2. Switch to research-relay-workflow (Code Hub) until new commit passes Codex + GPT-6 Pro (`code_stage_complete`)
+# 2. Switch to research-relay-workflow (Code Hub) until new commit passes Codex + GPT-6.2 Astra Pro (`code_stage_complete`)
 #    (uses workflow/loop_state_code.json + <project>-code-gpt without touching paper state)
 # 3. Once Code Hub signs off, resume Paper Loop seamlessly:
 wsl -- bash -lc 'python3 "$HOME/.aris/relay-dir/loop_controller.py" resume "<wsl_project_root>" \

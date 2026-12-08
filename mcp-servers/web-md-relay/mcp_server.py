@@ -254,7 +254,7 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Silently open a brand-new background ChatGPT or Gemini conversation tab (never "
             "stealing focus), automatically select the requested model and reasoning effort "
-            "(defaults: Gemini='Neon'+'max', ChatGPT='6 Pro'+'max'), and bind it to the "
+            "(defaults: Gemini='Neon'+'max', ChatGPT='6.2 Astra Pro'+'max'), and bind it to the "
             "standardized project+task alias '<project>-code-gpt' or '<project>-paper-gemini'."
         ),
         "inputSchema": {
@@ -264,14 +264,14 @@ TOOLS: list[dict[str, Any]] = [
                 "project_name": {"type": "string", "description": "Antigravity project name or workspace path; auto-generates alias '<project>-<code|paper>-<gpt|gemini>'."},
                 "task_type": {"type": "string", "enum": ["code", "paper"], "description": "Distinguish code vs paper thread under the same project (produces '-code-gpt' or '-paper-gemini')."},
                 "alias": {"type": "string", "description": "Optional explicit alias override."},
-                "model": {"type": "string", "description": "Model to select (defaults: 'Neon' on Gemini, '6 Pro' on ChatGPT)."},
+                "model": {"type": "string", "description": "Model to select (defaults: 'Neon' on Gemini, '6.2 Astra Pro' on ChatGPT)."},
                 "effort": {"type": "string", "description": "Reasoning effort to select (default 'max' for highest intensity)."},
                 "open_url": {"type": "string", "description": "Optional URL (e.g. ChatGPT Project '/g/g-p-.../project' or 'https://gemini.google.com/app')."},
                 "client_id": {"type": "string", "description": "Optional Chrome profile client_id (from web_relay_status) to pin this thread to a specific logged-in browser profile."},
                 "exclude_client_ids": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Optional Chrome profile client_ids to skip (e.g. a profile whose ChatGPT 6 Pro hit quota downgrade).",
+                    "description": "Optional Chrome profile client_ids to skip (e.g. a profile whose ChatGPT 6.2 Astra Pro hit quota downgrade).",
                 },
                 "force_bind": {"type": "boolean"},
             },
@@ -292,7 +292,7 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "alias": {"type": "string", "description": "Bound project thread alias to roll over (e.g. 'myproj-code-gpt')."},
-                "expected_model": {"type": "string", "description": "Optional expected model label (e.g. '6 Pro'); defaults to the previous thread's recorded model_label."},
+                "expected_model": {"type": "string", "description": "Optional expected model label (e.g. '6.2 Astra Pro'); defaults to the previous thread's recorded model_label."},
                 "open_url": {"type": "string", "description": "Optional explicit new-chat URL; defaults to the same ChatGPT Project /project URL (or https://chatgpt.com/ when switch_profile=true)."},
                 "site": {"type": "string", "enum": ["chatgpt", "gemini"]},
                 "client_id": {"type": "string", "description": "Optional explicit target Chrome profile client_id."},

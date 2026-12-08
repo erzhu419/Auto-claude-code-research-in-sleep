@@ -1273,16 +1273,16 @@ async function runRelayJob(msg) {
     if (ctx.cancelled) return;
 
     // Chrome suspends requestAnimationFrame on hidden tabs (document.hidden === true),
-    // which stalls Gemini's Angular post-ProcessFile attachment submission on inactive tabs.
-    // When this tab's Chrome window is UNFOCUSED (never stealing OS window focus or interrupting
-    // a focused window!), temporarily select this tab inside that unfocused window during the
-    // Gemini attachment job and restore the prior tab in finally().
-    if (tab.site === "gemini" && Array.isArray(msg.attachments) && msg.attachments.length > 0) {
+    // which stalls Gemini's Angular upload preview and Send submission on inactive tabs.
+    // When this tab's Chrome window is UNFOCUSED and not minimized (never stealing OS window focus
+    // or interrupting a focused window!), temporarily select this tab inside that unfocused window
+    // during any Gemini send job and restore the prior tab in finally().
+    if (tab.site === "gemini") {
       try {
         const liveTab = await chrome.tabs.get(tab.tab_id);
         if (liveTab && !liveTab.active && liveTab.windowId != null) {
           const win = await chrome.windows.get(liveTab.windowId);
-          if (win && !win.focused) {
+          if (win && !win.focused && win.state !== "minimized") {
             const activeInWin = await chrome.tabs.query({ windowId: liveTab.windowId, active: true });
             const prevTab = activeInWin && activeInWin[0] ? activeInWin[0] : null;
             await chrome.tabs.update(tab.tab_id, { active: true });
@@ -1911,8 +1911,10 @@ function modelLabelsMatch(actual, expected) {
   const e = norm(expected);
   if (!a) return false;
   if (a === e) return true;
-  // Never let "6" / "6 极高" / "中" falsely satisfy "6 Pro"
+  // Never let "6" / "6 极高" / "中" falsely satisfy "6 Pro" or "6.2 Astra Pro"
   if (/\bpro\b/.test(e) && !/\bpro\b/.test(a)) return false;
+  // Never let "6 Pro" / "6.2 Pro" / "6.2 Sol Pro" falsely satisfy "6.2 Astra Pro"
+  if (/\bastra\b/.test(e) && !/\bastra\b/.test(a)) return false;
   // Enforce version boundary so "6.2 pro" never matches "6 pro"
   const esc = e.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const prefix = /^\d/.test(e) ? "(?<![.\\d])" : "(?<![a-z0-9])";
@@ -1963,6 +1965,20 @@ async function handleDaemonMessage(msg) {
           effort: p.effort || null,
         });
         sendWS({ type: "rpc_result", req_id: msg.req_id, ok: Boolean(res && res.ok), tab_id: tab.tab_id, result: res });
+      } catch (err) {
+        sendWS({ type: "rpc_result", req_id: msg.req_id, ok: false, error: String(err) });
+      }
+      return;
+    }
+    if (msg.action === "close_tab") {
+      try {
+        const tid = Number((msg.params || {}).tab_id);
+        if (!Number.isInteger(tid) || tid <= 0) {
+          throw new Error("invalid tab_id");
+        }
+        await chrome.tabs.remove(tid);
+        await broadcastTabs();
+        sendWS({ type: "rpc_result", req_id: msg.req_id, ok: true, tab_id: tid });
       } catch (err) {
         sendWS({ type: "rpc_result", req_id: msg.req_id, ok: false, error: String(err) });
       }
@@ -2213,6 +2229,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             el.dispatchEvent(new MouseEvent("mouseup", opts));
           } catch (_e) {}
           el.click();
+          if (typeof window.__arisRafPumpFlush === "function") {
+            try { window.__arisRafPumpFlush(); } catch (_e) {}
+          }
           return { ok: true, openPickerCalled: Boolean(window.__arisOpenPickerCalled) };
         },
       })
@@ -2247,11 +2266,68 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           if (!el) return { ok: false, reason: "not_found" };
           const count = el.files ? el.files.length : 0;
           el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+          if (typeof window.__arisRafPumpFlush === "function") {
+            try { window.__arisRafPumpFlush(); } catch (_e) {}
+          }
           return { ok: true, filesCount: count };
         },
       })
       .then((res) => sendResponse((res && res[0] && res[0].result) || { ok: true }))
       .catch((err) => sendResponse({ ok: false, error: String(err) }));
+    return true;
+  }
+  if (msg && msg.type === "main_world_raf_pump") {
+    const tabId = sender && sender.tab && sender.tab.id;
+    if (!tabId) {
+      sendResponse({ ok: false, error: "missing sender tab id" });
+      return false;
+    }
+    const mode = String(msg.mode || "flush");
+    (async () => {
+      try {
+        if (mode === "start" || mode === "flush") {
+          // Idempotently ensure gemini_raf_shim.js is installed in MAIN world (covers already-open tabs too)
+          await chrome.scripting.executeScript({
+            target: { tabId },
+            world: "MAIN",
+            files: ["gemini_raf_shim.js"],
+          });
+        }
+        const res = await chrome.scripting.executeScript({
+          target: { tabId },
+          world: "MAIN",
+          args: [mode],
+          func: (m) => {
+            const root = document.documentElement;
+            if (m === "start") {
+              if (root) root.setAttribute("data-aris-raf-pump", "1");
+              try { window.dispatchEvent(new CustomEvent("aris-raf-pump-on")); } catch (_e) {}
+            } else if (m === "flush") {
+              if (typeof window.__arisRafPumpFlush === "function") {
+                window.__arisRafPumpFlush();
+              } else {
+                try { window.dispatchEvent(new CustomEvent("aris-raf-flush")); } catch (_e) {}
+              }
+            } else if (m === "stop") {
+              if (root) root.removeAttribute("data-aris-raf-pump");
+              try { window.dispatchEvent(new CustomEvent("aris-raf-pump-off")); } catch (_e) {}
+            }
+            return {
+              ok: true,
+              shimInstalled: Boolean(window.__ARIS_RAF_SHIM_V1__),
+              pumpActive: Boolean(root && root.getAttribute("data-aris-raf-pump") === "1"),
+              flushed: Number(window.__ARIS_RAF_FLUSHED_COUNT__ || 0),
+              pending: typeof window.__arisRafPendingCount === "function" ? window.__arisRafPendingCount() : 0,
+              vis: document.visibilityState,
+              hidden: Boolean(document.hidden),
+            };
+          },
+        });
+        sendResponse((res && res[0] && res[0].result) || { ok: true });
+      } catch (err) {
+        sendResponse({ ok: false, error: String(err) });
+      }
+    })();
     return true;
   }
   if (msg && msg.type === "main_world_composer_sync") {
@@ -2264,8 +2340,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       .executeScript({
         target: { tabId },
         world: "MAIN",
-        args: [String(msg.marker || ""), Boolean(msg.pressEnter)],
-        func: (marker, pressEnter) => {
+        args: [
+          String(msg.marker || ""),
+          Boolean(msg.pressEnter),
+          Boolean(msg.nudgeExecCommand),
+          Boolean(msg.ctrlEnter),
+        ],
+        func: (marker, pressEnter, nudgeExecCommand, ctrlEnter) => {
           const findDeep = (root) => {
             const direct = root.querySelector(`[data-aris-composer-target="${marker}"]`);
             if (direct) return direct;
@@ -2279,20 +2360,56 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           };
           const el = findDeep(document);
           if (!el) return { ok: false, reason: "not_found" };
+          let execNudged = false;
+          if (nudgeExecCommand && el.isContentEditable) {
+            try {
+              el.focus({ preventScroll: true });
+              const sel = window.getSelection();
+              if (sel) {
+                const range = document.createRange();
+                range.selectNodeContents(el);
+                range.collapse(false);
+                sel.removeAllRanges();
+                sel.addRange(range);
+              }
+              if (document.execCommand("insertText", false, " ")) {
+                document.execCommand("delete", false, null);
+                execNudged = true;
+              }
+            } catch (_e) {}
+          }
+          try {
+            el.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, cancelable: true, composed: true, inputType: "insertText" }));
+          } catch (_e) {}
           try {
             el.dispatchEvent(new InputEvent("input", { bubbles: true, cancelable: true, composed: true, inputType: "insertText" }));
           } catch (_e) {
             el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
           }
           el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+          if (typeof window.__arisRafPumpFlush === "function") {
+            try { window.__arisRafPumpFlush(); } catch (_e) {}
+          }
           if (pressEnter) {
             try { el.focus({ preventScroll: true }); } catch (_e) {}
-            const kopts = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true };
+            const kopts = {
+              key: "Enter",
+              code: "Enter",
+              keyCode: 13,
+              which: 13,
+              ctrlKey: Boolean(ctrlEnter),
+              bubbles: true,
+              cancelable: true,
+              composed: true,
+            };
             el.dispatchEvent(new KeyboardEvent("keydown", kopts));
             el.dispatchEvent(new KeyboardEvent("keypress", kopts));
             el.dispatchEvent(new KeyboardEvent("keyup", kopts));
+            if (typeof window.__arisRafPumpFlush === "function") {
+              try { window.__arisRafPumpFlush(); } catch (_e) {}
+            }
           }
-          return { ok: true, textLen: (el.innerText || el.value || "").trim().length };
+          return { ok: true, textLen: (el.innerText || el.value || "").trim().length, execNudged };
         },
       })
       .then((res) => sendResponse((res && res[0] && res[0].result) || { ok: true }))

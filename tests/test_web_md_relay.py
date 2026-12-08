@@ -2095,7 +2095,7 @@ def test_gemini_native_attach_and_inline_guard_extension_contract() -> None:
     content_js = (ext_dir / "content.js").read_text(encoding="utf-8")
     bg_js = (ext_dir / "background.js").read_text(encoding="utf-8")
 
-    assert manifest["version"] == "1.3.17"
+    assert manifest["version"] == "1.3.18"
 
     # 0. v1.3.11: Strict scoped Stop-button detection (never matches chat-history resource-card buttons)
     #    + bounded pre-send waiting loop with silent reload & early waiting_human escalation
@@ -2622,7 +2622,7 @@ def test_p0_stage2_astra_circuit_breaker_and_strategic_fork(
     assert esc5["trigger_strategic_fork"] is True
     assert "astra_p0_cap_exceeded" in esc5["triggers"]
     assert esc5["recommended_fixer"] == "chatgpt_web_6pro_or_human"
-    assert esc5["recommended_model"] == "6 Pro"
+    assert esc5["recommended_model"] == "6.2 Astra Pro"
     assert esc5["command"] is None
     assert r5["status"] == "paused"
     assert r5["should_continue"] is False
@@ -3551,8 +3551,8 @@ def test_gemini_token_limit_refusal_auto_routes_to_chatgpt(
                             "site": "chatgpt",
                             "url": "https://chatgpt.com/",
                             "title": "ChatGPT",
-                            "model_label": "6 Pro",
-                            "expected_model": "6 Pro",
+                            "model_label": "6.2 Astra Pro",
+                            "expected_model": "6.2 Astra Pro",
                             "model_matches": True,
                             "composer_ready": True,
                             "waiting_human": None,
@@ -3571,10 +3571,10 @@ def test_gemini_token_limit_refusal_auto_routes_to_chatgpt(
                             "tab_id": tid,
                             "thread_url": f"https://chatgpt.com/c/routed_{tid}",
                             "title": "ChatGPT Pro Review",
-                            "model_label": "6 Pro",
+                            "model_label": "6.2 Astra Pro",
                             "thinking_sec": 240,
                             "assistant_turns_count": 1,
-                            "markdown": "## ChatGPT 6 Pro Review\n\nFull manuscript critique delivered cleanly.",
+                            "markdown": "## ChatGPT 6.2 Astra Pro Review\n\nFull manuscript critique delivered cleanly.",
                         }),
                     )
 
@@ -3582,7 +3582,7 @@ def test_gemini_token_limit_refusal_auto_routes_to_chatgpt(
         t_gpt = asyncio.create_task(mock_chatgpt())
 
         # Case A: Fresh Turn-1 Gemini send hits "我只是一个文本 AI，在这方面没法帮到你。"
-        # -> auto-routes straight to ChatGPT 6 Pro WITHOUT 24h-banning Gemini or hijacking Gemini alias!
+        # -> auto-routes straight to ChatGPT 6.2 Astra Pro WITHOUT 24h-banning Gemini or hijacking Gemini alias!
         out_a = tmp_path / "case_a_routed.md"
         j_a = await hub.submit_job(
             {
@@ -3602,16 +3602,16 @@ def test_gemini_token_limit_refusal_auto_routes_to_chatgpt(
         assert d_a.fallback_site == "chatgpt"
         assert d_a.refusal_suspected is False
         assert "auto-routed from gemini" in d_a.phase_detail
-        assert "ChatGPT 6 Pro Review" in out_a.read_text(encoding="utf-8")
+        assert "ChatGPT 6.2 Astra Pro Review" in out_a.read_text(encoding="utf-8")
         # Gemini profile was NOT put into 24h cooldown!
         assert hub.get_profile_cooldown("prof-gemini-only", "gemini") is None
         # Gemini alias binding was NOT overwritten to ChatGPT!
         assert hub.bindings["paper-fresh-gemini"]["site"] == "gemini"
         assert hub.bindings["paper-fresh-gemini"]["client_id"] == "prof-gemini-only"
-        # open_new_thread requested ChatGPT 6 Pro + max effort (NOT "Neon"!)
+        # open_new_thread requested ChatGPT 6.2 Astra Pro + max effort (NOT "Neon"!)
         assert len(gpt_open_calls) == 1
         assert gpt_open_calls[0]["site"] == "chatgpt"
-        assert gpt_open_calls[0]["select_model"] == "6 Pro"
+        assert gpt_open_calls[0]["select_model"] == "6.2 Astra Pro"
         assert gpt_open_calls[0]["select_effort"] == "max"
         meta_a = json.loads(out_a.with_suffix(".md.meta.json").read_text(encoding="utf-8"))
         assert meta_a["failover_from_site"] == "gemini"
@@ -3638,7 +3638,7 @@ def test_gemini_token_limit_refusal_auto_routes_to_chatgpt(
         assert d_b.fallback_site == "chatgpt"
         assert d_b.failover_recommended is True
         assert d_b.alternate_profiles == ["prof-chatgpt-pro"]
-        assert "route directly to ChatGPT (6 Pro)" in d_b.phase_detail
+        assert "route directly to ChatGPT (6.2 Astra Pro)" in d_b.phase_detail
         assert hub.get_profile_cooldown("prof-gemini-only", "gemini") is None
 
         # Case C: Account-level blanket refusal when NO alternate Gemini exists -> cools Gemini AND auto-routes to ChatGPT 6 Pro!
@@ -4417,6 +4417,243 @@ def test_zero_p0_three_referee_gate_blocks_until_all_p0_resolved(tmp_path: Path)
         txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
         assert "check-three-referee" in txt
         assert "三审" in txt
+
+
+def test_chatgpt_62_astra_pro_default_and_gemini_raf_promo_v1318(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify ChatGPT Web defaults to '6.2 Astra Pro' (with downgrade guard & alternate profile probe)
+    and v1.3.18 Gemini hidden-tab rAF pump + promo modal dismissal contracts."""
+    import loop_controller
+
+    # 1. Default model & effort per site
+    assert daemon.default_model_and_effort_for_site("chatgpt") == ("6.2 Astra Pro", "max")
+    assert daemon.default_model_and_effort_for_site("gemini") == ("Neon", "max")
+    assert loop_controller.CODE_LOOP_DEFAULTS["steps"]["web_audit"]["expected_model"] == "6.2 Astra Pro"
+    assert loop_controller.PAPER_LOOP_DEFAULTS["steps"]["kill_argument_web"]["expected_model"] == "6.2 Astra Pro"
+
+    # 2. assess_model_downgrade guards '6.2 Astra Pro' accurately while keeping '6 Pro' backward compatible
+    ok_astra = daemon.assess_model_downgrade(
+        site="chatgpt",
+        expected_model="6.2 Astra Pro",
+        actual_model_label="6.2 Astra Pro",
+        turn_model_slug="gpt-6-2-astra-pro",
+        downgrade_notice=None,
+        elapsed_sec=420.0,
+        thinking_sec=360,
+    )
+    assert ok_astra == (False, None, None)
+
+    # Drift from '6.2 Astra Pro' -> '6 Pro' or '6.2 Sol Pro' or '6.2 极高' MUST be flagged
+    drift_6pro = daemon.assess_model_downgrade(
+        site="chatgpt",
+        expected_model="6.2 Astra Pro",
+        actual_model_label="6 Pro",
+        turn_model_slug=None,
+        downgrade_notice=None,
+        elapsed_sec=420.0,
+        thinking_sec=360,
+    )
+    assert drift_6pro[0] is True and drift_6pro[1] == "confirmed"
+
+    drift_sol = daemon.assess_model_downgrade(
+        site="chatgpt",
+        expected_model="6.2 Astra Pro",
+        actual_model_label="6.2 Sol Pro",
+        turn_model_slug=None,
+        downgrade_notice=None,
+        elapsed_sec=420.0,
+        thinking_sec=360,
+    )
+    assert drift_sol[0] is True and drift_sol[1] == "confirmed"
+
+    drift_slug = daemon.assess_model_downgrade(
+        site="chatgpt",
+        expected_model="6.2 Astra Pro",
+        actual_model_label="6.2 Astra Pro",
+        turn_model_slug="gpt-6-pro",
+        downgrade_notice=None,
+        elapsed_sec=420.0,
+        thinking_sec=360,
+    )
+    assert drift_slug[0] is True and drift_slug[1] == "confirmed"
+
+    # Explicit '6 Pro' callers still pass when '6 Pro' runs normally
+    ok_6pro = daemon.assess_model_downgrade(
+        site="chatgpt",
+        expected_model="6 Pro",
+        actual_model_label="6 Pro",
+        turn_model_slug="gpt-6-pro",
+        downgrade_notice=None,
+        elapsed_sec=420.0,
+        thinking_sec=360,
+    )
+    assert ok_6pro == (False, None, None)
+
+    # 3. create_and_bind_thread auto-probes alternate ChatGPT profile when first lacks '6.2 Astra Pro'
+    #    and closes the unused blank tab on the non-matching profile
+    monkeypatch.setattr(daemon, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(daemon, "JOBS_DIR", tmp_path / "state" / "jobs")
+    monkeypatch.setattr(daemon, "BINDINGS_FILE", tmp_path / "state" / "bindings.json")
+    monkeypatch.setattr(daemon, "PROFILE_COOLDOWNS_FILE", tmp_path / "state" / "profile_cooldowns.json")
+    monkeypatch.setattr(daemon, "PID_FILE", tmp_path / "state" / "daemon.pid")
+    daemon.ensure_state_dir()
+
+    token = "astra-probe-test-token"
+    hub = daemon.RelayHub(token=token)
+    server = daemon.RelayServer(hub=hub, host="127.0.0.1", port=0)
+
+    async def scenario() -> None:
+        await server.start()
+        r_old, w_old, st1 = await ws_connect("127.0.0.1", server.port, f"/ws?token={token}")
+        r_new, w_new, st2 = await ws_connect("127.0.0.1", server.port, f"/ws?token={token}")
+        assert st1 == 101 and st2 == 101
+
+        # Profile A has more ChatGPT tabs (so picked first) but only serves '6 Pro'
+        await ws_send_masked_text(
+            w_old,
+            json.dumps({
+                "type": "hello",
+                "version": "1.3.18",
+                "profile_id": "prof-chatgpt-legacy",
+                "tabs": [
+                    {"tab_id": 10, "site": "chatgpt", "url": "https://chatgpt.com/c/1111", "title": "Old 1"},
+                    {"tab_id": 11, "site": "chatgpt", "url": "https://chatgpt.com/c/2222", "title": "Old 2"},
+                ],
+            }),
+        )
+        assert (await ws_recv_server_text(r_old))["type"] == "hello_ack"
+
+        # Profile B has fewer tabs but supports '6.2 Astra Pro'
+        await ws_send_masked_text(
+            w_new,
+            json.dumps({
+                "type": "hello",
+                "version": "1.3.18",
+                "profile_id": "prof-chatgpt-astra",
+                "tabs": [
+                    {"tab_id": 20, "site": "chatgpt", "url": "https://chatgpt.com/", "title": "ChatGPT"},
+                ],
+            }),
+        )
+        assert (await ws_recv_server_text(r_new))["type"] == "hello_ack"
+
+        closed_tabs: list[int] = []
+
+        async def mock_old() -> None:
+            while True:
+                try:
+                    msg = await ws_recv_server_text(r_old)
+                except Exception:
+                    break
+                if msg.get("type") == "rpc" and msg.get("action") == "open_new_thread":
+                    await ws_send_masked_text(
+                        w_old,
+                        json.dumps({
+                            "type": "rpc_result",
+                            "req_id": msg["req_id"],
+                            "ok": True,
+                            "tab_id": 199,
+                            "site": "chatgpt",
+                            "url": "https://chatgpt.com/",
+                            "title": "ChatGPT",
+                            "model_label": "6 Pro",
+                            "expected_model": "6.2 Astra Pro",
+                            "model_matches": False,
+                            "composer_ready": True,
+                            "waiting_human": None,
+                        }),
+                    )
+                elif msg.get("type") == "rpc" and msg.get("action") == "close_tab":
+                    closed_tabs.append(int(msg["params"]["tab_id"]))
+                    await ws_send_masked_text(
+                        w_old,
+                        json.dumps({"type": "rpc_result", "req_id": msg["req_id"], "ok": True, "tab_id": 199}),
+                    )
+
+        async def mock_new() -> None:
+            while True:
+                try:
+                    msg = await ws_recv_server_text(r_new)
+                except Exception:
+                    break
+                if msg.get("type") == "rpc" and msg.get("action") == "open_new_thread":
+                    assert msg["params"]["select_model"] == "6.2 Astra Pro"
+                    assert msg["params"]["select_effort"] == "max"
+                    await ws_send_masked_text(
+                        w_new,
+                        json.dumps({
+                            "type": "rpc_result",
+                            "req_id": msg["req_id"],
+                            "ok": True,
+                            "tab_id": 299,
+                            "site": "chatgpt",
+                            "url": "https://chatgpt.com/",
+                            "title": "ChatGPT",
+                            "model_label": "6.2 Astra Pro",
+                            "expected_model": "6.2 Astra Pro",
+                            "model_matches": True,
+                            "composer_ready": True,
+                            "waiting_human": None,
+                        }),
+                    )
+
+        t1 = asyncio.create_task(mock_old())
+        t2 = asyncio.create_task(mock_new())
+        res = await hub.create_and_bind_thread(site="chatgpt", alias="demo-astra-gpt")
+        assert res["ok"] is True
+        assert res["bound"] is True
+        assert res["client_id"] == "prof-chatgpt-astra"
+        assert res["tab_id"] == 299
+        assert res["requested_model"] == "6.2 Astra Pro"
+        assert res["actual_model"] == "6.2 Astra Pro"
+        assert closed_tabs == [199]
+
+        t1.cancel()
+        t2.cancel()
+        w_old.close()
+        w_new.close()
+        await server.stop()
+
+    asyncio.run(scenario())
+
+    # 4. v1.3.18 Chrome extension contract (Gemini hidden-tab rAF shim, promo modal dismissal, Astra model matching)
+    ext_dir = RELAY_DIR / "chrome-extension"
+    manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
+    raf_shim_js = (ext_dir / "gemini_raf_shim.js").read_text(encoding="utf-8")
+    content_js = (ext_dir / "content.js").read_text(encoding="utf-8")
+    bg_js = (ext_dir / "background.js").read_text(encoding="utf-8")
+
+    assert manifest["version"] == "1.3.18"
+    main_world_scripts = [
+        cs for cs in manifest["content_scripts"]
+        if cs.get("world") == "MAIN" and cs.get("run_at") == "document_start"
+    ]
+    assert len(main_world_scripts) == 1
+    assert "https://gemini.google.com/*" in main_world_scripts[0]["matches"]
+    assert "gemini_raf_shim.js" in main_world_scripts[0]["js"]
+    assert "__ARIS_RAF_SHIM_V1__" in raf_shim_js
+    assert "data-aris-raf-pump" in raf_shim_js
+    assert "__arisRafPumpFlush" in raf_shim_js
+    assert "main_world_raf_pump" in bg_js
+    assert "nudgeExecCommand" in bg_js
+    assert 'msg.action === "close_tab"' in bg_js
+    assert '/\\bastra\\b/.test(e)' in bg_js
+    assert "dismissGeminiPromoDialog" in content_js
+    assert "GEMINI_PROMO_DISMISS_BTN_RE" in content_js
+    assert "startGeminiRafPump" in content_js
+    assert "flushGeminiRafPump" in content_js
+    assert "scheduleStopGeminiRafPump" in content_js
+    # Skills & docs default to 6.2 Astra Pro
+    for rel in (
+        "skills/gpt-web-review/SKILL.md",
+        "skills/paper-writing-relay/SKILL.md",
+        "skills/research-relay-workflow/SKILL.md",
+        "skills/paper-writing-relay/references/audit-and-figure-protocols.md",
+        "RELAY_KIT_GUIDE_CN.md",
+    ):
+        assert "6.2 Astra Pro" in (REPO_ROOT / rel).read_text(encoding="utf-8")
+
 
 
 

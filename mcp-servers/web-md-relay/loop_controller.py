@@ -129,7 +129,7 @@ CODE_LOOP_DEFAULTS: dict[str, Any] = {
             "relay_mode": "auto_relay",
             "provider": "chatgpt_web",
             "alias": None,
-            "expected_model": "6 Pro",
+            "expected_model": "6.2 Astra Pro",
             "expected_effort": "max",
             "download_attachments": True,
             "auto_rollover": True,
@@ -166,7 +166,7 @@ CODE_LOOP_DEFAULTS: dict[str, Any] = {
         "roadmap_anchor": "workflow/ROADMAP.md",
         "note": (
             "Antigravity (Gemini) drives breakthroughs & owns final decisions; GPT (Codex Tier-1 + "
-            "ChatGPT 6 Pro Tier-2) guards rigor against cheating, leakage, and shortcuts. Concrete P0 "
+            "ChatGPT 6.2 Astra Pro Tier-2) guards rigor against cheating, leakage, and shortcuts. Concrete P0 "
             "bugs/leaks/ledger mismatches MUST be fixed; overly conservative scope cuts may be overruled "
             "with written rationale. Every round cross-checks workflow/ROADMAP.md and may explicitly "
             "propose a ROADMAP_UPDATE if an initial framing proved too vague or flawed."
@@ -231,7 +231,7 @@ PAPER_LOOP_DEFAULTS: dict[str, Any] = {
             "relay_mode": "auto_relay",
             "provider": "chatgpt_web",
             "alias": None,
-            "expected_model": "6 Pro",
+            "expected_model": "6.2 Astra Pro",
             "expected_effort": "max",
             "download_attachments": True,
             "auto_rollover": True,
@@ -280,7 +280,7 @@ PAPER_LOOP_DEFAULTS: dict[str, Any] = {
             "cohesion ('不拧巴/牵一发动全身'), and misjudgment triage; Gemini Web (Neon max) audits "
             "narrative, 3-referee panel, de-AI/code-agent scars, and rendered PDF page visuals; "
             "Codex (read-only ONLY, never prose edits) audits raw-ledger numbers, 3-layer DBLP "
-            "citations, and reproducibility packages; ChatGPT Web 6 Pro Max runs optional Tier-S "
+            "citations, and reproducibility packages; ChatGPT Web 6.2 Astra Pro Max runs optional Tier-S "
             "Kill-Argument stress-tests."
         ),
     },
@@ -738,9 +738,9 @@ def build_round_prompt_injection(
         p0_esc = evaluate_p0_escalation(st)
         if p0_esc.get("stage") == "architectural_escalation":
             lines.extend([
-                "## 0.5 MANDATORY ARCHITECTURAL ESCALATION — Stop Brute-Force Patching (ChatGPT Web `6 Pro` / Human Strategic Fork)",
+                "## 0.5 MANDATORY ARCHITECTURAL ESCALATION — Stop Brute-Force Patching (ChatGPT Web `6.2 Astra Pro` / Human Strategic Fork)",
                 f"- **Circuit Breaker Tripped**: `{', '.join(p0_esc.get('triggers') or [])}` — BOTH Carbon (`{p0_esc.get('max_carbon_p0_attempts')}` cycles) AND Neon-harnessed Codex `gpt-6.2-astra` (`ultra`, `{p0_esc.get('astra_failed_cycles')}/{p0_esc.get('max_astra_p0_attempts')}` cycles) failed to clear P0(s): `{', '.join(p0_esc.get('stuck_p0_ids') or ['(streak)'])}`.",
-                "- **Required Action**: **STOP looping Carbon OR Astra!** This is now an architectural/mathematical contradiction or a moving-goalpost reviewer dispute. Neon MUST package a concise diagnostic brief (root conflict + what Carbon and Astra already tried + `workflow/ROADMAP.md` north star) and either escalate to **ChatGPT Web `6 Pro`** for architectural diagnosis OR pause for **human strategic-fork decision**.",
+                "- **Required Action**: **STOP looping Carbon OR Astra!** This is now an architectural/mathematical contradiction or a moving-goalpost reviewer dispute. Neon MUST package a concise diagnostic brief (root conflict + what Carbon and Astra already tried + `workflow/ROADMAP.md` north star) and either escalate to **ChatGPT Web `6.2 Astra Pro`** for architectural diagnosis OR pause for **human strategic-fork decision**.",
                 "",
             ])
         elif p0_esc.get("triggered"):
@@ -819,7 +819,7 @@ def build_round_prompt_injection(
 
         lines.extend([
             "",
-            "## 2. Standard Code-Loop Audit Questions (Tier-1 Codex & Tier-2 ChatGPT 6 Pro)",
+            "## 2. Standard Code-Loop Audit Questions (Tier-1 Codex & Tier-2 ChatGPT 6.2 Astra Pro)",
             "1. **Previous-Issue Closure**: Are all defects/counterexamples from the previous audit genuinely resolved in code and verified on fresh runs (no shortcuts or narrative-only patches)?",
             "2. **Convergence & Main-Contribution Ablation**: Do experimental metrics show convergence, and does the core mechanism's ablation beat bare baselines and previous milestones without alternative explanations or leakage?",
             "3. **Roadmap Alignment & Next Direction**: Relative to `workflow/ROADMAP.md`, is there any remaining high-leverage next direction or necessary experiment — OR can we declare the code stage complete?",
@@ -833,12 +833,12 @@ def build_round_prompt_injection(
             "## 3. PI Triage Constitution (For Antigravity Neon)",
             "- **MUST FIX** all verified `P0` code bugs, data/eval leaks, cheating/shortcuts, numerical mismatches, and premature closures.",
             "- **PI FINAL AUTHORITY**: Antigravity (Gemini) owns breakthrough direction and final triage decisions; GPT's overly conservative scope-shrink suggestions may be overruled with written rationale in `04_triage_decision.md`.",
-            "- **Fix All P0s First Before 3-Referee / Tier-2 Review (先解决所有 P0 再送三审)**: Whenever any local/self-discovered/Codex `P0` is open (`P0 > 0`), do NOT send to Tier-2 `6 Pro` / 3-Referee Panel yet — actively fix all P0s first (**Carbon `/swarm` up to 2 attempts → if still unresolved after 2 Carbon tries, escalate via Neon Harness to Codex `gpt-6.2-astra @ ultra`**), re-verify to `P0 = 0`, and then immediately send to Tier-2 / 3-Referee (only exception: Stage-2 `architectural_escalation` after Carbon + 2x Astra cap).",
+            "- **Fix All P0s First Before 3-Referee / Tier-2 Review (先解决所有 P0 再送三审)**: Whenever any local/self-discovered/Codex `P0` is open (`P0 > 0`), do NOT send to Tier-2 `6.2 Astra Pro` / 3-Referee Panel yet — actively fix all P0s first (**Carbon `/swarm` up to 2 attempts → if still unresolved after 2 Carbon tries, escalate via Neon Harness to Codex `gpt-6.2-astra @ ultra`**), re-verify to `P0 = 0`, and then immediately send to Tier-2 / 3-Referee (only exception: Stage-2 `architectural_escalation` after Carbon + 2x Astra cap).",
             "",
             "## 4. Pre-Live-Experiment & Post-Build Mandatory Audit Gate (Hard Anti-Bypass Rule)",
             "- **Plan Review != Code Review**: A prior blueprint/plan review NEVER waives post-build code audit once implementation is written.",
             "- **Quantified Anti-Skip Line**: NEVER skip external review when changed code lines >= `300` (or >= `150` touching core/runner/eval files), even when unit tests pass 100%.",
-            "- **Mandatory Gate Before Launching Paid/Large Live Experiments**: Run `loop_controller.py check-pre-experiment <project_root> --experiment-tier <pilot|confirmation|large_sweep>` before burning live LLM/CLI/GPU runs (requires post-build external audit on current `HEAD` for `pilot`, and BOTH Codex `tier1` + ChatGPT Web `6 Pro` `tier2` post-build audits on frozen `HEAD` for `confirmation`/`large_sweep`).",
+            "- **Mandatory Gate Before Launching Paid/Large Live Experiments**: Run `loop_controller.py check-pre-experiment <project_root> --experiment-tier <pilot|confirmation|large_sweep>` before burning live LLM/CLI/GPU runs (requires post-build external audit on current `HEAD` for `pilot`, and BOTH Codex `tier1` + ChatGPT Web `6.2 Astra Pro` `tier2` post-build audits on frozen `HEAD` for `confirmation`/`large_sweep`).",
             "- **Mandatory Pre-Launch Scale-Safety Tri-Audit (`> 1` Account OR `>= 2` CLI Threads)**: Before launching ANY large-scale task using `> 1` account or `>= 2` concurrent CLI threads, ALWAYS audit **(1) Code Efficiency** (hot loops/cProfile/idempotent resume), **(2) Network Traffic Leakage** (prompt/context bloat, base64/image blobs, uncapped retries/missing timeouts, per-worker redundant fetches), and **(3) Disk Space Abuse** (free disk >= 15 GB, no per-run repo/data duplication, bounded log/checkpoint size), then run `loop_controller.py check-scale-safety` -> `record-scale-audit` -> `check-pre-experiment --accounts <A> --cli-threads <T>`.",
         ])
     else:
@@ -873,7 +873,7 @@ def build_round_prompt_injection(
             f"- **Target Venue / Standard**: {venue} (`venue_tier={venue_tier}`, `format={ms_fmt}`)",
             "- **Codex Prose/Style Review**: **DISABLED** (manuscript prose & layout review route strictly to Gemini Web Neon Max / Antigravity Neon; Codex MUST NEVER edit prose).",
             f"- **Zero-Context Read-Only Truth Audit (Codex)**: `{'ENABLED (read-only numeric/citation/repro only)' if truth_enabled else 'DISABLED'}`",
-            f"- **Kill-Argument Adversarial Gate (ChatGPT 6 Pro Web)**: `{'ENABLED' if kill_enabled else 'ON-DEMAND (tier_s pre-submission)'}`",
+            f"- **Kill-Argument Adversarial Gate (ChatGPT 6.2 Astra Pro Web)**: `{'ENABLED' if kill_enabled else 'ON-DEMAND (tier_s pre-submission)'}`",
             f"- **Distribution Anchors (Target: 1–2 Experts + 4–8 Offline Data, ≥5 total)**: `experts={len(expert_anchors)}`, `offline_data={len(offline_anchors)}`, `overlays={len(anchors)}`",
         ])
         if expert_anchors:
@@ -890,7 +890,7 @@ def build_round_prompt_injection(
                 lines.append(f"  - `{a}`")
         if total_dist_anchors < 5:
             lines.append(
-                "- **Anchor Coverage Reminder**: Fewer than 5 distribution anchors are configured; before major drafting/restructuring, first decompose the project into **3–4 specific sub-categories** (never just 1 broad umbrella), mine prior GPT-6 Pro / Gemini discussions **AND** run fresh web searches for every sub-category to build `paper/DISTRIBUTION_PROFILE.md` (1–2 Experts + 4–8 strong Offline Data, quality over quantity)."
+                "- **Anchor Coverage Reminder**: Fewer than 5 distribution anchors are configured; before major drafting/restructuring, first decompose the project into **3–4 specific sub-categories** (never just 1 broad umbrella), mine prior GPT-6.2 Astra Pro / Gemini discussions **AND** run fresh web searches for every sub-category to build `paper/DISTRIBUTION_PROFILE.md` (1–2 Experts + 4–8 strong Offline Data, quality over quantity)."
             )
         lines.append(
             "- **True While-Loop Stop Rule**: Keep rolling continuously until EITHER (1) venue-tier submittable convergence (`P0=0`, truth/citation/De-AI/PDF-visual clean, `goal_achieved=yes`) OR (2) a genuine human decision gate (`strategic_fork`, `ping_pong`, `remind_after_rounds > 4`, large experiment confirmation). Never stop early just to politely ask."
@@ -998,7 +998,7 @@ def evaluate_p0_escalation(st: dict[str, Any]) -> dict[str, Any]:
       the plan & harness and dispatches Codex `gpt-6.2-astra` (`ultra`, `workspace-write`).
     Stage 2 (`architectural_escalation`): If Codex `gpt-6.2-astra` (`ultra`) ALSO fails
       >=2 cycles without clearing P0s, trip a hard `strategic_fork` pause so Neon
-      escalates to ChatGPT Web `6 Pro` architectural diagnosis or human decision.
+      escalates to ChatGPT Web `6.2 Astra Pro` architectural diagnosis or human decision.
     """
     loop_type = st.get("loop_type")
     term = st.get("termination") or {}
@@ -1168,14 +1168,14 @@ def evaluate_p0_escalation(st: dict[str, Any]) -> dict[str, Any]:
     if not triggers:
         return base_res
 
-    # Stage 2 Circuit Breaker: Astra ALSO failed >= max_astra_attempts cycles -> escalate to 6 Pro / Human strategic_fork!
+    # Stage 2 Circuit Breaker: Astra ALSO failed >= max_astra_attempts cycles -> escalate to 6.2 Astra Pro / Human strategic_fork!
     if astra_failed_cycles >= max_astra_attempts:
         if "astra_p0_cap_exceeded" not in triggers:
             triggers.append("astra_p0_cap_exceeded")
         reasons.append(
             f"Codex {esc_model} ({esc_effort}) also failed {astra_failed_cycles} consecutive P0 cycle(s) "
             f"(>= {max_astra_attempts}); stopping brute-force patching -> trigger strategic_fork for "
-            "ChatGPT Web 6 Pro architectural consultation or human decision."
+            "ChatGPT Web 6.2 Astra Pro architectural consultation or human decision."
         )
         base_res.update({
             "triggered": True,
@@ -1184,7 +1184,7 @@ def evaluate_p0_escalation(st: dict[str, Any]) -> dict[str, Any]:
             "reasons": reasons,
             "stuck_p0_ids": sorted(stuck_ids),
             "recommended_fixer": "chatgpt_web_6pro_or_human",
-            "recommended_model": "6 Pro",
+            "recommended_model": "6.2 Astra Pro",
             "recommended_effort": "max",
             "recommended_sandbox": "read-only",
             "harness_owner": "Neon",
@@ -1431,7 +1431,7 @@ def evaluate_termination(st: dict[str, Any], round_rec: dict[str, Any]) -> tuple
         if p0_esc_term.get("trigger_strategic_fork"):
             reasons.append(
                 "strategic_fork: P0 survived Carbon + Codex gpt-6.2-astra (ultra) repair cap "
-                "— escalate to ChatGPT Web 6 Pro architectural consultation or human decision"
+                "— escalate to ChatGPT Web 6.2 Astra Pro architectural consultation or human decision"
             )
             status = "paused"
 
@@ -3288,7 +3288,7 @@ def evaluate_pre_experiment_gate(
                 )
                 reasons.append(
                     f"post_build_audit_required_before_pilot: {changed_lines} unaudited code lines changed{prior_note}; "
-                    "run at least Codex read-only audit or ChatGPT Web 6 Pro review on HEAD and record via `loop_controller.py record-round`."
+                    "run at least Codex read-only audit or ChatGPT Web 6.2 Astra Pro review on HEAD and record via `loop_controller.py record-round`."
                 )
     else:
         # confirmation / large_sweep: strict frozen dual-audit gate
@@ -3310,7 +3310,7 @@ def evaluate_pre_experiment_gate(
                 )
             if need_web_enabled and not has_head_t2:
                 reasons.append(
-                    f"missing_post_build_web_tier2_audit: frozen {tier} on HEAD {str(head_sha)[:9]} requires passing ChatGPT Web 6 Pro `tier2_verdict` "
+                    f"missing_post_build_web_tier2_audit: frozen {tier} on HEAD {str(head_sha)[:9]} requires passing ChatGPT Web 6.2 Astra Pro `tier2_verdict` "
                     f"({changed_lines} unaudited code lines since last dual-audited commit)"
                 )
 
@@ -3746,8 +3746,8 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--venue-tier", choices=["tier_s", "tier_a", "standard", "thesis_cn"])
     sp.add_argument("--manuscript-format", choices=["latex", "docx", "markdown"])
     sp.add_argument("--no-truth-audit", action="store_true", help="Disable Codex read-only truth audit in paper loop")
-    sp.add_argument("--enable-kill-argument", action="store_true", help="Enable optional ChatGPT 6 Pro Kill-Argument gate in paper loop")
-    sp.add_argument("--kill-argument-alias", help="Web relay alias for ChatGPT 6 Pro Kill-Argument gate in paper loop")
+    sp.add_argument("--enable-kill-argument", action="store_true", help="Enable optional ChatGPT 6.2 Astra Pro Kill-Argument gate in paper loop")
+    sp.add_argument("--kill-argument-alias", help="Web relay alias for ChatGPT 6.2 Astra Pro Kill-Argument gate in paper loop")
     sp.add_argument("--target-venue")
     sp.add_argument("--expert-anchor", action="append", help="1–2 top exemplar anchor papers/theses (Expert)")
     sp.add_argument("--offline-anchor", action="append", help="4–8 strongly-related distribution anchor papers (Offline Data)")

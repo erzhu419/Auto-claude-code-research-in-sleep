@@ -4,7 +4,7 @@ description: >-
   Lightweight single-shot web document review via web-md-relay (NO Codex, NO 3-tier
   research loop, NO loop_controller, NO workflow/ROADMAP.md). Use whenever the user asks
   to send a local document, draft, plan, paper section, or just-discussed idea to
-  ChatGPT Web (GPT-6 Pro max effort by default, or Gemini Web Neon max if requested) for
+  ChatGPT Web (GPT-6.2 Astra Pro max effort by default, or Gemini Web Neon max if requested) for
   a single review, automatically drafting the web review prompt from conversation
   context, silently uploading the file(s), saving the full Markdown reply, silently
   downloading and auto-extracting any attachments (including .zip), and reading
@@ -51,10 +51,10 @@ Use this skill for **fast, single-shot web review** of a local document or just-
 1. Call `web_relay_status` first.
    - If `ext_connected` is `false` (or daemon unreachable), ask the user to open their Chrome window with the `web-md-relay` extension signed into ChatGPT (no need to keep Chrome in the foreground) and pause.
 2. **Target model & thread**:
-   - Default: `site="chatgpt"`, `model="6 Pro"`, `effort="max"`. (If the user explicitly asks for Gemini Web, use `site="gemini"`, `model="Neon"`, `effort="max"`.)
+   - Default: `site="chatgpt"`, `model="6.2 Astra Pro"`, `effort="max"`. (If the user explicitly asks for Gemini Web, use `site="gemini"`, `model="Neon"`, `effort="max"`.)
    - **New clean thread (default)**: Call `web_relay_new_thread` with:
      - `site`: `"chatgpt"` (or `"gemini"`)
-     - `model`: `"6 Pro"` (or `"Neon"`)
+     - `model`: `"6.2 Astra Pro"` (or `"Neon"`)
      - `effort`: `"max"`
      - `alias`: `"<project>-review-gpt"` (or `"<project>-review-gemini"` — distinct from `<project>-code-gpt` / `<project>-paper-gemini` so it never disturbs any active research loop!)
      - `force_bind`: `true`
@@ -64,7 +64,7 @@ Use this skill for **fast, single-shot web review** of a local document or just-
 
 1. Build unique timestamped output paths so repeated reviews never overwrite each other:
    - Base dir: `<doc_parent>/reviews` (or `<workspace>/reviews` when sending multiple files from different folders).
-   - `output_md`: `<base_dir>/<YYYYMMDD_HHMM>_<doc_stem>_gpt6pro_review.md` (or `_gemini_neon_review.md`).
+   - `output_md`: `<base_dir>/<YYYYMMDD_HHMM>_<doc_stem>_gpt62_astra_pro_review.md` (or `_gemini_neon_review.md`).
    - `attachments_dir`: `<base_dir>/<YYYYMMDD_HHMM>_<doc_stem>_attachments`.
 2. Call `web_relay_send`:
    - `alias`: chosen alias
@@ -74,9 +74,9 @@ Use this skill for **fast, single-shot web review** of a local document or just-
    - `output_md`: `<output_md>`
    - `download_attachments`: `true`
    - `attachments_dir`: `<attachments_dir>`
-   - `timeout_sec`: `2400` (40 min; ChatGPT 6 Pro deep thinking commonly runs 5–35 minutes)
+   - `timeout_sec`: `2400` (40 min; ChatGPT 6.2 Astra Pro deep thinking commonly runs 5–35 minutes)
 3. **Zero-Turn-Burn Background Wait (CRITICAL — Do NOT Spin 60+ `web_relay_poll` Turns!)**:
-   - ChatGPT `6 Pro` deep reviews often run 10–35 minutes; looping `web_relay_poll(wait_seconds=20)` wastes 30–100+ LLM turns and risks hitting turn limits!
+   - ChatGPT `6.2 Astra Pro` deep reviews often run 10–35 minutes; looping `web_relay_poll(wait_seconds=20)` wastes 30–100+ LLM turns and risks hitting turn limits!
    - Instead, right after `web_relay_send` returns `job_id`, launch **ONE** background `run_command` (`WaitMsBeforeAsync=5000`, `NotificationTimeoutSeconds=2450`) and **END YOUR TURN (call no more tools)** so Antigravity sleeps at **ZERO LLM turns** and automatically wakes you the instant the job completes (or hits `waiting_human`):
      ```bash
      wsl -- bash -lc 'python3 "$HOME/.aris/relay-dir/relay_cli.py" poll <job_id> --wait --exit-on-human'
@@ -85,25 +85,25 @@ Use this skill for **fast, single-shot web review** of a local document or just-
      - Exit code `2` (`state == "waiting_human"`): pause and tell the user what Chrome needs (login / verification), then resume waiting once they confirm.
      - Exit code `0` (`state == "done"`): parse the JSON output (all attachment cards are already downloaded into `attachments_dir`, and any `.zip` archives are safely auto-extracted into `extracted_dir` / `extracted_files`).
      - If `length_limit_detected == true` on a reused thread, call `web_relay_rollover` with a brief carryover summary and resend.
-4. **Silent `6 Pro` Downgrade Guard & Auto Cross-Profile Failover WITH Context Carryover (CRITICAL)**:
-   - ChatGPT Web can silently hit its `6 Pro` quota cap and fall back to a cheaper/faster model while keeping the conversation alive (true `6 Pro` deep reviews typically think for many minutes, often 10–25+ min, whereas a downgraded cheaper model finishes in ~1–3 min).
+4. **Silent `6.2 Astra Pro` Downgrade Guard & Auto Cross-Profile Failover WITH Context Carryover (CRITICAL)**:
+   - ChatGPT Web can silently hit its `6.2 Astra Pro` quota cap and fall back to a cheaper/faster model while keeping the conversation alive (true `6.2 Astra Pro` deep reviews typically think for many minutes, often 10–25+ min, whereas a downgraded cheaper model finishes in ~1–3 min).
    - On completion, ALWAYS check `model_downgrade_suspected`, `model_downgrade_severity`, `model_downgrade_reason`, `model_label`, `turn_model_slug`, `thinking_sec`, `elapsed_sec`, `failover_recommended`, and `alternate_profiles`:
-     - If `model_downgrade_suspected == true` (rate-limit banner, model label/slug drifted away from `6 Pro`, OR suspiciously fast `< 3–3.5 min` reply on a heavy document review):
-       - **DO NOT** treat it as a valid `6 Pro` audit!
+     - If `model_downgrade_suspected == true` (rate-limit banner, model label/slug drifted away from `6.2 Astra Pro`, OR suspiciously fast `< 3–3.5 min` reply on a heavy document review):
+       - **DO NOT** treat it as a valid `6.2 Astra Pro` audit!
        - **If `failover_recommended == true` (another healthy ChatGPT Pro Chrome profile is online in `alternate_profiles`, max 1 retry per healthy profile)**:
          1. **ALWAYS carry full context across accounts** (the backup Chrome profile is a separate ChatGPT account with ZERO shared memory or Projects):
             - *If Turn 1 got downgraded*: keep the **exact same self-contained original `md_files` + full original prompt** (repo URL + 1–3 key docs + factual boundaries).
             - *If Turn 2+ (reused thread) got downgraded*: write a concise, self-contained `<base_dir>/<YYYYMMDD_HHMM>_account_switch_context_brief.md` distilling project goal/URL, key decisions from all prior valid turns on the old account (excluding the discarded downgraded reply), current verified state, and this turn's exact review question; attach `[context_brief.md, <key_docs...>]`.
-         2. Call `web_relay_rollover(alias=..., expected_model="6 Pro", switch_profile=true, reason="model_downgrade_failover")` (daemon automatically puts the degraded profile in 3h cooldown, opens a clean `https://chatgpt.com/` `6 Pro` max tab on the healthy alternate Chrome profile without leaking private Project URLs across accounts, and rebinds the alias).
-         3. Re-run `web_relay_send` into a fresh `output_md` (e.g. `..._retry_p2_gpt6pro_review.md`) + fresh `attachments_dir`, poll until done, and verify the new reply is genuinely `6 Pro`.
+         2. Call `web_relay_rollover(alias=..., expected_model="6.2 Astra Pro", switch_profile=true, reason="model_downgrade_failover")` (daemon automatically puts the degraded profile in 3h cooldown, opens a clean `https://chatgpt.com/` `6.2 Astra Pro` max tab on the healthy alternate Chrome profile without leaking private Project URLs across accounts, and rebinds the alias).
+         3. Re-run `web_relay_send` into a fresh `output_md` (e.g. `..._retry_p2_gpt62_astra_pro_review.md`) + fresh `attachments_dir`, poll until done, and verify the new reply is genuinely `6.2 Astra Pro`.
        - **If NO healthy alternate profile remains** (all connected ChatGPT profiles degraded, or only 1 ChatGPT profile connected): stop, report exact telemetry (`model_label`, `turn_model_slug`, `thinking_sec`, `elapsed_sec`, `downgrade_notice`), mark the saved file as suspected downgraded, and ask the user to switch ChatGPT Pro account in Chrome before resending.
    - **Broken ChatGPT Attachment-Link Guard & Auto Backup-Link Recovery**: ChatGPT Web occasionally generates a broken/expired `.md`/`.zip` download link (dead `sandbox:/mnt/data/...`, HTTP 404/0B/HTML error, or download click yielding no file).
-     - On `web_relay_send(..., download_attachments=true)` (`auto_retry_broken_downloads=true` by default): `web-md-relay` detects this automatically, preserves the full original `6 Pro` reply Markdown, and sends ONE short follow-up in the **same ChatGPT thread** asking ChatGPT to generate a fresh backup download link (`backup_link_requested=true`), downloading & unzipping the fresh file automatically.
+     - On `web_relay_send(..., download_attachments=true)` (`auto_retry_broken_downloads=true` by default): `web-md-relay` detects this automatically, preserves the full original `6.2 Astra Pro` reply Markdown, and sends ONE short follow-up in the **same ChatGPT thread** asking ChatGPT to generate a fresh backup download link (`backup_link_requested=true`), downloading & unzipping the fresh file automatically.
      - If `attachment_download_failed=true` still persists (e.g. on read-only `web_relay_read_last` or if the automatic retry failed): NEVER silently ignore missing attachments — inspect `failed_downloads` and send a short follow-up in the same ChatGPT thread asking for a fresh backup download link (or inline fenced Markdown output if the sandbox expired), then harvest the recovered file.
-5. **Gemini Web Token-Limit & Blanket-Refusal Guard (Auto Route to ChatGPT `6 Pro` / Cross-Profile Failover)**:
+5. **Gemini Web Token-Limit & Blanket-Refusal Guard (Auto Route to ChatGPT `6.2 Astra Pro` / Cross-Profile Failover)**:
    - When reviewing on `site="gemini"`:
-     - **Token-limit / text-AI canned refusal** (e.g., *"我只是一个文本 AI，在这方面没法帮到你。"*, *"我只是一个语言模型，不具备这方面的信息或能力，因此没法帮到你。"*, *"I'm having a hard time fulfilling your request..."*, or a refusal on an oversized `>= 64 KB` payload): `daemon.py` flags `refusal_suspected=true`, `refusal_kind="token_limit_likely"`, `fallback_site="chatgpt"` **without** 24h-banning the Gemini profile, and on fresh/Turn-1 sends (`auto_failover=true`) **automatically routes the exact prompt + attachments directly to a healthy ChatGPT Web (`6 Pro`, `max`) tab** (`auto_failover_used=true`, `failover_from_site="gemini"`). On Turn-2+ reused threads where `fallback_site="chatgpt"` is returned, NEVER retry on Gemini — package a self-contained brief and send directly to **ChatGPT Web (`6 Pro`)**.
-     - **Account-level blanket refusal** (e.g., *"我只是一个语言模型，理解不了这个问题，因此没法帮上忙。"* / *"I'm just a language model and can't help with that."* on a small prompt): `daemon.py` flags `refusal_kind="account_blanket_refusal"`, places the degraded profile into 24h `gemini` cooldown (`gemini_cooldown`), and on fresh/Turn-1 sends switches to a healthy alternate Gemini profile — or **falls back directly to ChatGPT Web (`6 Pro`)** if no healthy Gemini profile remains. On Turn-2+ reused threads, NEVER treat the refusal as a valid review: package a concise context-carryover brief and rollover to the alternate Gemini profile (or route to ChatGPT `6 Pro` when `fallback_site="chatgpt"`).
+     - **Token-limit / text-AI canned refusal** (e.g., *"我只是一个文本 AI，在这方面没法帮到你。"*, *"我只是一个语言模型，不具备这方面的信息或能力，因此没法帮到你。"*, *"I'm having a hard time fulfilling your request..."*, or a refusal on an oversized `>= 64 KB` payload): `daemon.py` flags `refusal_suspected=true`, `refusal_kind="token_limit_likely"`, `fallback_site="chatgpt"` **without** 24h-banning the Gemini profile, and on fresh/Turn-1 sends (`auto_failover=true`) **automatically routes the exact prompt + attachments directly to a healthy ChatGPT Web (`6.2 Astra Pro`, `max`) tab** (`auto_failover_used=true`, `failover_from_site="gemini"`). On Turn-2+ reused threads where `fallback_site="chatgpt"` is returned, NEVER retry on Gemini — package a self-contained brief and send directly to **ChatGPT Web (`6.2 Astra Pro`)**.
+     - **Account-level blanket refusal** (e.g., *"我只是一个语言模型，理解不了这个问题，因此没法帮上忙。"* / *"I'm just a language model and can't help with that."* on a small prompt): `daemon.py` flags `refusal_kind="account_blanket_refusal"`, places the degraded profile into 24h `gemini` cooldown (`gemini_cooldown`), and on fresh/Turn-1 sends switches to a healthy alternate Gemini profile — or **falls back directly to ChatGPT Web (`6.2 Astra Pro`)** if no healthy Gemini profile remains. On Turn-2+ reused threads, NEVER treat the refusal as a valid review: package a concise context-carryover brief and rollover to the alternate Gemini profile (or route to ChatGPT `6.2 Astra Pro` when `fallback_site="chatgpt"`).
      - If an alternate Gemini profile enters `waiting_human` for Gemini's one-time upload consent dialog, pause cleanly and ask the user to click Agree/同意 once in Chrome.
      - If a Gemini reply hits a server-side zombie `Stop` freeze (`stream_stalled=true` or `error_code="gemini_stream_stalled"`), inspect any rescued partial Markdown tail for truncation and open a fresh thread (`web_relay_rollover`) before retrying rather than reusing the wedged thread.
 
@@ -121,7 +121,7 @@ Use this skill for **fast, single-shot web review** of a local document or just-
 
 ### Step 5 — `/swarm` Dispatch to Carbon Workers (After Triage, When Research/Edits Are Needed)
 
-- **Neon ALWAYS completes Step 4 triage first** — never waste a worker merely to summarize GPT-6 Pro's reply.
+- **Neon ALWAYS completes Step 4 triage first** — never waste a worker merely to summarize GPT-6.2 Astra Pro's reply.
 - Once the user confirms moving forward with deep codebase investigation or implementation (or if the user already invoked `/swarm` / explicitly asked to hand off the review findings to Carbon), dispatch to **Carbon** via the `swarm` tool:
   1. **Strict Gemini-Only Model Policy (ZERO Claude / Anthropic)**: Call `swarm(action="models", all=true)` to resolve the exact **Gemini Carbon** model name accepted by `swarm` (e.g., `Gemini 4 Carbon (High)`). **NEVER spawn or `swarm(action="model")` fallback any worker to Claude/Anthropic models** — stay strictly within the Gemini family (`Carbon` ↔ `Neon`).
   2. Call `swarm(action="title", title="<project> Web Review Dispatch")` (and if running inside an active `/swarm` session, load `swarm_pane` before adding workers).
@@ -140,9 +140,9 @@ RELAY_DIR="$HOME/.aris/relay-dir"
 # 1. Check Chrome extension connection
 python3 "$RELAY_DIR/relay_cli.py" status
 
-# 2. Silently open & bind a clean GPT-6 Pro (max) tab
+# 2. Silently open & bind a clean GPT-6.2 Astra Pro (max) tab
 python3 "$RELAY_DIR/relay_cli.py" new-thread \
-  --site chatgpt --alias "<project>-review-gpt" --model "6 Pro" --effort max --force-bind
+  --site chatgpt --alias "<project>-review-gpt" --model "6.2 Astra Pro" --effort max --force-bind
 
 # 3. Upload local file(s), wait for completion, save reply .md, and auto-download/unzip attachments
 python3 "$RELAY_DIR/relay_cli.py" send \

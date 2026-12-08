@@ -52,7 +52,7 @@ DEFAULT_PROFILE_COOLDOWN_SEC = 3 * 3600.0
 GEMINI_REFUSAL_COOLDOWN_SEC = float(
     os.environ.get("WEB_MD_RELAY_GEMINI_REFUSAL_COOLDOWN_SEC", str(24 * 3600.0))
 )
-DEFAULT_TIMEOUT_SEC = 2400.0  # 40 minutes default for GPT-6 Pro / Gemini Deep Think runs
+DEFAULT_TIMEOUT_SEC = 2400.0  # 40 minutes default for GPT-6.2 Astra Pro / Gemini Deep Think runs
 JOBS_DIR = STATE_DIR / "jobs"
 LOG_FILE = STATE_DIR / "daemon.log"
 
@@ -364,7 +364,7 @@ def default_model_and_effort_for_site(site: str) -> tuple[str, str]:
     """Default top-tier model & max reasoning effort per web site."""
     if site == "gemini":
         return ("Neon", "max")
-    return ("6 Pro", "max")
+    return ("6.2 Astra Pro", "max")
 
 
 def is_specific_conversation_url(url: str | None) -> bool:
@@ -409,6 +409,9 @@ def assess_model_downgrade(
     expects_pro = bool(re.search(r"\bpro\b", exp, re.I))
     if not expects_pro:
         return False, None, None
+    expects_astra = bool(re.search(r"\bastra\b", exp, re.I))
+    exp_ver_m = re.search(r"(?<![.\d])(\d+(?:\.\d+)?)(?![.\d])", exp)
+    exp_ver = exp_ver_m.group(1) if exp_ver_m else None
 
     slug = (turn_model_slug or "").strip()
     if slug and not re.search(r"pro", slug, re.I):
@@ -417,6 +420,13 @@ def assess_model_downgrade(
             "confirmed",
             f"turn_model_slug '{slug}' does not match expected '{exp}' (silent model downgrade)",
         )
+    if slug and expects_astra and not re.search(r"astra", slug, re.I):
+        if re.search(r"(?:^|[-_\s])(sol|luna|terra|instant|mini|gpt-?5\b|gpt-?6(?![.\-_]2))", slug, re.I):
+            return (
+                True,
+                "confirmed",
+                f"turn_model_slug '{slug}' drifted away from expected '{exp}' (silent model downgrade)",
+            )
 
     actual = (actual_model_label or "").strip()
     if actual and not re.search(r"\bpro\b", actual, re.I):
@@ -424,6 +434,18 @@ def assess_model_downgrade(
             True,
             "confirmed",
             f"active model_label '{actual}' drifted away from expected '{exp}' (silent model downgrade)",
+        )
+    if actual and expects_astra and not re.search(r"\bastra\b", actual, re.I):
+        return (
+            True,
+            "confirmed",
+            f"active model_label '{actual}' drifted away from expected '{exp}' (silent model downgrade)",
+        )
+    if actual and exp_ver and not re.search(rf"(?<![.\d]){re.escape(exp_ver)}(?![.\d])", actual):
+        return (
+            True,
+            "confirmed",
+            f"active model_label '{actual}' version drifted away from expected '{exp}' (silent model downgrade)",
         )
 
     if kind == "send":
@@ -544,7 +566,7 @@ def classify_gemini_refusal(
     - ``"token_limit_likely"``: canned text-AI / capability / hard-time fallback (e.g.
       *'我只是一个文本 AI，在这方面没法帮到你。'* or *'I'm having a hard time fulfilling your request.'*)
       or a blanket refusal triggered on an oversized payload (>= 64 KB). Typically indicates Gemini
-      hit its context/token limit; route directly to ChatGPT (6 Pro) without 24h-banning the profile.
+      hit its context/token limit; route directly to ChatGPT (6.2 Astra Pro) without 24h-banning the profile.
     - ``"account_blanket_refusal"``: account-level blanket refusal on a small/normal prompt; cool the
       Gemini profile for 24h and fail over to an alternate Gemini profile (or ChatGPT if none remain).
     """
@@ -1552,6 +1574,60 @@ class RelayHub:
         waiting_human = res.get("waiting_human")
         actual_model = res.get("model_label")
         model_matches = bool(res.get("model_matches", True))
+
+        # When client_id is not explicitly pinned and the first chosen Chrome profile does not have
+        # the requested top-tier model (e.g. one ChatGPT account lacks '6.2 Astra Pro' while another has it),
+        # automatically probe alternate healthy profiles for the same site and clean up unused blank tabs.
+        if (
+            not client_id
+            and req_model
+            and not waiting_human
+            and not model_matches
+            and not open_url
+        ):
+            tried_cids = list(exclude_client_ids or [])
+            tried_cids.append(client.client_id)
+            unused_tabs: list[tuple[ExtClient, int]] = []
+            if res.get("tab_id") is not None:
+                unused_tabs.append((client, int(res["tab_id"])))
+            for alt_cid in self.find_alternate_profiles(site, exclude_client_ids=tried_cids, only_healthy=True):
+                alt_client = self.ext_clients.get(alt_cid)
+                if not alt_client or alt_client.ws.closed:
+                    continue
+                tried_cids.append(alt_cid)
+                try:
+                    alt_res = await self.rpc_extension(
+                        "open_new_thread",
+                        {
+                            "url": target_url,
+                            "site": site,
+                            "select_model": req_model,
+                            "select_effort": req_effort,
+                            "expected_model": req_model,
+                        },
+                        timeout=45.0,
+                        client=alt_client,
+                    )
+                except Exception:
+                    continue
+                if alt_res.get("ok") and not alt_res.get("waiting_human") and bool(alt_res.get("model_matches", True)):
+                    for old_c, old_tid in unused_tabs:
+                        try:
+                            await self.rpc_extension("close_tab", {"tab_id": old_tid}, timeout=5.0, client=old_c)
+                        except Exception:
+                            pass
+                    client = alt_client
+                    res = alt_res
+                    waiting_human = res.get("waiting_human")
+                    actual_model = res.get("model_label")
+                    model_matches = True
+                    break
+                if alt_res.get("ok") and alt_res.get("tab_id") is not None:
+                    try:
+                        await self.rpc_extension("close_tab", {"tab_id": int(alt_res["tab_id"])}, timeout=5.0, client=alt_client)
+                    except Exception:
+                        pass
+
         should_bind = auto_bind and (not waiting_human) and (model_matches or force_bind or not req_model)
 
         binding = None
@@ -1860,7 +1936,7 @@ class RelayHub:
                     if refusal_kind == "token_limit_likely":
                         # Likely Gemini token/context ceiling (e.g. "我只是一个文本 AI，在这方面没法帮到你。"
                         # or "I'm having a hard time fulfilling your request." or >= 64KB payload):
-                        # Do NOT 24h-ban the Gemini profile — route directly to ChatGPT (6 Pro)!
+                        # Do NOT 24h-ban the Gemini profile — route directly to ChatGPT (6.2 Astra Pro)!
                         gpt_alts = self.find_alternate_profiles(
                             "chatgpt",
                             exclude_client_ids=None,
@@ -1884,7 +1960,7 @@ class RelayHub:
                             job.state = "dispatching"
                             job.phase_detail = (
                                 f"Gemini likely hit token limit on {active_cid} ({refusal_reason}); "
-                                f"auto-routing directly to ChatGPT (6 Pro) on {gpt_alts[0]}"
+                                f"auto-routing directly to ChatGPT (6.2 Astra Pro) on {gpt_alts[0]}"
                             )
                             self._notify_job(job)
                             return
@@ -1923,7 +1999,7 @@ class RelayHub:
                                 self._notify_job(job)
                                 return
                         else:
-                            # No healthy alternate Gemini profile remains -> fall back directly to ChatGPT (6 Pro)
+                            # No healthy alternate Gemini profile remains -> fall back directly to ChatGPT (6.2 Astra Pro)
                             gpt_alts = self.find_alternate_profiles(
                                 "chatgpt",
                                 exclude_client_ids=None,
@@ -1947,7 +2023,7 @@ class RelayHub:
                                 job.state = "dispatching"
                                 job.phase_detail = (
                                     f"Gemini blanket refusal on {active_cid} with no healthy Gemini backup; "
-                                    f"auto-routing directly to ChatGPT (6 Pro) on {gpt_alts[0]}"
+                                    f"auto-routing directly to ChatGPT (6.2 Astra Pro) on {gpt_alts[0]}"
                                 )
                                 self._notify_job(job)
                                 return
@@ -2174,7 +2250,7 @@ class RelayHub:
                         )
                         job.phase_detail = (
                             f"saved markdown output — WARNING: Gemini likely hit token limit / text-AI refusal: "
-                            f"{job.refusal_reason} — route directly to ChatGPT (6 Pro){alt_hint}"
+                            f"{job.refusal_reason} — route directly to ChatGPT (6.2 Astra Pro){alt_hint}"
                         )
                     else:
                         alt_hint = (
@@ -2210,7 +2286,7 @@ class RelayHub:
                     job.phase_detail = (
                         f"saved markdown output (auto-routed from {job.failover_from_site} "
                         f"on {job.failover_from_client_id} to {job.site} "
-                        f"({job.model_label or job.expected_model or '6 Pro'}) on {job.client_id})"
+                        f"({job.model_label or job.expected_model or '6.2 Astra Pro'}) on {job.client_id})"
                     )
                 elif job.auto_failover_used and job.failover_from_client_id:
                     job.phase_detail = (
@@ -3119,7 +3195,7 @@ class RelayHub:
                             job.state = "dispatching"
                             job.phase_detail = (
                                 f"Target Gemini profile {old_cid} is in cooldown with no healthy Gemini backup; "
-                                f"pre-routing fresh thread directly to ChatGPT (6 Pro) on {gpt_alts[0]}"
+                                f"pre-routing fresh thread directly to ChatGPT (6.2 Astra Pro) on {gpt_alts[0]}"
                             )
                             self._notify_job(job)
                             switched_client = await self._auto_failover_open_tab(
@@ -3144,7 +3220,7 @@ class RelayHub:
                         )
                     elif job.auto_failover_used and job.failover_from_site and job.failover_from_site != job.site:
                         job.phase_detail = (
-                            f"dispatching to {job.site} ({job.expected_model or '6 Pro'}) on {chosen_client.client_id} "
+                            f"dispatching to {job.site} ({job.expected_model or '6.2 Astra Pro'}) on {chosen_client.client_id} "
                             f"(auto-routed from {job.failover_from_site} on {job.failover_from_client_id})"
                         )
                     elif job.auto_failover_used and job.failover_from_client_id:

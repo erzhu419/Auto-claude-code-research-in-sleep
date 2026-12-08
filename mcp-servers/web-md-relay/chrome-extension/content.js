@@ -577,6 +577,20 @@
   }
 
   async function selectModelAndEffort(site, targetModel, targetEffort) {
+    if (site === "gemini") {
+      await startGeminiRafPump();
+      await dismissGeminiPromoDialog();
+    }
+    try {
+      return await selectModelAndEffortInner(site, targetModel, targetEffort);
+    } finally {
+      if (site === "gemini") {
+        scheduleStopGeminiRafPump(800);
+      }
+    }
+  }
+
+  async function selectModelAndEffortInner(site, targetModel, targetEffort) {
     const beforeModel = detectModelLabel(site);
     const btn = findModelSelectorButton(site);
     if (!btn) {
@@ -646,8 +660,11 @@
       }
     }
 
-    // 2. Select target effort if specified (or implied by "6 Pro" / "最高")
-    if (effectiveEffort) {
+    // 2. Select target effort if specified (or implied by "6.2 Astra Pro" / "6 Pro" / "最高")
+    const alreadySatisfiesEffort =
+      alreadyOnTargetModel &&
+      (!effectiveEffort || (wantPro && /\bpro\b/i.test(beforeModel || "")));
+    if (effectiveEffort && !alreadySatisfiesEffort) {
       // First check if effort controls are already visible in the open overlay OR right inside composer area
       let controls = collectVisibleOverlayControls();
       let picked = pickEffortControl(controls, effectiveEffort);
@@ -2354,6 +2371,81 @@
     });
   }
 
+  let geminiRafStopTimer = null;
+
+  async function startGeminiRafPump() {
+    if (geminiRafStopTimer) {
+      clearTimeout(geminiRafStopTimer);
+      geminiRafStopTimer = null;
+    }
+    try {
+      if (document.documentElement) {
+        document.documentElement.setAttribute("data-aris-raf-pump", "1");
+      }
+    } catch (_e) {}
+    return await sendSwMessage({ type: "main_world_raf_pump", mode: "start" });
+  }
+
+  async function flushGeminiRafPump() {
+    try {
+      window.dispatchEvent(new CustomEvent("aris-raf-flush"));
+    } catch (_e) {}
+    return await sendSwMessage({ type: "main_world_raf_pump", mode: "flush" });
+  }
+
+  function scheduleStopGeminiRafPump(delayMs = 2500) {
+    if (geminiRafStopTimer) {
+      clearTimeout(geminiRafStopTimer);
+      geminiRafStopTimer = null;
+    }
+    geminiRafStopTimer = setTimeout(() => {
+      geminiRafStopTimer = null;
+      try {
+        if (document.documentElement) {
+          document.documentElement.removeAttribute("data-aris-raf-pump");
+        }
+      } catch (_e) {}
+      sendSwMessage({ type: "main_world_raf_pump", mode: "stop" }).catch(() => {});
+    }, Math.max(0, Number(delayMs) || 0));
+  }
+
+  const GEMINI_PROMO_DISMISS_BTN_RE =
+    /^(以后再说|暂不|不了[，,]?谢谢|跳过|关闭|知道了|稍后再说|不用了|not\s+now|maybe\s+later|no\s+thanks|skip|dismiss|got\s+it|close)$/i;
+
+  async function dismissGeminiPromoDialog() {
+    // Never auto-dismiss genuine human-consent / login / captcha gates
+    if (detectHumanGate("gemini")) return false;
+    const panes = Array.from(
+      document.querySelectorAll('.cdk-overlay-pane, [role="dialog"], mat-dialog-container')
+    ).filter((el) => isVisible(el));
+    let dismissed = false;
+    for (const pane of panes) {
+      // Skip model/upload dropdown menus (they contain menuitem/option controls, not promo dialogs)
+      if (pane.querySelector('[role="menu"], [role="menuitem"], [role="menuitemradio"], [role="listbox"]')) {
+        continue;
+      }
+      const btns = Array.from(pane.querySelectorAll('button, [role="button"]')).filter((b) => isVisible(b));
+      for (const b of btns) {
+        const txt = (b.innerText || b.textContent || "").replace(/\s+/g, " ").trim();
+        const aria = (b.getAttribute("aria-label") || "").trim();
+        if (GEMINI_PROMO_DISMISS_BTN_RE.test(txt) || GEMINI_PROMO_DISMISS_BTN_RE.test(aria)) {
+          const dm = `pd_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+          b.setAttribute("data-aris-click-marker", dm);
+          const mw = await sendSwMessage({ type: "main_world_click_marker", marker: dm });
+          try { b.removeAttribute("data-aris-click-marker"); } catch (_e) {}
+          if (!mw || !mw.ok) {
+            simulateUserClick(b);
+          }
+          await flushGeminiRafPump();
+          await sleep(300);
+          dismissed = true;
+          break;
+        }
+      }
+    }
+    return dismissed;
+  }
+
   function findGeminiUploadTriggerButton() {
     const scope = findComposerScope("gemini") || document;
     const selectors = [
@@ -2526,6 +2618,7 @@
     const waitChipOrUpload = async (timeoutMs, netBefore) => {
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
+        await flushGeminiRafPump();
         const netNow = countGeminiUploadNet();
         if (
           hasAttachmentChips("gemini", filenames) ||
@@ -2537,6 +2630,7 @@
         }
         await sleep(250);
       }
+      await flushGeminiRafPump();
       const netEnd = countGeminiUploadNet();
       return (
         hasAttachmentChips("gemini", filenames) ||
@@ -2550,6 +2644,7 @@
       const deadline = Date.now() + budgetMs;
       const startTs = Date.now();
       while (Date.now() < deadline) {
+        await flushGeminiRafPump();
         const cur = countGeminiUploadNet();
         if (cur.processOk >= targetProcessOk) {
           return true;
@@ -2569,6 +2664,7 @@
     };
 
     const attachBatchOnce = async (batchAtts) => {
+      await dismissGeminiPromoDialog();
       const captureId = `cap_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       const beforeInputs = new Set(querySelectorAllDeep('input[type="file"]'));
       const armRes = await sendSwMessage({ type: "arm_file_input_trap", captureId });
@@ -2993,18 +3089,27 @@
     return true;
   }
 
-  async function syncComposerMainWorld(composer, pressEnter = false) {
+  async function syncComposerMainWorld(composer, pressEnter = false, nudgeExecCommand = false, ctrlEnter = false) {
     if (!composer) return { ok: false };
     const marker = `cs_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     composer.setAttribute("data-aris-composer-target", marker);
     try {
-      return await sendSwMessage({ type: "main_world_composer_sync", marker, pressEnter });
+      return await sendSwMessage({
+        type: "main_world_composer_sync",
+        marker,
+        pressEnter,
+        nudgeExecCommand,
+        ctrlEnter,
+      });
     } finally {
       try { composer.removeAttribute("data-aris-composer-target"); } catch (_e) {}
     }
   }
 
+  let lastSendDiag = "";
+
   async function clickSend(site, composer, hasAttachments = false, attachmentNames = []) {
+    lastSendDiag = "";
     const beforeUrl = location.href;
     const beforeTurns = findAssistantTurnContainers(site).length;
     const beforeUserCount = site === "gemini" ? document.querySelectorAll("user-query").length : 0;
@@ -3023,24 +3128,38 @@
     const waitSubmissionStart = async (waitMs) => {
       const dl = Date.now() + waitMs;
       while (Date.now() < dl) {
+        if (site === "gemini") {
+          await flushGeminiRafPump();
+        }
         if (didSubmissionStart()) return true;
         await sleep(250);
+      }
+      if (site === "gemini") {
+        await flushGeminiRafPump();
       }
       return didSubmissionStart();
     };
 
     const clickSendBtnOnce = async (btn, attemptIdx = 0) => {
       if (site === "gemini") {
-        // Dismiss any stray CDK overlay backdrop before clicking Send
+        // First dismiss any promotional upsell modal (e.g. "解锁更多模型 -> 以后再说")
+        await dismissGeminiPromoDialog();
+        // Then dismiss any stray CDK menu overlay backdrop before clicking Send
         const bd = document.querySelector(".cdk-overlay-backdrop-showing, .cdk-overlay-backdrop");
         if (bd && isVisible(bd)) {
           const bm = `sbd_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
           bd.setAttribute("data-aris-click-marker", bm);
           await sendSwMessage({ type: "main_world_click_marker", marker: bm });
           try { bd.removeAttribute("data-aris-click-marker"); } catch (_e) {}
+          await flushGeminiRafPump();
           await sleep(250);
         }
-        const targetEl = attemptIdx >= 1 ? (btn.closest("gem-icon-button") || btn) : btn;
+        let targetEl = btn;
+        if (attemptIdx === 1) {
+          targetEl = btn.closest("gem-icon-button") || btn;
+        } else if (attemptIdx === 2) {
+          targetEl = btn.querySelector("mat-icon, gem-icon") || btn;
+        }
         const sm = `snd_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
         targetEl.setAttribute("data-aris-click-marker", sm);
         const mwRes = await sendSwMessage({ type: "main_world_click_marker", marker: sm });
@@ -3048,6 +3167,7 @@
         if (!mwRes || !mwRes.ok) {
           simulateUserClick(targetEl);
         }
+        await flushGeminiRafPump();
       } else {
         btn.click();
       }
@@ -3056,9 +3176,22 @@
     // Wait up to 8s (or 30s when large attachments were just uploaded) for send button to enable
     const maxLoops = hasAttachments ? 120 : 32;
     const maxAttempts = site === "gemini" ? 4 : 1;
+    let lastRafStatus = null;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      if (site === "gemini") {
+        await dismissGeminiPromoDialog();
+        lastRafStatus = await flushGeminiRafPump();
+        if (attempt === 1 && composer) {
+          // Nudge Quill/Angular FormControl via native MAIN-world execCommand before 2nd click
+          await syncComposerMainWorld(composer, false, true, false);
+          await sleep(250);
+        }
+      }
       let clickedBtn = false;
       for (let i = 0; i < maxLoops; i++) {
+        if (site === "gemini" && i % 4 === 0) {
+          await flushGeminiRafPump();
+        }
         const btn = findSendButton(site);
         if (btn && isButtonEnabled(btn) && !isUploadInProgress(site)) {
           await clickSendBtnOnce(btn, attempt);
@@ -3077,19 +3210,21 @@
           return true;
         }
         if (composer) {
-          await syncComposerMainWorld(composer, attempt >= maxAttempts - 2);
+          await syncComposerMainWorld(composer, attempt >= maxAttempts - 2, attempt >= 1, attempt >= maxAttempts - 1);
           if (await waitSubmissionStart(2000)) {
             return true;
           }
         }
-        await sleep(800);
+        await sleep(600);
       }
     }
-    // Fallback: Enter key event directly on composer (does not steal OS focus)
+    // Fallback: Enter & Ctrl+Enter key events directly on composer (does not steal OS focus)
     if (composer) {
       if (site === "gemini") {
-        await syncComposerMainWorld(composer, true);
-        if (await waitSubmissionStart(3000)) return true;
+        await syncComposerMainWorld(composer, true, true, false);
+        if (await waitSubmissionStart(2500)) return true;
+        await syncComposerMainWorld(composer, true, false, true);
+        if (await waitSubmissionStart(2000)) return true;
       }
       composer.dispatchEvent(
         new KeyboardEvent("keydown", {
@@ -3101,7 +3236,16 @@
           cancelable: true,
         })
       );
-      return site !== "gemini" ? true : await waitSubmissionStart(2000);
+      const ok = site !== "gemini" ? true : await waitSubmissionStart(2000);
+      if (ok) return true;
+    }
+    if (site === "gemini") {
+      const btnNow = findSendButton("gemini");
+      const overlays = Array.from(document.querySelectorAll(".cdk-overlay-pane, .cdk-overlay-backdrop-showing"))
+        .filter((el) => isVisible(el))
+        .map((el) => (el.innerText || el.className || "").replace(/\s+/g, " ").trim().slice(0, 40))
+        .slice(0, 3);
+      lastSendDiag = ` [vis=${document.visibilityState} hidden=${document.hidden} focus=${document.hasFocus()} btn=${Boolean(btnNow)} enabled=${isButtonEnabled(btnNow)} uploading=${isUploadInProgress("gemini")} rafFlushed=${lastRafStatus ? lastRafStatus.flushed : "?"} overlays=${JSON.stringify(overlays)}]`;
     }
     return false;
   }
@@ -3333,6 +3477,10 @@
           composerClass: composerEl ? String(composerEl.className || "").slice(0, 60) : null,
           composerText: composerEl ? (composerEl.innerText || composerEl.value || "").slice(0, 120) : null,
           composerDebug: {
+            visibilityState: document.visibilityState,
+            hidden: Boolean(document.hidden),
+            hasFocus: document.hasFocus(),
+            rafPumpAttr: document.documentElement ? document.documentElement.getAttribute("data-aris-raf-pump") : null,
             generating: genDiag,
             genMatched,
             uploadInProgress: isUploadInProgress(site),
@@ -3793,104 +3941,118 @@
       }
 
       if (action === "submit_turn") {
-        const limitReason = detectThreadLengthLimit(site);
-        if (limitReason) {
-          sendResponse({
-            ok: false,
-            error_code: "thread_limit_reached",
-            thread_limit_reached: true,
-            error: `Conversation length limit reached: ${limitReason}`,
-            model_label: detectModelLabel(site),
-            suggested_new_thread_url: deriveNewChatUrl(site, location.href),
-            site,
-            url: location.href,
-          });
-          return;
+        if (site === "gemini") {
+          await startGeminiRafPump();
+          await dismissGeminiPromoDialog();
         }
-        const gate = detectHumanGate(site);
-        if (gate) {
-          sendResponse({ ok: false, waiting_human: gate, site, url: location.href });
-          return;
-        }
-        const composer = findComposer(site);
-        if (!composer) {
-          sendResponse({ ok: false, error: `Chat composer not found on ${site} (${location.href})`, site });
-          return;
-        }
-        const gen = isGenerating(site);
-        if (gen.active) {
-          sendResponse({ ok: false, busy: true, error: "Tab is currently generating another reply.", site });
-          return;
-        }
-
-        const baseline = snapshotBaseline(site);
-        const attachments = msg.attachments || [];
-        const mode = msg.mode || "auto";
-        let finalPrompt = msg.prompt || "";
-        let deliveryMode = attachments.length ? "attach" : "prompt_only";
-
-        if (attachments.length) {
-          const attRes = await tryAttachFiles(site, attachments);
-          const totalInlineChars = attachments.reduce(
-            (acc, a) => acc + (typeof a.textContent === "string" ? a.textContent.length : 0),
-            0
-          );
-          const MAX_AUTO_INLINE_FALLBACK_CHARS = 12000;
-          if (attRes.ok) {
-            deliveryMode = `attach:${attRes.method}`;
-          } else if (
-            mode === "auto" &&
-            attachments.every((a) => typeof a.textContent === "string") &&
-            totalInlineChars <= MAX_AUTO_INLINE_FALLBACK_CHARS
-          ) {
-            finalPrompt = inlineBundlePrompt(finalPrompt, attachments);
-            deliveryMode = "inline_fallback";
-          } else {
-            const sizeHint =
-              mode === "auto" && totalInlineChars > MAX_AUTO_INLINE_FALLBACK_CHARS
-                ? ` Refusing silent inline_fallback because text payload is ${totalInlineChars} chars (> ${MAX_AUTO_INLINE_FALLBACK_CHARS}) which would flood/stall the chat box.`
-                : "";
+        try {
+          const limitReason = detectThreadLengthLimit(site);
+          if (limitReason) {
             sendResponse({
               ok: false,
-              error: `Failed to attach files in ${site} composer (mode=${mode}).${attRes.debug || ""}${sizeHint}`,
+              error_code: "thread_limit_reached",
+              thread_limit_reached: true,
+              error: `Conversation length limit reached: ${limitReason}`,
+              model_label: detectModelLabel(site),
+              suggested_new_thread_url: deriveNewChatUrl(site, location.href),
               site,
+              url: location.href,
             });
             return;
           }
-        }
-
-        const activeComposer = findComposer(site) || composer;
-        setComposerText(site, activeComposer, finalPrompt);
-        if (site === "gemini") {
-          await syncComposerMainWorld(activeComposer, false);
-        }
-        await sleep(400);
-        const clicked = await clickSend(
-          site,
-          activeComposer,
-          attachments.length > 0 && deliveryMode !== "inline_fallback",
-          attachments.map((a) => a.name)
-        );
-        if (msg.transferId) clearStagedTransfer(msg.transferId);
-        if (!clicked) {
-          const postGate = detectHumanGate(site);
-          if (postGate) {
-            sendResponse({ ok: false, waiting_human: postGate, error: postGate, site, url: location.href });
+          const gate = detectHumanGate(site);
+          if (gate) {
+            sendResponse({ ok: false, waiting_human: gate, site, url: location.href });
             return;
           }
-          sendResponse({ ok: false, error: `Could not trigger Send button on ${site}`, site });
+          const composer = findComposer(site);
+          if (!composer) {
+            sendResponse({ ok: false, error: `Chat composer not found on ${site} (${location.href})`, site });
+            return;
+          }
+          const gen = isGenerating(site);
+          if (gen.active) {
+            sendResponse({ ok: false, busy: true, error: "Tab is currently generating another reply.", site });
+            return;
+          }
+
+          const baseline = snapshotBaseline(site);
+          const attachments = msg.attachments || [];
+          const mode = msg.mode || "auto";
+          let finalPrompt = msg.prompt || "";
+          let deliveryMode = attachments.length ? "attach" : "prompt_only";
+
+          if (attachments.length) {
+            const attRes = await tryAttachFiles(site, attachments);
+            const totalInlineChars = attachments.reduce(
+              (acc, a) => acc + (typeof a.textContent === "string" ? a.textContent.length : 0),
+              0
+            );
+            const MAX_AUTO_INLINE_FALLBACK_CHARS = 12000;
+            if (attRes.ok) {
+              deliveryMode = `attach:${attRes.method}`;
+            } else if (
+              mode === "auto" &&
+              attachments.every((a) => typeof a.textContent === "string") &&
+              totalInlineChars <= MAX_AUTO_INLINE_FALLBACK_CHARS
+            ) {
+              finalPrompt = inlineBundlePrompt(finalPrompt, attachments);
+              deliveryMode = "inline_fallback";
+            } else {
+              const sizeHint =
+                mode === "auto" && totalInlineChars > MAX_AUTO_INLINE_FALLBACK_CHARS
+                  ? ` Refusing silent inline_fallback because text payload is ${totalInlineChars} chars (> ${MAX_AUTO_INLINE_FALLBACK_CHARS}) which would flood/stall the chat box.`
+                  : "";
+              sendResponse({
+                ok: false,
+                error: `Failed to attach files in ${site} composer (mode=${mode}).${attRes.debug || ""}${sizeHint}`,
+                site,
+              });
+              return;
+            }
+          }
+
+          const activeComposer = findComposer(site) || composer;
+          setComposerText(site, activeComposer, finalPrompt);
+          if (site === "gemini") {
+            await syncComposerMainWorld(activeComposer, false, false, false);
+            await flushGeminiRafPump();
+          }
+          await sleep(400);
+          const clicked = await clickSend(
+            site,
+            activeComposer,
+            attachments.length > 0 && deliveryMode !== "inline_fallback",
+            attachments.map((a) => a.name)
+          );
+          if (msg.transferId) clearStagedTransfer(msg.transferId);
+          if (!clicked) {
+            const postGate = detectHumanGate(site);
+            if (postGate) {
+              sendResponse({ ok: false, waiting_human: postGate, error: postGate, site, url: location.href });
+              return;
+            }
+            sendResponse({ ok: false, error: `Could not trigger Send button on ${site}${lastSendDiag}`, site });
+            return;
+          }
+          // Brief wait to verify submission took effect
+          if (site === "gemini") {
+            await flushGeminiRafPump();
+          }
+          await sleep(800);
+          sendResponse({
+            ok: true,
+            site,
+            url: location.href,
+            baseline,
+            deliveryMode,
+          });
           return;
+        } finally {
+          if (site === "gemini") {
+            scheduleStopGeminiRafPump(3000);
+          }
         }
-        // Brief wait to verify submission took effect
-        await sleep(800);
-        sendResponse({
-          ok: true,
-          site,
-          url: location.href,
-          baseline,
-          deliveryMode,
-        });
-        return;
       }
 
       if (action === "poll_turn") {

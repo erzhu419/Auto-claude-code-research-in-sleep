@@ -5,7 +5,7 @@
 > 本仓库基于上游 [ARIS (`Auto-claude-code-research-in-sleep`)](https://github.com/wanshuiyin/Auto-claude-code-research-in-sleep) Fork 扩展而来：
 > - 原版 `README.md` / `README_CN.md` 介绍的是上游通用 ARIS（Claude Code / Codex / Cursor 等多平台方法论与原版技能集）。
 > - **本文档 (`RELAY_KIT_GUIDE_CN.md`) 专门介绍我们为 Antigravity（Windows + WSL2）深度定制的独立套件（Relay Kit）**：包含 **Chrome 网页自动中继扩展 (`web-md-relay`)**、**WSL Codex 桥接与多账号池路由**、**5 分钟子 Agent 防卡死看门狗**，以及 **3 个开箱即用的接力 Skill**（`gpt-web-review`、`research-relay-workflow`、`paper-writing-relay`）。
-> - **如果你想直接复现我们这套 Antigravity + ChatGPT Web `6 Pro` + Gemini Web `Neon` + 本地 Codex 协同流程，只看这一篇文档即可，无需去翻原版 ARIS 的长文档。**
+> - **如果你想直接复现我们这套 Antigravity + ChatGPT Web `6.2 Astra Pro` + Gemini Web `Neon` + 本地 Codex 协同流程，只看这一篇文档即可，无需去翻原版 ARIS 的长文档。**
 
 ---
 
@@ -18,7 +18,7 @@ flowchart LR
     AG["Antigravity 主脑\n(Gemini Neon + Carbon /swarm)"]
     RELAY["web-md-relay\n(WSL 守护进程 + MCP)"]
     EXT["Chrome 扩展\n(本地 WebSocket 自动操作)"]
-    GPT["ChatGPT 网页版\n(6 Pro Max 深度诊断/Kill-Argument)"]
+    GPT["ChatGPT 网页版\n(6.2 Astra Pro Max 深度诊断/Kill-Argument)"]
     GEM["Gemini 网页版\n(Neon Max 论文审稿/PDF逐页视觉扫描)"]
     CODEX["Codex CLI MCP 桥接\n(单账号或 ~/.codex-accounts 多账号路由)"]
     WD["5分钟 Watchdog\n(防子Agent静默卡死)"]
@@ -164,11 +164,11 @@ C:\Users\<你的Windows用户名>\.gemini\config\mcp_config.json
 你不需要记住任何底层命令，直接在 Antigravity 对话中用自然语言触发即可：
 
 ### 场景 1：轻量单次网页审稿（`gpt-web-review`）
-适合把一份方案、论文草稿、代码设计文档发给 ChatGPT Web `6 Pro` 或 Gemini Web `Neon` 做一次深度审稿，自动传附件、等长思考、把完整回复保存成 Markdown 并读回来给你总结。
+适合把一份方案、论文草稿、代码设计文档发给 ChatGPT Web `6.2 Astra Pro` 或 Gemini Web `Neon` 做一次深度审稿，自动传附件、等长思考、把完整回复保存成 Markdown 并读回来给你总结。
 
 **直接复制使用示例：**
-- 发给 ChatGPT `6 Pro`：
-  > 用 `gpt-web-review` 把 `docs/proposal.md` 发给 ChatGPT Web 6 Pro 审一下，重点帮我挑理论漏洞和实验设计缺陷。
+- 发给 ChatGPT `6.2 Astra Pro`：
+  > 用 `gpt-web-review` 把 `docs/proposal.md` 发给 ChatGPT Web 6.2 Astra Pro 审一下，重点帮我挑理论漏洞和实验设计缺陷。
 - 发给 Gemini `Neon`：
   > 用 `gpt-web-review` 把 `paper/main.pdf` 发给 Gemini Web Neon 做一次审稿和排版视觉检查。
 
@@ -176,7 +176,7 @@ C:\Users\<你的Windows用户名>\.gemini\config\mcp_config.json
 
 ### 场景 2：代码与实验自适应多模型闭环（`research-relay-workflow`）
 适合中大型科研代码开发、算法迭代、多轮 Bug 修复与实验验证。
-- **分工架构**：Antigravity **Gemini Neon** 掌握全局路线图 `workflow/ROADMAP.md` → 按需拉起 **Gemini Carbon `/swarm`** 并行实现 → 本地 **Codex** 负责代码/日志真值核验与局部精准手术修复 → 里程碑节点自动推送并发送给 **ChatGPT Web `6 Pro` Max** 做深度架构/理论诊断 → **5 分钟 Watchdog** 防子 Agent 卡死。
+- **分工架构**：Antigravity **Gemini Neon** 掌握全局路线图 `workflow/ROADMAP.md` → 按需拉起 **Gemini Carbon `/swarm`** 并行实现 → 本地 **Codex** 负责代码/日志真值核验与局部精准手术修复 → 里程碑节点自动推送并发送给 **ChatGPT Web `6.2 Astra Pro` Max** 做深度架构/理论诊断 → **5 分钟 Watchdog** 防子 Agent 卡死。
 
 **直接复制使用示例：**
 - 新建或接手科研代码项目：
@@ -191,7 +191,7 @@ C:\Users\<你的Windows用户名>\.gemini\config\mcp_config.json
 - **Gemini Neon**：唯一执笔与全局统筹（保持全篇逻辑连贯、“不拧巴/牵一发动全身”）。
 - **Gemini Web `Neon` Max**：模拟顶刊三审稿人、对标 5–10 篇领域标杆范文分布、**去 AI 味/代码痕放大镜**、以及**编译后 PDF 逐页视觉扫描**。
 - **Codex 本地（强制只读 `read-only`）**：严禁改文笔，专门做零上下文数值真值核验、DBLP/CrossRef/arXiv **三层引用真实性检查**、可复现性检查。
-- **ChatGPT Web `6 Pro` Max（可选）**：顶刊/顶会冲刺前做一次敌对式 **Kill-Argument** 压力测试。
+- **ChatGPT Web `6.2 Astra Pro` Max（可选）**：顶刊/顶会冲刺前做一次敌对式 **Kill-Argument** 压力测试。
 
 **直接复制使用示例（4 类场景）：**
 1. **实验刚跑完，从零写顶刊/顶会论文（如 OR / JMLR / NeurIPS / ICLR / IEEE Trans）**：
@@ -247,7 +247,7 @@ C:\Users\<你的Windows用户名>\.gemini\config\mcp_config.json
   ```bash
   python3 ~/.aris/relay-dir/loop_controller.py check-pre-experiment "<项目WSL路径>" --experiment-tier confirmation
   ```
-- **三段式防循环 P0 熔断升级（Carbon ≤2 → Neon Harness `Codex gpt-6.2-astra @ ultra` ≤2 → `6 Pro` 架构会诊/人工暂停）**：代码闭环中若同一个 P0、同类 Bug 或打地鼠循环 P0 经 **Carbon 2 次修复仍未清零**，`loop_controller.py` 自动切到 `codex_astra_ultra` 阶段——停止让 Carbon 死磕，由 **Neon 出完整根因方案与边界契约 harness `Codex gpt-6.2-astra (ultra, workspace-write)`** 精准干活；若连 **Astra 连续 2 轮也未能清零**，自动触发 `architectural_escalation` + `strategic_fork` 熔断暂停，停止盲目硬改，转交 `ChatGPT Web 6 Pro` 做架构会诊或等待用户拍板。
+- **三段式防循环 P0 熔断升级（Carbon ≤2 → Neon Harness `Codex gpt-6.2-astra @ ultra` ≤2 → `6.2 Astra Pro` 架构会诊/人工暂停）**：代码闭环中若同一个 P0、同类 Bug 或打地鼠循环 P0 经 **Carbon 2 次修复仍未清零**，`loop_controller.py` 自动切到 `codex_astra_ultra` 阶段——停止让 Carbon 死磕，由 **Neon 出完整根因方案与边界契约 harness `Codex gpt-6.2-astra (ultra, workspace-write)`** 精准干活；若连 **Astra 连续 2 轮也未能清零**，自动触发 `architectural_escalation` + `strategic_fork` 熔断暂停，停止盲目硬改，转交 `ChatGPT Web 6.2 Astra Pro` 做架构会诊或等待用户拍板。
 - **本地代码效率退化自动支线（基础测试/操作 `≥ 20 分钟` 自动插入 `cProfile` → 分析 → 等价优化 → 回归原循环）**：严格仅统计**本地代码基础测试/基本操作耗时**（不含 AI 改代码、Codex 或网页端审稿等待时间，也不含计划内的多小时全量确认实验）。一旦单次基础测试耗时达到 `1200s`（20 分钟，可通过 `--perf-detour-threshold-seconds` 调整，10 分钟且较基线膨胀 `≥ 3×` 时提前预警），`loop_controller.py` 自动触发 `perf_detour_required` 支线并给出 `cProfile` + `loop_controller.py profile-summary` 热点汇总命令；Neon 在严格保证数学/测试等价性（严禁删测试、降精度、偷工减料）前提下完成剖析、优化与提速复测，随后自动回到原研发循环继续推进（连续 2 次支线仍超阈值则升级为算法/向量化/`scheduler` 集群迁移或人工记录 `--perf-irreducible-reason`，防死循环）。
 
 ### 7.3 可选：论文概念图 API 配置（仅 `paper-writing-relay` 渠道 C 需要）
@@ -270,7 +270,7 @@ chmod 600 ~/.aris/image_api.env
 | :--- | :--- |
 | **Chrome 扩展图标是灰色或红色 `ERR`** | 1. 确认 WSL 正在运行且守护进程已启动：在 WSL 执行 `python3 ~/.aris/relay-dir/relay_cli.py status`；<br>2. 如果提示 Token 不匹配，重新跑一遍 `relay-kit/install_windows.ps1` 并在 `chrome://extensions` 点击扩展的「重新加载」图标。 |
 | **网页提示 `waiting_human`** | 目标网页弹出了登录过期、Cloudflare 人机验证或临时弹窗。去 Chrome 里手动点完/登录好，回到 Antigravity 让它继续即可，不会丢任务上下文。 |
-| **GPT-6 Pro / Gemini 深度思考很久** | 套件默认全链路超时已调优为 **40 分钟（2400 秒）**，且使用后台 `relay_cli.py poll --wait` 零轮次等待，期间不会消耗主 Agent 对话轮次。 |
+| **GPT-6.2 Astra Pro / Gemini 深度思考很久** | 套件默认全链路超时已调优为 **40 分钟（2400 秒）**，且使用后台 `relay_cli.py poll --wait` 零轮次等待，期间不会消耗主 Agent 对话轮次。 |
 | **Antigravity 里看不到 `web-md-relay` 或 `codex` 工具** | 1. 检查 `%USERPROFILE%\.gemini\config\mcp_config.json` JSON 语法是否正确、WSL 发行版名（`wsl -l -v`）与路径是否匹配；<br>2. 确认修改后已**完全重启 Antigravity**；<br>3. 新开一个对话（历史老对话不会热加载新加的 MCP 工具，但 Skill 仍可通过 WSL CLI 兜底运行）。 |
 | **如何升级套件？** | 若通过 GitHub 克隆：在 WSL 仓库目录执行 `git pull`，然后在 Windows PowerShell 重新运行一次 `relay-kit/install_windows.ps1`（注意：不会覆盖你自己的 Token 和 Codex 账号！），最后在 Chrome 扩展页点一下刷新图标即可。 |
 
