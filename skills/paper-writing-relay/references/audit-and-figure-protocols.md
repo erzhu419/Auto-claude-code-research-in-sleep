@@ -30,7 +30,7 @@ wsl -- bash -lc 'python3 "$HOME/.aris/relay-dir/relay_cli.py" poll <job_id> --wa
 >    ```
 
 ### Mode A1 — Simulated Top-Venue 3-Referee Panel (`tier_s` / `tier_a`)
-> **⛔ Mandatory Zero-P0 Precondition (不许带着 P0 跑三审)**: NEVER invoke Mode A1 while ANY P0 remains open (`P0 > 0`, open P0 ledger items, unfixed Track B numeric/citation P0s, or unresolved `<!-- DATA_NEEDED -->` / `% [VERIFY]` slots). First resolve ALL P0s to `P0 = 0` and confirm `loop_controller.py check-three-referee "<wsl_project_root>" --loop-type paper` exits `0`.
+> **Fix-All-P0-First Precondition (先改好所有已知 P0 再送三审)**: Before sending to Mode A1, actively fix and verify ALL self-discovered, local-check, and Track B P0s (`P0 = 0`, zero unresolved `<!-- DATA_NEEDED -->` / `% [VERIFY]` slots — Neon direct for prose/LaTeX; **Carbon `/swarm` ×2 → Neon Harness + Codex `gpt-6.2-astra @ ultra`** for code/experiment/script P0s). Confirm `loop_controller.py check-three-referee "<wsl_project_root>" --loop-type paper` exits `0`, then immediately send.
 
 Prompt structure (upload **text-only `.tex` or `.md` without images**; NEVER include "we already fixed X" coaching):
 - Target venue & tier (e.g., *Operations Research*, *JMLR*, *NeurIPS*, *TR-C*).
@@ -83,7 +83,7 @@ First run a fast deterministic BibTeX hygiene script (extract all cited keys vs 
 - **Rule**: `FIX` metadata edits may be applied directly by Neon; `REPLACE` / `REMOVE` affecting scientific claims require explicit verification/user approval if non-trivial.
 
 ### Mode B3 — Hostile Kill-Argument & Deep Theory Gate (Optional `ChatGPT Web 6 Pro Max`, `tier_s` only)
-> **⛔ Mandatory Zero-P0 Precondition (不许带着 P0 跑三审)**: Run ONLY after all known P0 defects are fixed and verified (`P0 = 0`, `loop_controller.py check-three-referee "<wsl_project_root>" --loop-type paper` exits `0`).
+> **Fix-All-P0-First Precondition (先改好所有已知 P0 再送三审)**: Actively fix & verify all known P0 defects first (Neon direct for prose/LaTeX; **Carbon `/swarm` ×2 → Codex `gpt-6.2-astra @ ultra`** for code/script P0s) until `P0 = 0` (`loop_controller.py check-three-referee "<wsl_project_root>" --loop-type paper` exits `0`), then immediately run Mode B3.
 
 Run once on a stable near-final `tier_s` draft (push scoped branch commit first if code/repro is linked):
 - **Prompt**: Do NOT ask for a balanced review. Ask `6 Pro` to write the **single strongest 200-word rejection paragraph** a senior Area Chair / OR Referee #2 would write to kill this paper (focusing on tautologies, circular assumptions, unproved steps, killer baselines, or headline-vs-evidence gaps), plus list concrete load-bearing theoretical/methodological defects.

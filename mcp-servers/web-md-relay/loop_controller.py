@@ -833,7 +833,7 @@ def build_round_prompt_injection(
             "## 3. PI Triage Constitution (For Antigravity Neon)",
             "- **MUST FIX** all verified `P0` code bugs, data/eval leaks, cheating/shortcuts, numerical mismatches, and premature closures.",
             "- **PI FINAL AUTHORITY**: Antigravity (Gemini) owns breakthrough direction and final triage decisions; GPT's overly conservative scope-shrink suggestions may be overruled with written rationale in `04_triage_decision.md`.",
-            "- **Zero-P0 Hard Gate (NEVER Escalate with Open P0)**: NEVER escalate to Tier-2 ChatGPT Web Pro / 3-Referee Panel (三审) while any local or Codex `P0` remains unresolved (`P0 > 0`) — resolve and verify ALL P0s to `P0 = 0` first (only exception: Stage-2 `architectural_escalation` after Carbon + 2x Astra cap).",
+            "- **Fix All P0s First Before 3-Referee / Tier-2 Review (先解决所有 P0 再送三审)**: Whenever any local/self-discovered/Codex `P0` is open (`P0 > 0`), do NOT send to Tier-2 `6 Pro` / 3-Referee Panel yet — actively fix all P0s first (**Carbon `/swarm` up to 2 attempts → if still unresolved after 2 Carbon tries, escalate via Neon Harness to Codex `gpt-6.2-astra @ ultra`**), re-verify to `P0 = 0`, and then immediately send to Tier-2 / 3-Referee (only exception: Stage-2 `architectural_escalation` after Carbon + 2x Astra cap).",
             "",
             "## 4. Pre-Live-Experiment & Post-Build Mandatory Audit Gate (Hard Anti-Bypass Rule)",
             "- **Plan Review != Code Review**: A prior blueprint/plan review NEVER waives post-build code audit once implementation is written.",
@@ -860,10 +860,12 @@ def build_round_prompt_injection(
         last_round_p0_paper = int(prev_rounds_paper[-1].get("p0_count") or 0) if prev_rounds_paper else 0
         if open_p0s_paper or last_round_p0_paper > 0:
             lines.extend([
-                "## 0.5 ⛔ ZERO-P0 GATE ACTIVE: 3-REFEREE PANEL (三审) & KILL-ARGUMENT BLOCKED",
+                "## 0.5 FIX ALL OPEN P0s FIRST BEFORE 3-REFEREE PANEL (先解决所有已知 P0 再送三审)",
                 f"- **Unresolved P0s detected**: `open_p0_ledger={len(open_p0s_paper)}`, `last_round_p0={last_round_p0_paper}`.",
-                "- **HARD BAN (不许带着 P0 跑三审)**: Do **NOT** invoke Mode A1 (Simulated Top-Venue 3-Referee Panel / 三审) or Mode B3 (Kill-Argument) until ALL P0 defects below are fixed, verified, and cleared (`P0 = 0`).",
-                "- Run `loop_controller.py check-three-referee <project_root> --loop-type paper` and proceed to 3-referee review ONLY on exit `0` (`allowed: true`).",
+                "- **Fix-First Workflow (不带着 P0 送三审)**: Do NOT send to Mode A1 (Simulated Top-Venue 3-Referee Panel / 三审) or Mode B3 (Kill-Argument) yet, and do NOT pause — immediately resolve ALL known P0s first:",
+                "  - **Prose / LaTeX / citation / cohesion P0s**: Neon fixes directly & verifies;",
+                "  - **Code / experiment / plotting / repro-script P0s**: fix via **Carbon `/swarm` (up to 2 attempts)**; if still unresolved after 2 Carbon attempts, immediately escalate via **Neon Harness -> Codex `gpt-6.2-astra @ ultra`** (never let Codex edit manuscript prose).",
+                "- Once all P0s are fixed and verified (`P0 = 0`, `loop_controller.py check-three-referee <project_root> --loop-type paper` exits `0`), **immediately launch 3-Referee Panel (三审)**.",
                 "",
             ])
         lines.extend([
@@ -900,7 +902,7 @@ def build_round_prompt_injection(
             "- **Distribution Support Rule**: Innovate freely *within* the anchor distribution; anything NONE of the anchors do (e.g., `.py` filenames, internal version/hash dumps, defensive audit disclaimers) is **OOD-forbidden**; anything most anchors include that we lack must be flagged explicitly as a structural gap (`<!-- DATA_NEEDED -->`)."
         )
         lines.append(
-            "- **Zero-P0 Before 3-Referee Panel (硬红线：不许带着 P0 跑三审)**: NEVER launch Mode A1 (3-Referee Panel / 三审) or Mode B3 (Kill-Argument) while ANY P0 defect, unverified numeric/citation P0, or unresolved `<!-- DATA_NEEDED -->` / `% [VERIFY]` slot remains open. Resolve ALL P0s to `P0 = 0` first and confirm via `loop_controller.py check-three-referee <project_root> --loop-type paper` (exit `0`)."
+            "- **Fix All P0s Before 3-Referee Panel (先改好所有已知 P0 再送三审)**: Always fix and verify ALL self-discovered, local-check, and Track B P0 defects (`P0 = 0`, zero unresolved `<!-- DATA_NEEDED -->` / `% [VERIFY]` slots) BEFORE sending to Mode A1 (3-Referee Panel / 三审) or Mode B3 (Kill-Argument). For code/experiment/script P0s, follow the same escalation ladder (**Carbon `/swarm` ×2 → Codex `gpt-6.2-astra @ ultra`** via Neon Harness); for prose/LaTeX P0s, Neon fixes directly. Confirm `loop_controller.py check-three-referee <project_root> --loop-type paper` exits `0`, then immediately launch 3-referee review."
         )
         lines.append(
             "- **3-Tier Media & Bandwidth Hygiene**: Routine web review rounds MUST upload **text-only `.tex` or source `.md` (NO images/heavy PDFs)**; bulk local image/figure audits (`> 3–5` images) MUST run in a short-lived isolated subagent on 96–110 DPI JPEGs returning plain text only (never keep raw PNGs in long-running main context); compiled PDF page-by-page visual scans run ONLY 1–2 times (core freeze & final pre-submission) using a 150 DPI compressed review PDF."
@@ -3595,6 +3597,19 @@ def evaluate_three_referee_gate(
         )
 
     allowed = len(reasons) == 0
+    p0_esc = evaluate_p0_escalation(st) if isinstance(st, dict) and lt == "code" else None
+    esc_stage = (p0_esc or {}).get("stage", "normal")
+    if allowed:
+        recommended_fixer = None
+    elif lt == "code":
+        recommended_fixer = (
+            "architectural_escalation"
+            if esc_stage == "architectural_escalation"
+            else ("codex_astra_ultra" if esc_stage == "codex_astra_ultra" else "carbon_swarm_then_astra_after_2")
+        )
+    else:
+        recommended_fixer = "neon_prose_direct_or_carbon_x2_then_astra_for_scripts"
+
     return {
         "ok": allowed,
         "allowed": allowed,
@@ -3605,11 +3620,18 @@ def evaluate_three_referee_gate(
         "latest_round_p0": latest_round_p0,
         "active_audit_p0_files": active_audit_p0_files,
         "manuscript_p0_placeholders": manuscript_placeholders,
+        "p0_escalation_stage": esc_stage,
+        "recommended_fixer": recommended_fixer,
         "reasons": reasons,
         "next_action": (
-            f"CLEAR: P0=0 verified for {lt} loop; cleared to launch 3-referee / Tier-2 review."
+            f"CLEAR: all P0s resolved (P0=0) for {lt} loop; proceed immediately to launch 3-referee / Tier-2 review."
             if allowed
-            else "BLOCKED (不许带着 P0 跑三审): resolve and verify ALL P0 defects to P0=0 first, then re-run `loop_controller.py check-three-referee`."
+            else (
+                "FIX_P0_FIRST (先改好所有已知 P0 再送三审): resolve all open P0s first "
+                "(prose/LaTeX -> Neon direct; code/experiment/script P0s -> Carbon /swarm up to 2 attempts, "
+                "then escalate via Neon Harness to Codex gpt-6.2-astra @ ultra if still unresolved), "
+                "re-verify to P0=0 (`check-three-referee` exit 0), then immediately launch 3-referee review."
+            )
         ),
     }
 

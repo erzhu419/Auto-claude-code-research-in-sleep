@@ -4362,7 +4362,10 @@ def test_zero_p0_three_referee_gate_blocks_until_all_p0_resolved(tmp_path: Path)
     assert loop_controller.main(["next-round", str(proj), "--loop-type", "paper", "--slug", "r2_fix_p0"]) == 0
     b2 = next((proj / "workflow" / "04_revise").glob("batch_002_*"))
     inj_text = (b2 / "00_round_prompt_injection.md").read_text(encoding="utf-8")
-    assert "ZERO-P0 GATE ACTIVE: 3-REFEREE PANEL (三审) & KILL-ARGUMENT BLOCKED" in inj_text
+    assert "FIX ALL OPEN P0s FIRST BEFORE 3-REFEREE PANEL" in inj_text
+    assert "gpt-6.2-astra" in inj_text
+    assert g1["recommended_fixer"] == "neon_prose_direct_or_carbon_x2_then_astra_for_scripts"
+    assert "FIX_P0_FIRST" in g1["next_action"]
 
     # 2. Resolve P0-1 -> P0=0 (P1-1 remains open in ledger), BUT add unresolved % [VERIFY] in main.tex -> STILL blocks!
     assert (
