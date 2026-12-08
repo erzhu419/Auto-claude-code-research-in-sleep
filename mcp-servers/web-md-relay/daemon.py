@@ -1073,6 +1073,9 @@ class RelayHub:
         self._job_tasks: dict[str, asyncio.Task[None]] = {}
         self._job_clients: dict[str, str] = {}
         self._staged_attachments: dict[str, dict[str, Any]] = {}
+        self._profile_models: dict[tuple[str, str], set[str]] = {}
+        self._profile_missing_models: dict[tuple[str, str], set[str]] = {}
+        self._seed_profile_models_from_bindings()
 
     def stage_attachment(self, path: Path, mime_type: str, size_bytes: int) -> str:
         now = time.time()
@@ -1179,17 +1182,81 @@ class RelayHub:
             self._save_profile_cooldowns()
         return removed
 
+    @staticmethod
+    def _norm_model_key(label: str | None) -> str:
+        s = str(label or "").strip().lower()
+        s = re.sub(r"^(?:chatgpt|gpt|gemini)[\s-]+", "", s)
+        return re.sub(r"\s+", " ", s).strip()
+
+    def _seed_profile_models_from_bindings(self) -> None:
+        for b in (self.bindings or {}).values():
+            if not isinstance(b, dict):
+                continue
+            cid = str(b.get("client_id") or "").strip()
+            site = str(b.get("site") or "").strip().lower()
+            ml = self._norm_model_key(b.get("model_label"))
+            if cid and site and ml:
+                self._profile_models.setdefault((cid, site), set()).add(ml)
+
+    def _record_profile_model(
+        self,
+        client_id: str | None,
+        site: str | None,
+        *,
+        actual_model: str | None = None,
+        requested_model: str | None = None,
+        model_matches: bool | None = None,
+    ) -> None:
+        cid = str(client_id or "").strip()
+        s = str(site or "").strip().lower()
+        if not cid or not s:
+            return
+        key = (cid, s)
+        act_k = self._norm_model_key(actual_model)
+        req_k = self._norm_model_key(requested_model)
+        if act_k:
+            self._profile_models.setdefault(key, set()).add(act_k)
+            if key in self._profile_missing_models:
+                self._profile_missing_models[key].discard(act_k)
+        if req_k and model_matches is True:
+            self._profile_models.setdefault(key, set()).add(req_k)
+            if key in self._profile_missing_models:
+                self._profile_missing_models[key].discard(req_k)
+        elif req_k and model_matches is False:
+            self._profile_missing_models.setdefault(key, set()).add(req_k)
+            if key in self._profile_models:
+                self._profile_models[key].discard(req_k)
+
+    def _profile_model_affinity(self, client_id: str, site: str | None, preferred_model: str | None) -> int:
+        """Return 2 if profile is known to support preferred_model, 1 if unknown, 0 if known missing."""
+        req_k = self._norm_model_key(preferred_model)
+        s = str(site or "").strip().lower()
+        if not req_k or not s:
+            return 1
+        key = (client_id, s)
+        known = self._profile_models.get(key) or set()
+        if req_k in known:
+            return 2
+        missing = self._profile_missing_models.get(key) or set()
+        if req_k in missing:
+            return 0
+        return 1
+
     def find_alternate_profiles(
         self,
         site: str | None,
         *,
         exclude_client_ids: list[str] | set[str] | None = None,
         only_healthy: bool = True,
+        preferred_model: str | None = None,
     ) -> list[str]:
         if not site:
             return []
+        eff_pref = preferred_model
+        if eff_pref is None:
+            eff_pref, _ = default_model_and_effort_for_site(site)
         excl = set(exclude_client_ids or [])
-        cands: list[tuple[int, int, float, str]] = []
+        cands: list[tuple[int, int, int, float, str]] = []
         for c in self._active_clients():
             if c.client_id in excl:
                 continue
@@ -1199,9 +1266,10 @@ class RelayHub:
             cooled = self.get_profile_cooldown(c.client_id, site) is not None
             if only_healthy and cooled:
                 continue
-            cands.append((0 if cooled else 1, len(site_tabs), c.last_seen, c.client_id))
+            aff = self._profile_model_affinity(c.client_id, site, eff_pref)
+            cands.append((0 if cooled else 1, aff, len(site_tabs), c.last_seen, c.client_id))
         cands.sort(reverse=True)
-        return [cid for _, _, _, cid in cands]
+        return [cid for _, _, _, _, cid in cands]
 
     @property
     def ext_ws(self) -> WebSocketConnection | None:
@@ -1240,6 +1308,7 @@ class RelayHub:
         exclude_client_ids: list[str] | set[str] | None = None,
         prefer_non_cooled: bool = True,
         require_site_tab: bool = False,
+        preferred_model: str | None = None,
     ) -> ExtClient:
         active = self._active_clients()
         if not active:
@@ -1307,13 +1376,14 @@ class RelayHub:
                     if cid:
                         in_flight_by_client[cid] = in_flight_by_client.get(cid, 0) + 1
 
-            def _site_score(c: ExtClient) -> tuple[int, int, int, int, int, float]:
+            def _site_score(c: ExtClient) -> tuple[int, int, int, int, int, int, float]:
                 site_tabs = [t for t in c.tabs if t.get("site") == want_site]
                 has_site = 1 if site_tabs else 0
                 non_cooled = 1 if (not prefer_non_cooled or self.get_profile_cooldown(c.client_id, want_site) is None) else 0
+                model_aff = self._profile_model_affinity(c.client_id, want_site, preferred_model)
                 busy = in_flight_by_client.get(c.client_id, 0)
                 specific = sum(1 for t in site_tabs if is_specific_conversation_url(t.get("url")))
-                return (has_site, non_cooled, -busy, specific, len(site_tabs), c.last_seen)
+                return (has_site, non_cooled, model_aff, -busy, specific, len(site_tabs), c.last_seen)
 
             ranked = sorted(pool, key=_site_score, reverse=True)
             if _site_score(ranked[0])[0] > 0:
@@ -1526,6 +1596,11 @@ class RelayHub:
         if prev_threads:
             entry["previous_threads"] = prev_threads
         self.bindings[alias] = entry
+        self._record_profile_model(
+            entry.get("client_id"),
+            entry.get("site"),
+            actual_model=entry.get("model_label"),
+        )
         self._save_bindings()
         return entry
 
@@ -1566,6 +1641,7 @@ class RelayHub:
             exclude_client_ids=exclude_client_ids,
             prefer_non_cooled=True,
             require_site_tab=bool(exclude_client_ids),
+            preferred_model=req_model,
         )
         res = await self.rpc_extension(
             "open_new_thread",
@@ -1585,6 +1661,14 @@ class RelayHub:
         waiting_human = res.get("waiting_human")
         actual_model = res.get("model_label")
         model_matches = bool(res.get("model_matches", True))
+        if not waiting_human:
+            self._record_profile_model(
+                client.client_id,
+                site,
+                actual_model=actual_model,
+                requested_model=req_model,
+                model_matches=model_matches,
+            )
 
         # When client_id is not explicitly pinned and the first chosen Chrome profile does not have
         # the requested top-tier model (e.g. one ChatGPT account lacks '6.2 Astra Pro' while another has it),
@@ -1601,7 +1685,12 @@ class RelayHub:
             unused_tabs: list[tuple[ExtClient, int]] = []
             if res.get("tab_id") is not None:
                 unused_tabs.append((client, int(res["tab_id"])))
-            for alt_cid in self.find_alternate_profiles(site, exclude_client_ids=tried_cids, only_healthy=True):
+            for alt_cid in self.find_alternate_profiles(
+                site,
+                exclude_client_ids=tried_cids,
+                only_healthy=True,
+                preferred_model=req_model,
+            ):
                 alt_client = self.ext_clients.get(alt_cid)
                 if not alt_client or alt_client.ws.closed:
                     continue
@@ -1621,18 +1710,27 @@ class RelayHub:
                     )
                 except Exception:
                     continue
-                if alt_res.get("ok") and not alt_res.get("waiting_human") and bool(alt_res.get("model_matches", True)):
-                    for old_c, old_tid in unused_tabs:
-                        try:
-                            await self.rpc_extension("close_tab", {"tab_id": old_tid}, timeout=5.0, client=old_c)
-                        except Exception:
-                            pass
-                    client = alt_client
-                    res = alt_res
-                    waiting_human = res.get("waiting_human")
-                    actual_model = res.get("model_label")
-                    model_matches = True
-                    break
+                if alt_res.get("ok") and not alt_res.get("waiting_human"):
+                    alt_matches = bool(alt_res.get("model_matches", True))
+                    self._record_profile_model(
+                        alt_client.client_id,
+                        site,
+                        actual_model=alt_res.get("model_label"),
+                        requested_model=req_model,
+                        model_matches=alt_matches,
+                    )
+                    if alt_matches:
+                        for old_c, old_tid in unused_tabs:
+                            try:
+                                await self.rpc_extension("close_tab", {"tab_id": old_tid}, timeout=5.0, client=old_c)
+                            except Exception:
+                                pass
+                        client = alt_client
+                        res = alt_res
+                        waiting_human = res.get("waiting_human")
+                        actual_model = res.get("model_label")
+                        model_matches = True
+                        break
                 if alt_res.get("ok") and alt_res.get("tab_id") is not None:
                     try:
                         await self.rpc_extension("close_tab", {"tab_id": int(alt_res["tab_id"])}, timeout=5.0, client=alt_client)
@@ -1731,12 +1829,14 @@ class RelayHub:
                 exclude_client_ids=excl,
                 prefer_non_cooled=True,
                 require_site_tab=bool(switch_profile or excl),
+                preferred_model=exp_model,
             )
         else:
             client = self._pick_client(
                 target={"alias": alias, "site": target_site, "tab_id": old.get("tab_id") if old else None, "thread_url": old.get("thread_url") if old else None},
                 site=target_site,
                 client_id=old_cid,
+                preferred_model=exp_model,
             )
 
         res = await self.rpc_extension(
@@ -1757,6 +1857,86 @@ class RelayHub:
         waiting_human = res.get("waiting_human")
         actual_model = res.get("model_label")
         model_matches = bool(res.get("model_matches", True))
+        if not waiting_human:
+            self._record_profile_model(
+                client.client_id,
+                target_site or "chatgpt",
+                actual_model=actual_model,
+                requested_model=exp_model,
+                model_matches=model_matches,
+            )
+
+        # If rollover requested a top-tier model (e.g. '6.2 Astra Pro') absent on the old profile,
+        # automatically probe alternate healthy profiles on clean site home URL (never leaking private
+        # ChatGPT /g/g-p-... Project URLs across accounts) and close unused blank tabs.
+        if (
+            not client_id
+            and exp_model
+            and not waiting_human
+            and not model_matches
+            and not force_bind
+            and not open_url
+        ):
+            alt_site = target_site or "chatgpt"
+            alt_home_url = "https://gemini.google.com/app" if alt_site == "gemini" else "https://chatgpt.com/"
+            tried_cids = list(excl)
+            tried_cids.append(client.client_id)
+            unused_tabs: list[tuple[ExtClient, int]] = []
+            if res.get("tab_id") is not None:
+                unused_tabs.append((client, int(res["tab_id"])))
+            for alt_cid in self.find_alternate_profiles(
+                alt_site,
+                exclude_client_ids=tried_cids,
+                only_healthy=True,
+                preferred_model=exp_model,
+            ):
+                alt_client = self.ext_clients.get(alt_cid)
+                if not alt_client or alt_client.ws.closed:
+                    continue
+                tried_cids.append(alt_cid)
+                try:
+                    alt_res = await self.rpc_extension(
+                        "open_new_thread",
+                        {
+                            "url": alt_home_url,
+                            "site": alt_site,
+                            "expected_model": exp_model,
+                            "select_model": exp_model,
+                            "select_effort": eff,
+                        },
+                        timeout=45.0,
+                        client=alt_client,
+                    )
+                except Exception:
+                    continue
+                if alt_res.get("ok") and not alt_res.get("waiting_human"):
+                    alt_matches = bool(alt_res.get("model_matches", True))
+                    self._record_profile_model(
+                        alt_client.client_id,
+                        alt_site,
+                        actual_model=alt_res.get("model_label"),
+                        requested_model=exp_model,
+                        model_matches=alt_matches,
+                    )
+                    if alt_matches:
+                        for old_c, old_tid in unused_tabs:
+                            try:
+                                await self.rpc_extension("close_tab", {"tab_id": old_tid}, timeout=5.0, client=old_c)
+                            except Exception:
+                                pass
+                        client = alt_client
+                        res = alt_res
+                        target_url = alt_home_url
+                        waiting_human = res.get("waiting_human")
+                        actual_model = res.get("model_label")
+                        model_matches = True
+                        break
+                if alt_res.get("ok") and alt_res.get("tab_id") is not None:
+                    try:
+                        await self.rpc_extension("close_tab", {"tab_id": int(alt_res["tab_id"])}, timeout=5.0, client=alt_client)
+                    except Exception:
+                        pass
+
         should_rebind = (not waiting_human) and (model_matches or force_bind or not exp_model)
         switched = bool(old_cid and client.client_id != old_cid)
 
@@ -3140,6 +3320,69 @@ class RelayHub:
         if not res.get("ok"):
             return None
 
+        if not res.get("waiting_human"):
+            first_matches = bool(res.get("model_matches", True))
+            self._record_profile_model(
+                new_client.client_id,
+                eff_target_site,
+                actual_model=res.get("model_label"),
+                requested_model=exp_model,
+                model_matches=first_matches,
+            )
+            if exp_model and not first_matches:
+                tried = {new_client.client_id}
+                if old_client_id and not cross_site:
+                    tried.add(old_client_id)
+                unused = [(new_client, int(res["tab_id"]))] if res.get("tab_id") is not None else []
+                for alt_cid in self.find_alternate_profiles(
+                    eff_target_site,
+                    exclude_client_ids=tried,
+                    only_healthy=True,
+                    preferred_model=exp_model,
+                ):
+                    alt_c = self.ext_clients.get(alt_cid)
+                    if not alt_c or alt_c.ws.closed:
+                        continue
+                    tried.add(alt_cid)
+                    try:
+                        alt_res = await self.rpc_extension(
+                            "open_new_thread",
+                            {
+                                "url": target_url,
+                                "site": eff_target_site,
+                                "expected_model": exp_model,
+                                "select_model": exp_model,
+                                "select_effort": eff,
+                            },
+                            timeout=45.0,
+                            client=alt_c,
+                        )
+                    except Exception:
+                        continue
+                    if alt_res.get("ok") and not alt_res.get("waiting_human"):
+                        alt_ok = bool(alt_res.get("model_matches", True))
+                        self._record_profile_model(
+                            alt_c.client_id,
+                            eff_target_site,
+                            actual_model=alt_res.get("model_label"),
+                            requested_model=exp_model,
+                            model_matches=alt_ok,
+                        )
+                        if alt_ok:
+                            for oc, otid in unused:
+                                try:
+                                    await self.rpc_extension("close_tab", {"tab_id": otid}, timeout=5.0, client=oc)
+                                except Exception:
+                                    pass
+                            new_client = alt_c
+                            res = alt_res
+                            break
+                    if alt_res.get("ok") and alt_res.get("tab_id") is not None:
+                        try:
+                            await self.rpc_extension("close_tab", {"tab_id": int(alt_res["tab_id"])}, timeout=5.0, client=alt_c)
+                        except Exception:
+                            pass
+
         new_tab_id = res.get("tab_id")
         new_url = res.get("url") or target_url
         new_model = res.get("model_label") or exp_model
@@ -3496,6 +3739,11 @@ class RelayHub:
                     "last_seen_sec_ago": round(time.time() - c.last_seen, 1),
                     "chatgpt_cooldown": self.get_profile_cooldown(c.client_id, "chatgpt"),
                     "gemini_cooldown": self.get_profile_cooldown(c.client_id, "gemini"),
+                    "known_models": {
+                        s: sorted(self._profile_models.get((c.client_id, s)) or ())
+                        for s in ("chatgpt", "gemini")
+                        if self._profile_models.get((c.client_id, s))
+                    },
                 }
                 for c in active_clients
             ],

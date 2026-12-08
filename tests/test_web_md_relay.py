@@ -4817,6 +4817,168 @@ def test_gemini_hidden_tab_refusal_preserves_profile_health(
     asyncio.run(scenario())
 
 
+def test_rollover_auto_probes_astra_profile_and_caches_model_affinity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When only one Chrome profile has '6.2 Astra Pro', rollover auto-switches to it (without leaking
+    Account A's private Project URL) and subsequent new-thread calls route straight to it on try #1."""
+    monkeypatch.setattr(daemon, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(daemon, "JOBS_DIR", tmp_path / "state" / "jobs")
+    monkeypatch.setattr(daemon, "BINDINGS_FILE", tmp_path / "state" / "bindings.json")
+    monkeypatch.setattr(daemon, "PROFILE_COOLDOWNS_FILE", tmp_path / "state" / "profile_cooldowns.json")
+    monkeypatch.setattr(daemon, "PID_FILE", tmp_path / "state" / "daemon.pid")
+    daemon.ensure_state_dir()
+
+    token = "astra-rollover-token"
+    hub = daemon.RelayHub(token=token)
+    server = daemon.RelayServer(hub=hub, host="127.0.0.1", port=0)
+
+    old_proj_chat = "https://chatgpt.com/g/g-p-private123/c/old-6pro-thread"
+    hub._upsert_binding(
+        "legacy-proj-gpt",
+        site="chatgpt",
+        tab_id=10,
+        thread_url=old_proj_chat,
+        title="Legacy 6 Pro Thread",
+        model_label="6 Pro",
+        client_id="prof-6pro-only",
+    )
+
+    async def scenario() -> None:
+        await server.start()
+        r_old, w_old, st1 = await ws_connect("127.0.0.1", server.port, f"/ws?token={token}")
+        r_new, w_new, st2 = await ws_connect("127.0.0.1", server.port, f"/ws?token={token}")
+        assert st1 == 101 and st2 == 101
+
+        # Profile A has MORE ChatGPT tabs but only serves 6 Pro / 6.2 Extra High
+        await ws_send_masked_text(
+            w_old,
+            json.dumps({
+                "type": "hello",
+                "version": "1.3.20",
+                "profile_id": "prof-6pro-only",
+                "tabs": [
+                    {"tab_id": 10, "site": "chatgpt", "url": old_proj_chat, "title": "Legacy"},
+                    {"tab_id": 11, "site": "chatgpt", "url": "https://chatgpt.com/c/aaa", "title": "A"},
+                    {"tab_id": 12, "site": "chatgpt", "url": "https://chatgpt.com/c/bbb", "title": "B"},
+                ],
+            }),
+        )
+        assert (await ws_recv_server_text(r_old))["type"] == "hello_ack"
+
+        # Profile B has fewer tabs but HAS '6.2 Astra Pro'
+        await ws_send_masked_text(
+            w_new,
+            json.dumps({
+                "type": "hello",
+                "version": "1.3.20",
+                "profile_id": "prof-astra-member",
+                "tabs": [
+                    {"tab_id": 20, "site": "chatgpt", "url": "https://chatgpt.com/", "title": "ChatGPT"},
+                ],
+            }),
+        )
+        assert (await ws_recv_server_text(r_new))["type"] == "hello_ack"
+
+        old_opens = []
+        old_closes = []
+        new_urls = []
+
+        async def mock_old() -> None:
+            while True:
+                try:
+                    msg = await ws_recv_server_text(r_old)
+                except Exception:
+                    break
+                if msg.get("type") == "rpc" and msg.get("action") == "open_new_thread":
+                    old_opens.append(msg["params"]["url"])
+                    await ws_send_masked_text(
+                        w_old,
+                        json.dumps({
+                            "type": "rpc_result",
+                            "req_id": msg["req_id"],
+                            "ok": True,
+                            "tab_id": 199,
+                            "site": "chatgpt",
+                            "url": msg["params"]["url"],
+                            "title": "ChatGPT",
+                            "model_label": "6.2 极高",
+                            "expected_model": "6.2 Astra Pro",
+                            "model_matches": False,
+                            "composer_ready": True,
+                            "waiting_human": None,
+                        }),
+                    )
+                elif msg.get("type") == "rpc" and msg.get("action") == "close_tab":
+                    old_closes.append(int(msg["params"]["tab_id"]))
+                    await ws_send_masked_text(
+                        w_old,
+                        json.dumps({"type": "rpc_result", "req_id": msg["req_id"], "ok": True, "tab_id": 199}),
+                    )
+
+        async def mock_new() -> None:
+            next_tid = 290
+            while True:
+                try:
+                    msg = await ws_recv_server_text(r_new)
+                except Exception:
+                    break
+                if msg.get("type") == "rpc" and msg.get("action") == "open_new_thread":
+                    next_tid += 1
+                    new_urls.append(msg["params"]["url"])
+                    await ws_send_masked_text(
+                        w_new,
+                        json.dumps({
+                            "type": "rpc_result",
+                            "req_id": msg["req_id"],
+                            "ok": True,
+                            "tab_id": next_tid,
+                            "site": "chatgpt",
+                            "url": msg["params"]["url"],
+                            "title": "ChatGPT",
+                            "model_label": "6.2 Astra Pro",
+                            "expected_model": "6.2 Astra Pro",
+                            "model_matches": True,
+                            "composer_ready": True,
+                            "waiting_human": None,
+                        }),
+                    )
+
+        t1 = asyncio.create_task(mock_old())
+        t2 = asyncio.create_task(mock_new())
+
+        # 1. rollover WITHOUT --switch-profile auto-probes prof-astra-member on clean https://chatgpt.com/
+        #    (never leaking private /g/g-p-private123/project across accounts!) and closes tab 199 on prof-6pro-only
+        r = await hub.rollover_alias("legacy-proj-gpt", expected_model="6.2 Astra Pro")
+        assert r["rebound"] is True
+        assert r["switched_profile"] is True
+        assert r["client_id"] == "prof-astra-member"
+        assert r["actual_model"] == "6.2 Astra Pro"
+        assert old_closes == [199]
+        assert new_urls == ["https://chatgpt.com/"]
+
+        # 2. Next new-thread --site chatgpt goes STRAIGHT to prof-astra-member via cached model affinity
+        #    (zero additional open_new_thread calls on prof-6pro-only!)
+        before_old_opens = len(old_opens)
+        nt = await hub.create_and_bind_thread(site="chatgpt", alias="second-astra-gpt")
+        assert nt["bound"] is True
+        assert nt["client_id"] == "prof-astra-member"
+        assert nt["actual_model"] == "6.2 Astra Pro"
+        assert len(old_opens) == before_old_opens
+
+        # 3. Gemini -> ChatGPT alternate lookup also prioritizes prof-astra-member over prof-6pro-only!
+        gpt_alts = hub.find_alternate_profiles("chatgpt", only_healthy=True)
+        assert gpt_alts[0] == "prof-astra-member"
+
+        t1.cancel()
+        t2.cancel()
+        w_old.close()
+        w_new.close()
+        await server.stop()
+
+    asyncio.run(scenario())
+
+
 
 
 
