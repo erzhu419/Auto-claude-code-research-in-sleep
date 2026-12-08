@@ -4979,6 +4979,257 @@ def test_rollover_auto_probes_astra_profile_and_caches_model_affinity(
     asyncio.run(scenario())
 
 
+def test_same_account_inplace_upgrade_legacy_6pro_to_62_astra_pro(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify same-account zero-context-loss in-place upgrade on send for legacy '6 Pro' bindings,
+    caching negative results on 6-Pro-only profiles, and respecting non-Pro / explicit expected_model."""
+    monkeypatch.setattr(daemon, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(daemon, "JOBS_DIR", tmp_path / "state" / "jobs")
+    monkeypatch.setattr(daemon, "BINDINGS_FILE", tmp_path / "state" / "bindings.json")
+    monkeypatch.setattr(daemon, "PROFILE_COOLDOWNS_FILE", tmp_path / "state" / "profile_cooldowns.json")
+    monkeypatch.setattr(daemon, "PID_FILE", tmp_path / "state" / "daemon.pid")
+    daemon.ensure_state_dir()
+
+    token = "inplace-upgrade-token"
+    hub = daemon.RelayHub(token=token)
+    server = daemon.RelayServer(hub=hub, host="127.0.0.1", port=0)
+
+    url_member = "https://chatgpt.com/c/conv-member-legacy-6pro"
+    url_nonpro = "https://chatgpt.com/c/conv-member-nonpro"
+    url_other = "https://chatgpt.com/c/conv-other-6pro-only"
+
+    hub._upsert_binding(
+        "member-legacy-gpt",
+        site="chatgpt",
+        tab_id=101,
+        thread_url=url_member,
+        title="Member Legacy 6 Pro",
+        model_label="6 Pro",
+        client_id="prof-member",
+    )
+    hub._upsert_binding(
+        "member-nonpro-gpt",
+        site="chatgpt",
+        tab_id=102,
+        thread_url=url_nonpro,
+        title="Member 6.2 Extra High",
+        model_label="6.2 极高",
+        client_id="prof-member",
+    )
+    hub._upsert_binding(
+        "other-legacy-gpt",
+        site="chatgpt",
+        tab_id=201,
+        thread_url=url_other,
+        title="Other Account 6 Pro",
+        model_label="6 Pro",
+        client_id="prof-other",
+    )
+
+    async def scenario() -> None:
+        await server.start()
+        r_m, w_m, st1 = await ws_connect("127.0.0.1", server.port, f"/ws?token={token}")
+        r_o, w_o, st2 = await ws_connect("127.0.0.1", server.port, f"/ws?token={token}")
+        assert st1 == 101 and st2 == 101
+
+        await ws_send_masked_text(
+            w_m,
+            json.dumps({
+                "type": "hello",
+                "version": "1.3.20",
+                "profile_id": "prof-member",
+                "tabs": [
+                    {"tab_id": 101, "site": "chatgpt", "url": url_member, "title": "Member Legacy 6 Pro"},
+                    {"tab_id": 102, "site": "chatgpt", "url": url_nonpro, "title": "Member 6.2 Extra High"},
+                ],
+            }),
+        )
+        assert (await ws_recv_server_text(r_m))["type"] == "hello_ack"
+
+        await ws_send_masked_text(
+            w_o,
+            json.dumps({
+                "type": "hello",
+                "version": "1.3.20",
+                "profile_id": "prof-other",
+                "tabs": [
+                    {"tab_id": 201, "site": "chatgpt", "url": url_other, "title": "Other Account 6 Pro"},
+                ],
+            }),
+        )
+        assert (await ws_recv_server_text(r_o))["type"] == "hello_ack"
+
+        member_selects: list[dict] = []
+        other_selects: list[dict] = []
+
+        async def mock_member() -> None:
+            cur_models = {101: "6 Pro", 102: "6.2 极高"}
+            while True:
+                try:
+                    msg = await ws_recv_server_text(r_m)
+                except Exception:
+                    break
+                if msg.get("type") == "rpc" and msg.get("action") == "select_model":
+                    p = msg["params"]
+                    member_selects.append(p)
+                    tid = int(p.get("tab_id") or 101)
+                    before = cur_models.get(tid, "6 Pro")
+                    if p.get("model") == "6.2 Astra Pro":
+                        cur_models[tid] = "6.2 Astra Pro"
+                    await ws_send_masked_text(
+                        w_m,
+                        json.dumps({
+                            "type": "rpc_result",
+                            "req_id": msg["req_id"],
+                            "ok": True,
+                            "tab_id": tid,
+                            "result": {
+                                "ok": True,
+                                "site": "chatgpt",
+                                "beforeModel": before,
+                                "afterModel": cur_models[tid],
+                            },
+                        }),
+                    )
+                elif msg.get("type") == "run_job":
+                    tid = int(msg["target"].get("tab_id") or 101)
+                    await ws_send_masked_text(
+                        w_m,
+                        json.dumps({
+                            "type": "job_event",
+                            "job_id": msg["job_id"],
+                            "event": "completed",
+                            "markdown": "## Substantive Reply\n\nDetailed review preserved in-place.",
+                            "tab_id": tid,
+                            "site": "chatgpt",
+                            "thread_url": msg["target"].get("thread_url"),
+                            "model_label": cur_models.get(tid, "6.2 Astra Pro"),
+                            "thinking_sec": 300,
+                        }),
+                    )
+
+        async def mock_other() -> None:
+            while True:
+                try:
+                    msg = await ws_recv_server_text(r_o)
+                except Exception:
+                    break
+                if msg.get("type") == "rpc" and msg.get("action") == "select_model":
+                    other_selects.append(msg["params"])
+                    await ws_send_masked_text(
+                        w_o,
+                        json.dumps({
+                            "type": "rpc_result",
+                            "req_id": msg["req_id"],
+                            "ok": True,
+                            "tab_id": 201,
+                            "result": {
+                                "ok": True,
+                                "site": "chatgpt",
+                                "beforeModel": "6 Pro",
+                                "afterModel": "6 Pro",
+                            },
+                        }),
+                    )
+                elif msg.get("type") == "run_job":
+                    await ws_send_masked_text(
+                        w_o,
+                        json.dumps({
+                            "type": "job_event",
+                            "job_id": msg["job_id"],
+                            "event": "completed",
+                            "markdown": "## Reply on 6 Pro\n\nAccount lacks 6.2 Astra Pro.",
+                            "tab_id": 201,
+                            "site": "chatgpt",
+                            "thread_url": url_other,
+                            "model_label": "6 Pro",
+                            "thinking_sec": 300,
+                        }),
+                    )
+
+        tm = asyncio.create_task(mock_member())
+        to = asyncio.create_task(mock_other())
+
+        # Case 1: Legacy 6 Pro binding on member account upgrades in-place to 6.2 Astra Pro (same URL, 0 context loss!)
+        j1 = await hub.submit_job(
+            {"alias": "member-legacy-gpt", "prompt": "round 2", "output_md": str(tmp_path / "m1.md")},
+            kind="send",
+        )
+        d1 = await hub.wait_job(j1.job_id, wait_seconds=5)
+        assert d1.state == "done"
+        assert d1.in_place_model_upgraded is True
+        assert d1.expected_model == "6.2 Astra Pro"
+        assert d1.model_label == "6.2 Astra Pro"
+        assert d1.thread_url == url_member
+        assert hub.bindings["member-legacy-gpt"]["model_label"] == "6.2 Astra Pro"
+        assert hub.bindings["member-legacy-gpt"]["thread_url"] == url_member
+        assert len(member_selects) == 1
+
+        # Case 1b: Next send on the now-upgraded alias does NOT redundantly call select_model!
+        j1b = await hub.submit_job(
+            {"alias": "member-legacy-gpt", "prompt": "round 3", "output_md": str(tmp_path / "m1b.md")},
+            kind="send",
+        )
+        d1b = await hub.wait_job(j1b.job_id, wait_seconds=5)
+        assert d1b.state == "done"
+        assert d1b.in_place_model_upgraded is False
+        assert len(member_selects) == 1
+
+        # Case 2: Non-Pro binding ('6.2 极高') is NOT touched
+        j2 = await hub.submit_job(
+            {"alias": "member-nonpro-gpt", "prompt": "quick check", "output_md": str(tmp_path / "m2.md")},
+            kind="send",
+        )
+        d2 = await hub.wait_job(j2.job_id, wait_seconds=5)
+        assert d2.state == "done"
+        assert d2.in_place_model_upgraded is False
+        assert len(member_selects) == 1
+
+        # Case 3: 6-Pro-only account attempts once, sees 6 Pro, caches missing 6.2 Astra Pro, skips on next send!
+        j3a = await hub.submit_job(
+            {"alias": "other-legacy-gpt", "prompt": "turn 2", "output_md": str(tmp_path / "o1.md")},
+            kind="send",
+        )
+        d3a = await hub.wait_job(j3a.job_id, wait_seconds=5)
+        assert d3a.state == "done"
+        assert d3a.in_place_model_upgraded is False
+        assert d3a.model_label == "6 Pro"
+        assert len(other_selects) == 1
+
+        j3b = await hub.submit_job(
+            {"alias": "other-legacy-gpt", "prompt": "turn 3", "output_md": str(tmp_path / "o2.md")},
+            kind="send",
+        )
+        d3b = await hub.wait_job(j3b.job_id, wait_seconds=5)
+        assert d3b.state == "done"
+        assert len(other_selects) == 1  # cached negative affinity -> 0ms overhead!
+
+        # Case 4: Explicit expected_model="6 Pro" is strictly honored (never overridden)
+        hub.bindings["member-legacy-gpt"]["model_label"] = "6 Pro"
+        j4 = await hub.submit_job(
+            {
+                "alias": "member-legacy-gpt",
+                "prompt": "stay on 6 pro",
+                "expected_model": "6 Pro",
+                "output_md": str(tmp_path / "m4.md"),
+            },
+            kind="send",
+        )
+        d4 = await hub.wait_job(j4.job_id, wait_seconds=5)
+        assert d4.state == "done"
+        assert d4.in_place_model_upgraded is False
+        assert len(member_selects) == 1
+
+        tm.cancel()
+        to.cancel()
+        w_m.close()
+        w_o.close()
+        await server.stop()
+
+    asyncio.run(scenario())
+
+
 
 
 

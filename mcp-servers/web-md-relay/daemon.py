@@ -940,6 +940,7 @@ class RelayJob:
     backup_link_requested: bool = False
     repo_context: dict[str, Any] | None = None
     repo_context_injected: bool = False
+    in_place_model_upgraded: bool = False
     delivery_mode: str | None = None
     phase_detail: str = ""
     waiting_reason: str | None = None
@@ -957,6 +958,7 @@ class RelayJob:
     _payload_attachments: list[dict[str, Any]] = field(default_factory=list, repr=False, compare=False)
     _payload_bytes: int = field(default=0, repr=False, compare=False)
     _pre_send_is_fresh: bool = field(default=False, repr=False, compare=False)
+    _explicit_expected_model: bool = field(default=False, repr=False, compare=False)
     _failover_attempted: bool = field(default=False, repr=False, compare=False)
     _failover_next_client_id: str | None = field(default=None, repr=False, compare=False)
     _failover_next_site: str | None = field(default=None, repr=False, compare=False)
@@ -1009,6 +1011,7 @@ class RelayJob:
             "backup_link_requested": self.backup_link_requested,
             "repo_context": self.repo_context,
             "repo_context_injected": self.repo_context_injected,
+            "in_place_model_upgraded": self.in_place_model_upgraded,
             "target": self.target,
             "mode": self.mode,
             "delivery_mode": self.delivery_mode,
@@ -1456,6 +1459,7 @@ class RelayHub:
                     backup_link_requested=bool(d.get("backup_link_requested", False)),
                     repo_context=d.get("repo_context"),
                     repo_context_injected=bool(d.get("repo_context_injected", False)),
+                    in_place_model_upgraded=bool(d.get("in_place_model_upgraded", False)),
                     delivery_mode=d.get("delivery_mode"),
                     phase_detail=d.get("phase_detail", ""),
                     waiting_reason=d.get("waiting_reason"),
@@ -2513,6 +2517,11 @@ class RelayHub:
                         f"saved markdown output (auto-failed over from {job.failover_from_client_id} "
                         f"to {job.client_id})"
                     )
+                elif job.in_place_model_upgraded:
+                    job.phase_detail = (
+                        f"saved markdown output (upgraded legacy 6 Pro thread in-place to "
+                        f"{job.model_label or '6.2 Astra Pro'})"
+                    )
                 else:
                     job.phase_detail = "saved markdown output"
                 job.waiting_reason = None
@@ -3272,6 +3281,7 @@ class RelayHub:
             _payload_attachments=attachments,
             _payload_bytes=payload_bytes,
             _pre_send_is_fresh=(kind == "send") and (not is_specific_conversation_url(target.get("thread_url"))),
+            _explicit_expected_model=bool(req.get("expected_model")),
         )
         self.jobs[job_id] = job
         self._persist_job(job)
@@ -3420,6 +3430,114 @@ class RelayHub:
             await self.broadcast_bindings()
         return new_client
 
+    @staticmethod
+    def _ext_version_tuple(client: ExtClient | None) -> tuple[int, ...]:
+        raw = str((client.info if client else {}).get("version") or "").strip()
+        parts: list[int] = []
+        for tok in raw.split(".")[:4]:
+            m = re.match(r"(\d+)", tok)
+            if not m:
+                break
+            parts.append(int(m.group(1)))
+        return tuple(parts)
+
+    async def _maybe_inplace_upgrade_chatgpt_legacy_pro(
+        self,
+        job: RelayJob,
+        client: ExtClient,
+    ) -> bool:
+        """Auto-upgrade a legacy ChatGPT '6 Pro' thread in-place to '6.2 Astra Pro' (max) on the SAME
+        account before sending (zero context loss!).
+
+        Safety guards:
+        - Only runs on ChatGPT send jobs when caller did NOT explicitly pin `expected_model`.
+        - Only triggers when bound/expected model is legacy '6 Pro' (leaves intentional non-Pro models like
+          '6.2 极高' or '6 Luna 最高' untouched).
+        - Requires extension >= 1.3.18 (first version with Astra matching).
+        - Skips immediately (0ms overhead) if this Chrome profile is already cached as lacking '6.2 Astra Pro'.
+        - If the account lacks '6.2 Astra Pro', caches that fact and restores '6 Pro' if model ever drifted.
+        """
+        if job.kind != "send" or (job.site or "").lower() != "chatgpt":
+            return False
+        if job._explicit_expected_model:
+            return False
+        if self._ext_version_tuple(client) < (1, 3, 18):
+            return False
+
+        alias = job.target.get("alias")
+        bound_model = (self.bindings.get(alias) or {}).get("model_label") if alias else None
+        cur_model = str(job.expected_model or bound_model or "").strip()
+        if not cur_model or not re.fullmatch(r"(?:gpt[-\s]*)?6\s+pro", cur_model, re.I):
+            return False
+
+        target_model = "6.2 Astra Pro"
+        if self._profile_model_affinity(client.client_id, "chatgpt", target_model) == 0:
+            return False
+
+        rpc_params: dict[str, Any] = {
+            "site": "chatgpt",
+            "model": target_model,
+            "effort": "max",
+        }
+        if alias:
+            rpc_params["alias"] = alias
+        if job.target.get("tab_id") is not None:
+            rpc_params["tab_id"] = job.target["tab_id"]
+        if job.target.get("thread_url"):
+            rpc_params["thread_url"] = job.target["thread_url"]
+
+        job.state = "dispatching"
+        job.phase_detail = (
+            f"checking same-account in-place upgrade from legacy '{cur_model}' to '{target_model}'"
+        )
+        self._notify_job(job)
+
+        try:
+            res = await self.rpc_extension("select_model", rpc_params, timeout=15.0, client=client)
+        except Exception:
+            return False
+        if not res.get("ok"):
+            return False
+
+        sel = res.get("result") if isinstance(res.get("result"), dict) else res
+        after_model = str(sel.get("afterModel") or res.get("model_label") or "").strip()
+        if res.get("tab_id") is not None:
+            job.target = dict(job.target)
+            job.target["tab_id"] = int(res["tab_id"])
+            job.tab_id = int(res["tab_id"])
+
+        upgraded = bool(re.search(r"(?<![.\d])6\.2(?![.\d]).*\bastra\b.*\bpro\b", after_model, re.I))
+        self._record_profile_model(
+            client.client_id,
+            "chatgpt",
+            actual_model=after_model or None,
+            requested_model=target_model,
+            model_matches=upgraded,
+        )
+        if upgraded:
+            job.expected_model = target_model
+            job.model_label = after_model
+            job.in_place_model_upgraded = True
+            if alias and alias in self.bindings:
+                self.bindings[alias]["model_label"] = after_model
+                if res.get("tab_id") is not None:
+                    self.bindings[alias]["tab_id"] = int(res["tab_id"])
+                self.bindings[alias]["updated_at"] = time.time()
+                self._save_bindings()
+                await self.broadcast_bindings()
+            return True
+
+        # Safety: if this account lacks 6.2 Astra Pro and dropdown somehow drifted off Pro, restore 6 Pro
+        if after_model and not re.search(r"\bpro\b", after_model, re.I):
+            try:
+                restore_params = dict(rpc_params)
+                restore_params["model"] = "6 Pro"
+                restore_params["effort"] = "max"
+                await self.rpc_extension("select_model", restore_params, timeout=12.0, client=client)
+            except Exception:
+                pass
+        return False
+
     async def _run_job(self, job: RelayJob) -> None:
         lock = self._get_lock(self._lock_key(job.target))
         try:
@@ -3490,6 +3608,9 @@ class RelayHub:
                             )
                             if switched_client is not None:
                                 chosen_client = switched_client
+
+                # Same-account zero-context-loss in-place upgrade: legacy ChatGPT '6 Pro' -> '6.2 Astra Pro' (max)
+                await self._maybe_inplace_upgrade_chatgpt_legacy_pro(job, chosen_client)
 
                 for _attempt in range(3):
                     is_backup_pass = job._backup_link_attempted and job._saved_primary_markdown is not None
