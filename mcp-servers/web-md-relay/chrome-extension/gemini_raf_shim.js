@@ -2,47 +2,14 @@
   if (window.__ARIS_RAF_SHIM_V1__) return;
   window.__ARIS_RAF_SHIM_V1__ = true;
 
+  // Pure non-spoofing requestAnimationFrame pump for occluded/background Gemini tabs.
+  // Never overrides Document.prototype.hidden / visibilityState and never dispatches
+  // synthetic visibilitychange events (keeping native browser visibility semantics intact).
   const origRAF = window.requestAnimationFrame.bind(window);
   const origCAF = window.cancelAnimationFrame.bind(window);
-  const hiddenDesc = Object.getOwnPropertyDescriptor(Document.prototype, "hidden");
-  const visDesc = Object.getOwnPropertyDescriptor(Document.prototype, "visibilityState");
 
   const isPumpActive = () =>
     Boolean(document.documentElement && document.documentElement.getAttribute("data-aris-raf-pump") === "1");
-
-  const isNativelyHidden = () => {
-    try {
-      return Boolean(hiddenDesc && hiddenDesc.get ? hiddenDesc.get.call(document) : false);
-    } catch (_e) {
-      return false;
-    }
-  };
-
-  try {
-    if (hiddenDesc && hiddenDesc.configurable) {
-      Object.defineProperty(Document.prototype, "hidden", {
-        configurable: true,
-        enumerable: hiddenDesc.enumerable,
-        get() {
-          if (isPumpActive()) return false;
-          return hiddenDesc.get ? hiddenDesc.get.call(this) : false;
-        },
-      });
-    }
-  } catch (_e) {}
-
-  try {
-    if (visDesc && visDesc.configurable) {
-      Object.defineProperty(Document.prototype, "visibilityState", {
-        configurable: true,
-        enumerable: visDesc.enumerable,
-        get() {
-          if (isPumpActive()) return "visible";
-          return visDesc.get ? visDesc.get.call(this) : "visible";
-        },
-      });
-    }
-  } catch (_e) {}
 
   const pending = new Map();
   const MAX_PENDING = 512;
@@ -90,8 +57,8 @@
       return origRAF(cb);
     }
     const pumping = isPumpActive();
-    if (!pumping && !isNativelyHidden()) {
-      // Zero-overhead native pass-through for visible foreground tabs
+    if (!pumping) {
+      // Zero-overhead native pass-through whenever a relay turn is not actively submitting
       return origRAF(cb);
     }
     const id = nextHandle++;
@@ -112,12 +79,10 @@
     try {
       entry.origId = origRAF((ts) => fireEntry(id, ts));
     } catch (_e) {}
-    if (pumping) {
-      entry.timerId = setTimeout(() => {
-        const now = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
-        fireEntry(id, now);
-      }, 16);
-    }
+    entry.timerId = setTimeout(() => {
+      const now = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
+      fireEntry(id, now);
+    }, 16);
     return id;
   };
 
@@ -137,13 +102,14 @@
   window.__arisRafPendingCount = () => pending.size;
 
   window.addEventListener("aris-raf-pump-on", () => {
-    try {
-      document.dispatchEvent(new Event("visibilitychange"));
-    } catch (_e) {}
     flushPending();
   });
 
   window.addEventListener("aris-raf-flush", () => {
+    flushPending();
+  });
+
+  window.addEventListener("aris-raf-pump-off", () => {
     flushPending();
   });
 })();

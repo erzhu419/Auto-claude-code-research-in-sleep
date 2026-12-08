@@ -499,17 +499,26 @@ _GEMINI_TOKEN_LIMIT_REFUSAL_PATTERNS: tuple[re.Pattern[str], ...] = (
 _GEMINI_REFUSAL_PATTERNS: tuple[re.Pattern[str], ...] = (
     *_GEMINI_TOKEN_LIMIT_REFUSAL_PATTERNS,
     re.compile(
-        r"我只是一个(?:大型)?(?:文本|文字|语言|对话)?\s*(?:ai|人工智能|语言模型|模型|助手).{0,32}"
-        r"(?:理解不了|不具备|无法|不能|没法|帮不上|帮上忙|帮到你|帮不到|回答|协助|处理)",
+        r"(?:我只是|我是|身为)(?:一个)?(?:大型)?(?:文本|文字|语言|对话)?\s*(?:ai|人工智能|语言模型|模型|助手).{0,36}"
+        r"(?:理解不了|不具备|无法|不能|没法|没办法|帮不上|帮上忙|帮到你|帮不到|回答|协助|处理|超出.{0,12}(?:用途|能力|范围)|办不到|做不到)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:我(?:目前|现在|暂时)?(?:还)?(?:无法|不能|没法|没办法)(?:提供这方面的帮助|提供相关帮助|回答|协助|帮到你|帮上忙|处理|办到|做到)|请恕我爱莫能助)"
+        r".{0,24}(?:因为)?(?:我只是|我是|身为)(?:一个)?(?:大型)?(?:文本|文字|语言|人工智能|ai)?(?:语言)?模型",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"由于(?:程序)?代码的局限.{0,20}(?:无法|不能|没法|没办法|办不到|做不到|没法办到)",
         re.IGNORECASE,
     ),
     re.compile(
         r"作为(?:一个)?(?:大型)?(?:人工智能|ai|文本|语言)模型.{0,30}"
-        r"(?:无法|不能|没法|帮不上|帮上忙|帮到你|帮不到|回答|协助|提供)",
+        r"(?:无法|不能|没法|没办法|帮不上|帮上忙|帮到你|帮不到|回答|协助|提供)",
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?:很?抱歉|对不起)[，,\s]*(?:我)?(?:目前|现在|暂时)?(?:还)?(?:无法|不能|没法)"
+        r"(?:很?抱歉|对不起)[，,\s]*(?:我)?(?:目前|现在|暂时)?(?:还)?(?:无法|不能|没法|没办法)"
         r"(?:回答|协助|提供|帮助|处理|完成|帮上忙|帮到你|满足)",
         re.IGNORECASE,
     ),
@@ -913,8 +922,9 @@ class RelayJob:
     model_downgrade_severity: str | None = None  # "confirmed" | "suspected_fast_reply" | None
     model_downgrade_reason: str | None = None
     refusal_suspected: bool = False
-    refusal_kind: str | None = None  # "token_limit_likely" | "account_blanket_refusal" | None
+    refusal_kind: str | None = None  # "token_limit_likely" | "hidden_tab_refusal" | "account_blanket_refusal" | None
     refusal_reason: str | None = None
+    tab_hidden_at_submit: bool | None = None
     stream_stalled: bool = False
     stream_stall_reason: str | None = None
     auto_failover: bool = True
@@ -983,6 +993,7 @@ class RelayJob:
             "refusal_suspected": self.refusal_suspected,
             "refusal_kind": self.refusal_kind,
             "refusal_reason": self.refusal_reason,
+            "tab_hidden_at_submit": self.tab_hidden_at_submit,
             "stream_stalled": self.stream_stalled,
             "stream_stall_reason": self.stream_stall_reason,
             "auto_failover": self.auto_failover,
@@ -1922,21 +1933,31 @@ class RelayHub:
                 job.alternate_profiles = alts
                 job.failover_recommended = bool(alts)
 
+            if msg.get("tab_hidden_at_submit") is not None:
+                job.tab_hidden_at_submit = bool(msg.get("tab_hidden_at_submit"))
+
             refused, refusal_kind, refusal_reason = classify_gemini_refusal(
                 site=eff_site,
                 markdown=str(msg.get("markdown") or ""),
                 payload_bytes=job._payload_bytes,
             )
             if refused:
+                if job.tab_hidden_at_submit is True and refusal_kind == "account_blanket_refusal":
+                    refusal_kind = "hidden_tab_refusal"
+                if job.tab_hidden_at_submit is True and refusal_reason:
+                    refusal_reason = (
+                        f"{refusal_reason} (tab was hidden/occluded at submit — bring the Gemini tab "
+                        f"visible on screen and retry, or fail over to ChatGPT 6.2 Astra Pro)"
+                    )
                 job.refusal_suspected = True
                 job.refusal_kind = refusal_kind
                 job.refusal_reason = refusal_reason
                 if job.kind == "send":
                     is_fresh_turn1 = job._pre_send_is_fresh or job.assistant_turns_count == 1
-                    if refusal_kind == "token_limit_likely":
-                        # Likely Gemini token/context ceiling (e.g. "我只是一个文本 AI，在这方面没法帮到你。"
-                        # or "I'm having a hard time fulfilling your request." or >= 64KB payload):
-                        # Do NOT 24h-ban the Gemini profile — route directly to ChatGPT (6.2 Astra Pro)!
+                    if refusal_kind in {"token_limit_likely", "hidden_tab_refusal"}:
+                        # Likely Gemini token/context ceiling OR hidden-tab anti-automation refusal:
+                        # Do NOT 24h-ban the healthy Gemini profile — route directly to ChatGPT (6.2 Astra Pro)
+                        # on fresh Turn 1, or warn clearly on Turn 2+ to bring the Gemini tab visible!
                         gpt_alts = self.find_alternate_profiles(
                             "chatgpt",
                             exclude_client_ids=None,
@@ -1954,12 +1975,21 @@ class RelayHub:
                         if can_auto_gpt:
                             job._failover_next_client_id = gpt_alts[0]
                             job._failover_next_site = "chatgpt"
-                            job._failover_next_reason = "gemini_token_limit_to_chatgpt"
+                            job._failover_next_reason = (
+                                "gemini_hidden_tab_refusal_to_chatgpt"
+                                if refusal_kind == "hidden_tab_refusal"
+                                else "gemini_token_limit_to_chatgpt"
+                            )
                             job.failover_from_client_id = active_cid
                             job.failover_from_site = "gemini"
                             job.state = "dispatching"
+                            reason_tag = (
+                                "Gemini refused while tab was hidden/occluded"
+                                if refusal_kind == "hidden_tab_refusal"
+                                else "Gemini likely hit token limit"
+                            )
                             job.phase_detail = (
-                                f"Gemini likely hit token limit on {active_cid} ({refusal_reason}); "
+                                f"{reason_tag} on {active_cid} ({refusal_reason}); "
                                 f"auto-routing directly to ChatGPT (6.2 Astra Pro) on {gpt_alts[0]}"
                             )
                             self._notify_job(job)
@@ -2242,7 +2272,17 @@ class RelayHub:
                 job.response_chars = len(final_markdown)
                 job.response_preview = final_markdown[:400]
                 if job.refusal_suspected:
-                    if job.refusal_kind == "token_limit_likely" or job.fallback_site == "chatgpt":
+                    if job.refusal_kind == "hidden_tab_refusal":
+                        alt_hint = (
+                            f" (fallback_site=chatgpt, failover_recommended=true, alternates={job.alternate_profiles})"
+                            if job.failover_recommended
+                            else ""
+                        )
+                        job.phase_detail = (
+                            f"saved markdown output — WARNING: Gemini refused while tab was hidden/occluded: "
+                            f"{job.refusal_reason}{alt_hint}"
+                        )
+                    elif job.refusal_kind == "token_limit_likely" or job.fallback_site == "chatgpt":
                         alt_hint = (
                             f" (fallback_site=chatgpt, failover_recommended=true, alternates={job.alternate_profiles})"
                             if job.failover_recommended

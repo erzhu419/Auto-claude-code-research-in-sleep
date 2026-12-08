@@ -2095,7 +2095,7 @@ def test_gemini_native_attach_and_inline_guard_extension_contract() -> None:
     content_js = (ext_dir / "content.js").read_text(encoding="utf-8")
     bg_js = (ext_dir / "background.js").read_text(encoding="utf-8")
 
-    assert manifest["version"] == "1.3.19"
+    assert manifest["version"] == "1.3.20"
 
     # 0. v1.3.11: Strict scoped Stop-button detection (never matches chat-history resource-card buttons)
     #    + bounded pre-send waiting loop with silent reload & early waiting_human escalation
@@ -2980,6 +2980,27 @@ def test_gemini_refusal_detection_and_auto_cross_profile_failover(
         markdown="Something went wrong. Please try again.",
     )
     assert refused_err is True
+
+    # Newly observed Chinese Gemini canned refusal variants (v1.3.20)
+    for variant in (
+        "身为一个语言模型，我没办法提供这方面的帮助。",
+        "我是一个语言模型，这超出了我的设计用途。",
+        "由于程序代码的局限，我没法办到。",
+        "我无法提供这方面的帮助，因为我只是一个语言模型。",
+        "请恕我爱莫能助，我只是一个语言模型，不能理解或回复你的这个问题。",
+    ):
+        v_ref, v_reason = daemon.assess_gemini_refusal(site="gemini", markdown=variant)
+        assert v_ref is True, f"expected refusal match for {variant!r}"
+        assert v_reason
+
+    # Long structured Markdown quoting these variants must NOT false-positive
+    long_variant_quote = (
+        "## Diagnostic Log\n\n"
+        "Observed canned replies such as '由于程序代码的局限，我没法办到。' and "
+        "'身为一个语言模型，我没办法提供这方面的帮助。' on hidden tabs. "
+        + ("Substantive technical audit of Theorem 1 and Table 4. " * 10)
+    )
+    assert daemon.assess_gemini_refusal(site="gemini", markdown=long_variant_quote) == (False, None)
 
     # Handshake & long genuine review quoting refusal text must NOT false-positive
     assert daemon.assess_gemini_refusal(site="gemini", markdown="就绪") == (False, None)
@@ -4624,7 +4645,7 @@ def test_chatgpt_62_astra_pro_default_and_gemini_raf_promo_v1318(
     content_js = (ext_dir / "content.js").read_text(encoding="utf-8")
     bg_js = (ext_dir / "background.js").read_text(encoding="utf-8")
 
-    assert manifest["version"] == "1.3.19"
+    assert manifest["version"] == "1.3.20"
     main_world_scripts = [
         cs for cs in manifest["content_scripts"]
         if cs.get("world") == "MAIN" and cs.get("run_at") == "document_start"
@@ -4635,6 +4656,13 @@ def test_chatgpt_62_astra_pro_default_and_gemini_raf_promo_v1318(
     assert "__ARIS_RAF_SHIM_V1__" in raf_shim_js
     assert "data-aris-raf-pump" in raf_shim_js
     assert "__arisRafPumpFlush" in raf_shim_js
+    # v1.3.20: Pure non-spoofing rAF pump — never tampers with Document.prototype or fakes visibility events
+    assert "Object.defineProperty" not in raf_shim_js
+    assert "dispatchEvent" not in raf_shim_js
+    assert "tab_hidden_at_submit" in bg_js
+    assert "tabHiddenAtSubmit" in content_js
+    assert "由于(?:程序)?代码的局限" in bg_js
+    assert "hidden_tab_refusal" in (RELAY_DIR / "daemon.py").read_text(encoding="utf-8")
     assert "main_world_raf_pump" in bg_js
     assert "nudgeExecCommand" in bg_js
     assert 'msg.action === "close_tab"' in bg_js
@@ -4666,6 +4694,99 @@ def test_chatgpt_62_astra_pro_default_and_gemini_raf_promo_v1318(
         "RELAY_KIT_GUIDE_CN.md",
     ):
         assert "6.2 Astra Pro" in (REPO_ROOT / rel).read_text(encoding="utf-8")
+
+
+def test_gemini_hidden_tab_refusal_preserves_profile_health(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When Gemini refuses while tab_hidden_at_submit=True, classify as hidden_tab_refusal without 24h-banning profile."""
+    monkeypatch.setattr(daemon, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(daemon, "JOBS_DIR", tmp_path / "state" / "jobs")
+    monkeypatch.setattr(daemon, "BINDINGS_FILE", tmp_path / "state" / "bindings.json")
+    monkeypatch.setattr(daemon, "PROFILE_COOLDOWNS_FILE", tmp_path / "state" / "profile_cooldowns.json")
+    monkeypatch.setattr(daemon, "PID_FILE", tmp_path / "state" / "daemon.pid")
+    daemon.ensure_state_dir()
+
+    token = "hidden-refusal-token"
+    hub = daemon.RelayHub(token=token)
+    server = daemon.RelayServer(hub=hub, host="127.0.0.1", port=0)
+
+    async def scenario() -> None:
+        await server.start()
+        r_g, w_g, st = await ws_connect("127.0.0.1", server.port, f"/ws?token={token}")
+        assert st == 101
+        await ws_send_masked_text(
+            w_g,
+            json.dumps(
+                {
+                    "type": "hello",
+                    "version": "1.3.20",
+                    "client_id": "prof-gem-hidden",
+                    "tabs": [
+                        {
+                            "tab_id": 501,
+                            "site": "gemini",
+                            "url": "https://gemini.google.com/app/conv123",
+                            "title": "Gemini",
+                        }
+                    ],
+                }
+            ),
+        )
+        assert (await ws_recv_server_text(r_g))["type"] == "hello_ack"
+
+        async def mock_ext() -> None:
+            while True:
+                try:
+                    msg = await ws_recv_server_text(r_g)
+                except Exception:
+                    break
+                if msg.get("type") == "run_job":
+                    await ws_send_masked_text(
+                        w_g,
+                        json.dumps(
+                            {
+                                "type": "job_event",
+                                "job_id": msg["job_id"],
+                                "event": "completed",
+                                "markdown": "我无法提供这方面的帮助，因为我只是一个语言模型。",
+                                "tab_id": 501,
+                                "site": "gemini",
+                                "thread_url": "https://gemini.google.com/app/conv123",
+                                "model_label": "Neon 高",
+                                "assistant_turns_count": 2,
+                                "tab_hidden_at_submit": True,
+                                "visibility_at_submit": "hidden",
+                            }
+                        ),
+                    )
+
+        t = asyncio.create_task(mock_ext())
+        job = await hub.submit_job(
+            {
+                "tab_id": 501,
+                "site": "gemini",
+                "thread_url": "https://gemini.google.com/app/conv123",
+                "prompt": "review attachment",
+                "output_md": str(tmp_path / "hidden_out.md"),
+                "auto_failover": False,
+            },
+            kind="send",
+        )
+        done = await hub.wait_job(job.job_id, wait_seconds=5)
+        assert done.state == "done"
+        assert done.refusal_suspected is True
+        assert done.refusal_kind == "hidden_tab_refusal"
+        assert done.tab_hidden_at_submit is True
+        assert done.refusal_reason and "hidden/occluded" in done.refusal_reason
+        # Crucial: must NOT 24h-ban the healthy Gemini profile!
+        assert hub.get_profile_cooldown("prof-gem-hidden", "gemini") is None
+
+        t.cancel()
+        w_g.close()
+        await server.stop()
+
+    asyncio.run(scenario())
 
 
 

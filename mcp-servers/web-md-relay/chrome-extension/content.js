@@ -3948,6 +3948,8 @@
       }
 
       if (action === "submit_turn") {
+        const tabHiddenAtSubmit = Boolean(document.hidden);
+        const visAtSubmit = String(document.visibilityState || "");
         if (site === "gemini") {
           await startGeminiRafPump();
           await dismissGeminiPromoDialog();
@@ -4053,6 +4055,8 @@
             url: location.href,
             baseline,
             deliveryMode,
+            tabHidden: tabHiddenAtSubmit,
+            visibilityState: visAtSubmit,
           });
           return;
         } finally {
