@@ -4320,6 +4320,103 @@ def test_auto_repo_context_fallback_injection(tmp_path: Path, monkeypatch: pytes
     asyncio.run(scenario())
 
 
+def test_zero_p0_three_referee_gate_blocks_until_all_p0_resolved(tmp_path: Path) -> None:
+    """Verify hard Zero-P0 gate blocks 3-referee panel (三审) & run-cycle Tier-2 web dispatch until P0=0."""
+    import loop_controller
+
+    proj = tmp_path / "paper_zero_p0"
+    proj.mkdir()
+    paper_dir = proj / "paper"
+    paper_dir.mkdir()
+    main_tex = paper_dir / "main.tex"
+    main_tex.write_text("\\section{Intro}\nClean prose.\n", encoding="utf-8")
+    # Planning file with DATA_NEEDED should NOT false-positive
+    (paper_dir / "PAPER_PLAN.md").write_text("<!-- DATA_NEEDED: planning note -->\n", encoding="utf-8")
+
+    # Configure paper loop and record Round 1 with an open P0
+    assert loop_controller.main(["configure", str(proj), "--loop-type", "paper", "--max-rounds", "6"]) == 0
+    assert loop_controller.main(["next-round", str(proj), "--loop-type", "paper", "--slug", "r1_truth"]) == 0
+    assert (
+        loop_controller.main([
+            "record-round", str(proj), "--loop-type", "paper",
+            "--verdict", "major_revision",
+            "--p0-count", "1", "--p1-count", "1",
+            "--open-issues-json",
+            json.dumps([
+                {"id": "P0-1", "severity": "P0", "summary": "Table 2 delta mismatches raw CSV"},
+                {"id": "P1-1", "severity": "P1", "summary": "Tighten Section 3 transition"},
+            ]),
+        ])
+        == 0
+    )
+
+    # 1. Open P0 blocks check-three-referee (exit 2) AND injects block banner in next round prompt!
+    assert loop_controller.main(["check-three-referee", str(proj), "--loop-type", "paper"]) == 2
+    g1 = loop_controller.evaluate_three_referee_gate(proj, loop_type="paper")
+    assert g1["allowed"] is False
+    assert g1["open_p0_count"] == 1
+    assert g1["latest_round_p0"] == 1
+    assert any("open_p0_in_ledger" in r for r in g1["reasons"])
+    assert any("latest_round_p0_unresolved" in r for r in g1["reasons"])
+
+    assert loop_controller.main(["next-round", str(proj), "--loop-type", "paper", "--slug", "r2_fix_p0"]) == 0
+    b2 = next((proj / "workflow" / "04_revise").glob("batch_002_*"))
+    inj_text = (b2 / "00_round_prompt_injection.md").read_text(encoding="utf-8")
+    assert "ZERO-P0 GATE ACTIVE: 3-REFEREE PANEL (三审) & KILL-ARGUMENT BLOCKED" in inj_text
+
+    # 2. Resolve P0-1 -> P0=0 (P1-1 remains open in ledger), BUT add unresolved % [VERIFY] in main.tex -> STILL blocks!
+    assert (
+        loop_controller.main([
+            "record-round", str(proj), "--loop-type", "paper",
+            "--verdict", "minor_revision",
+            "--p0-count", "0", "--p1-count", "1",
+            "--resolved-id", "P0-1",
+        ])
+        == 0
+    )
+    main_tex.write_text("\\section{Intro}\nGain is 12.3\\% % [VERIFY]\n", encoding="utf-8")
+    g2 = loop_controller.evaluate_three_referee_gate(proj, loop_type="paper")
+    assert g2["allowed"] is False
+    assert any("manuscript_unresolved_p0_placeholders" in r for r in g2["reasons"])
+
+    # 3. Clear % [VERIFY], open Round 3, write active-batch 02_truth_audit.md with P0 = 2 -> STILL blocks!
+    main_tex.write_text("\\section{Intro}\nGain is 12.3\\% verified from raw CSV.\n", encoding="utf-8")
+    assert loop_controller.main(["next-round", str(proj), "--loop-type", "paper", "--slug", "r3_pre_3ref"]) == 0
+    b3 = next((proj / "workflow" / "04_revise").glob("batch_003_*"))
+    truth_md = b3 / "02_truth_audit.md"
+    truth_md.write_text("## Truth Audit\nVerdict: FAIL\nP0 = 2, P1 = 0\n", encoding="utf-8")
+    g3 = loop_controller.evaluate_three_referee_gate(proj, loop_type="paper")
+    assert g3["allowed"] is False
+    assert any("active_audit_p0_unresolved" in r for r in g3["reasons"])
+
+    # 4. Once truth audit clears to P0 = 0 -> check-three-referee PASSES (exit 0)!
+    truth_md.write_text("## Truth Audit\nVerdict: PASS\nP0 = 0, P1 = 1\n", encoding="utf-8")
+    assert loop_controller.main(["check-three-referee", str(proj), "--loop-type", "paper"]) == 0
+    g4 = loop_controller.evaluate_three_referee_gate(proj, loop_type="paper")
+    assert g4["allowed"] is True
+    assert g4["open_p0_count"] == 0
+
+    # 5. run-cycle blocks Tier-2 web dispatch when active code audit has P0 > 0
+    assert loop_controller.main(["configure", str(proj), "--loop-type", "code", "--web-alias", "dummy-gpt"]) == 0
+    assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "c1"]) == 0
+    cb1 = next((proj / "workflow" / "03_diagnosis").glob("batch_001_*"))
+    (cb1 / "02_codex_audit.md").write_text("Verdict: needs_targeted_fix\np0_count: 1\n", encoding="utf-8")
+    rc_cycle = loop_controller.main(["run-cycle", str(proj), "--loop-type", "code", "--skip-codex"])
+    assert rc_cycle == 2
+
+    # 6. Skill & protocol parity checks
+    for rel in (
+        "skills/paper-writing-relay/SKILL.md",
+        "skills/paper-writing-relay/references/audit-and-figure-protocols.md",
+        "skills/research-relay-workflow/SKILL.md",
+        "skills/gpt-web-review/SKILL.md",
+    ):
+        txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert "check-three-referee" in txt
+        assert "三审" in txt
+
+
+
 
 
 

@@ -833,7 +833,7 @@ def build_round_prompt_injection(
             "## 3. PI Triage Constitution (For Antigravity Neon)",
             "- **MUST FIX** all verified `P0` code bugs, data/eval leaks, cheating/shortcuts, numerical mismatches, and premature closures.",
             "- **PI FINAL AUTHORITY**: Antigravity (Gemini) owns breakthrough direction and final triage decisions; GPT's overly conservative scope-shrink suggestions may be overruled with written rationale in `04_triage_decision.md`.",
-            "- Only escalate to Tier-2 ChatGPT Web Pro AFTER Tier-1 Codex clears local code/ledger defects.",
+            "- **Zero-P0 Hard Gate (NEVER Escalate with Open P0)**: NEVER escalate to Tier-2 ChatGPT Web Pro / 3-Referee Panel (三审) while any local or Codex `P0` remains unresolved (`P0 > 0`) — resolve and verify ALL P0s to `P0 = 0` first (only exception: Stage-2 `architectural_escalation` after Carbon + 2x Astra cap).",
             "",
             "## 4. Pre-Live-Experiment & Post-Build Mandatory Audit Gate (Hard Anti-Bypass Rule)",
             "- **Plan Review != Code Review**: A prior blueprint/plan review NEVER waives post-build code audit once implementation is written.",
@@ -853,6 +853,19 @@ def build_round_prompt_injection(
         truth_enabled = bool(truth_step.get("enabled", True))
         kill_step = (st.get("steps") or {}).get("kill_argument_web") or {}
         kill_enabled = bool(kill_step.get("enabled", False))
+        open_p0s_paper = [
+            it for it in prev_issues if str(it.get("severity") or "P0").strip().upper() == "P0"
+        ]
+        prev_rounds_paper = list(st.get("rounds") or [])
+        last_round_p0_paper = int(prev_rounds_paper[-1].get("p0_count") or 0) if prev_rounds_paper else 0
+        if open_p0s_paper or last_round_p0_paper > 0:
+            lines.extend([
+                "## 0.5 ⛔ ZERO-P0 GATE ACTIVE: 3-REFEREE PANEL (三审) & KILL-ARGUMENT BLOCKED",
+                f"- **Unresolved P0s detected**: `open_p0_ledger={len(open_p0s_paper)}`, `last_round_p0={last_round_p0_paper}`.",
+                "- **HARD BAN (不许带着 P0 跑三审)**: Do **NOT** invoke Mode A1 (Simulated Top-Venue 3-Referee Panel / 三审) or Mode B3 (Kill-Argument) until ALL P0 defects below are fixed, verified, and cleared (`P0 = 0`).",
+                "- Run `loop_controller.py check-three-referee <project_root> --loop-type paper` and proceed to 3-referee review ONLY on exit `0` (`allowed: true`).",
+                "",
+            ])
         lines.extend([
             "## 1. Paper-Loop Constraints & Prose-vs-Truth Division of Labor",
             f"- **Target Venue / Standard**: {venue} (`venue_tier={venue_tier}`, `format={ms_fmt}`)",
@@ -885,6 +898,9 @@ def build_round_prompt_injection(
         )
         lines.append(
             "- **Distribution Support Rule**: Innovate freely *within* the anchor distribution; anything NONE of the anchors do (e.g., `.py` filenames, internal version/hash dumps, defensive audit disclaimers) is **OOD-forbidden**; anything most anchors include that we lack must be flagged explicitly as a structural gap (`<!-- DATA_NEEDED -->`)."
+        )
+        lines.append(
+            "- **Zero-P0 Before 3-Referee Panel (硬红线：不许带着 P0 跑三审)**: NEVER launch Mode A1 (3-Referee Panel / 三审) or Mode B3 (Kill-Argument) while ANY P0 defect, unverified numeric/citation P0, or unresolved `<!-- DATA_NEEDED -->` / `% [VERIFY]` slot remains open. Resolve ALL P0s to `P0 = 0` first and confirm via `loop_controller.py check-three-referee <project_root> --loop-type paper` (exit `0`)."
         )
         lines.append(
             "- **3-Tier Media & Bandwidth Hygiene**: Routine web review rounds MUST upload **text-only `.tex` or source `.md` (NO images/heavy PDFs)**; bulk local image/figure audits (`> 3–5` images) MUST run in a short-lived isolated subagent on 96–110 DPI JPEGs returning plain text only (never keep raw PNGs in long-running main context); compiled PDF page-by-page visual scans run ONLY 1–2 times (core freeze & final pre-submission) using a 150 DPI compressed review PDF."
@@ -2422,6 +2438,15 @@ def cmd_run_cycle(args: argparse.Namespace) -> int:
     # 3. Tier-2 Web Relay send & silent attachment flowback
     web_step = steps.get("web_audit" if lt == "code" else "web_review") or {}
     if web_step.get("enabled", True) and not args.skip_web:
+        # Zero-P0 Hard Gate: NEVER dispatch Tier-2 Web / 3-Referee review while open P0s remain!
+        if not bool(getattr(args, "allow_p0_escalation", False)):
+            p0_gate = evaluate_three_referee_gate(root, loop_type=lt)
+            if not p0_gate["allowed"]:
+                result["ok"] = False
+                result["blocked_by_open_p0"] = True
+                result["three_referee_gate"] = p0_gate
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+                return 2
         alias = args.web_alias or web_step.get("alias")
         if not alias:
             raise ValueError("web alias not configured")
@@ -3382,6 +3407,226 @@ def cmd_record_scale_audit(args: argparse.Namespace) -> int:
     return 0 if res["scale_safety_audit"]["all_passed"] else 2
 
 
+_AUDIT_P0_NUM_RE = re.compile(
+    r"(?:^|[\s(—–\-,;|])(?:\*\*)?(?:p0_count|p0\s+count|p0)(?:\*\*)?\s*[:=]\s*(?:\*\*)?(\d+)(?:\*\*)?\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+_AUDIT_P0_ITEM_RE = re.compile(
+    r"(?:^|\n)\s*(?:[-*]\s*\*\*\[[^\]]*\|\s*P0\s*\]\*\*|#{2,4}\s*(?:\[)?P0[-_:\s]\d+|\|\s*P0\s*\|\s*(?:OPEN|FAIL)\b)",
+    re.IGNORECASE,
+)
+_MANUSCRIPT_P0_PLACEHOLDER_RE = re.compile(
+    r"(?:<!--\s*DATA_NEEDED\s*:|%\s*\[VERIFY\]|\b(?:TODO|FIXME)\s*\(\s*P0\s*\))",
+    re.IGNORECASE,
+)
+_MANUSCRIPT_SKIP_BASENAMES = {
+    "paper_plan.md",
+    "distribution_profile.md",
+    "origin_genesis.md",
+    "readme.md",
+    "changelog.md",
+}
+
+
+def _extract_p0_count_from_audit_md(md_path: Path) -> int | None:
+    """Extract declared P0 count from an audit/review Markdown report (preferring explicit numeric P0 = N)."""
+    if not md_path.is_file():
+        return None
+    try:
+        text = md_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    matches = list(_AUDIT_P0_NUM_RE.finditer(text))
+    if matches:
+        try:
+            return int(matches[-1].group(1))
+        except (TypeError, ValueError):
+            pass
+    item_hits = list(_AUDIT_P0_ITEM_RE.finditer(text))
+    if item_hits:
+        return len(item_hits)
+    return None
+
+
+def _scan_manuscript_p0_placeholders(
+    root: Path,
+    *,
+    manuscript_paths: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Scan manuscript .tex/.md files for unresolved hard P0 placeholders (DATA_NEEDED, [VERIFY], TODO(P0))."""
+    targets: list[Path] = []
+    if manuscript_paths:
+        for raw in manuscript_paths:
+            p = Path(raw)
+            if not p.is_absolute():
+                p = root / p
+            if p.is_file():
+                targets.append(p)
+            elif p.is_dir():
+                for child in sorted(p.rglob("*")):
+                    if child.is_file() and child.suffix.lower() in {".tex", ".md"}:
+                        if child.name.lower() not in _MANUSCRIPT_SKIP_BASENAMES:
+                            targets.append(child)
+    else:
+        for sub in ("paper", "manuscript"):
+            d = root / sub
+            if d.is_dir():
+                for child in sorted(d.rglob("*")):
+                    if child.is_file() and child.suffix.lower() in {".tex", ".md"}:
+                        if "workflow" in child.parts or child.name.lower() in _MANUSCRIPT_SKIP_BASENAMES:
+                            continue
+                        targets.append(child)
+
+    hits: list[dict[str, Any]] = []
+    for fp in targets[:120]:
+        try:
+            lines = fp.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except OSError:
+            continue
+        rel = str(fp.relative_to(root)) if fp.is_relative_to(root) else str(fp)
+        for idx, line in enumerate(lines, start=1):
+            m = _MANUSCRIPT_P0_PLACEHOLDER_RE.search(line)
+            if m:
+                hits.append({
+                    "file": rel,
+                    "line": idx,
+                    "marker": m.group(0),
+                    "snippet": line.strip()[:140],
+                })
+                if len(hits) >= 30:
+                    return hits
+    return hits
+
+
+def evaluate_three_referee_gate(
+    root: Path,
+    *,
+    loop_type: str = "paper",
+    manuscript_paths: list[str] | None = None,
+    audit_files: list[str] | None = None,
+) -> dict[str, Any]:
+    """Fail-closed Zero-P0 Gate before launching 3-Referee Panel (三审) / Kill-Argument / Tier-2 final sign-off.
+
+    Hard rule: NEVER run 3-referee / final panel review while ANY P0 defect remains unresolved (`P0 > 0`).
+    Blocks if ANY of the following holds:
+      1. `loop_state_<loop_type>.json` open_issues ledger contains any unresolved `P0` item.
+      2. Most recent recorded round in `loop_state_<loop_type>.json` had `p0_count > 0`.
+      3. Active batch audit report(s) (`02_codex_audit.md`, `02_truth_audit.md`, `02_citation_audit.md`, or explicit
+         `audit_files`) declare `P0 > 0`.
+      4. (Paper loop) Manuscript `.tex`/`.md` files still contain unresolved P0 placeholders (`<!-- DATA_NEEDED:`,
+         `% [VERIFY]`, `TODO(P0)`, `FIXME(P0)`).
+    """
+    lt = "code" if (loop_type or "").strip().lower() == "code" else "paper"
+    st = load_state(root, lt)
+
+    open_p0_items: list[dict[str, Any]] = []
+    latest_round_p0 = 0
+    latest_round_num: int | None = None
+    if isinstance(st, dict):
+        for it in (st.get("open_issues") or []):
+            if not isinstance(it, dict):
+                continue
+            sev = str(it.get("severity") or "P0").strip().upper()
+            status = str(it.get("status") or "open").strip().lower()
+            if sev == "P0" and status != "resolved":
+                open_p0_items.append({
+                    "id": it.get("id") or "P0",
+                    "summary": str(it.get("summary") or "")[:180],
+                })
+        rounds = list(st.get("rounds") or [])
+        if rounds:
+            last_r = rounds[-1]
+            latest_round_num = last_r.get("round")
+            latest_round_p0 = int(last_r.get("p0_count") or 0)
+
+    # Check active batch audit files + any explicitly supplied audit_files
+    audit_candidates: list[Path] = []
+    if isinstance(st, dict) and st.get("active_batch"):
+        bdir = root / "workflow" / str(st["active_batch"])
+        for name in ("02_codex_audit.md", "02_truth_audit.md", "02_citation_audit.md"):
+            cand = bdir / name
+            if cand.is_file():
+                audit_candidates.append(cand)
+    for raw_af in (audit_files or []):
+        af = Path(raw_af)
+        if not af.is_absolute():
+            af = root / af
+        if af.is_file() and af not in audit_candidates:
+            audit_candidates.append(af)
+
+    active_audit_p0_files: list[dict[str, Any]] = []
+    for af in audit_candidates:
+        cnt = _extract_p0_count_from_audit_md(af)
+        if cnt is not None and cnt > 0:
+            active_audit_p0_files.append({
+                "file": str(af.relative_to(root)) if af.is_relative_to(root) else str(af),
+                "p0_count": cnt,
+            })
+
+    manuscript_placeholders = (
+        _scan_manuscript_p0_placeholders(root, manuscript_paths=manuscript_paths)
+        if lt == "paper"
+        else []
+    )
+
+    reasons: list[str] = []
+    if open_p0_items:
+        ids = ", ".join(str(x["id"]) for x in open_p0_items[:8])
+        reasons.append(
+            f"open_p0_in_ledger: {len(open_p0_items)} unresolved P0 issue(s) in loop_state_{lt}.json ({ids}); "
+            "resolve and verify ALL P0s to P0=0 before launching 3-referee / Tier-2 review"
+        )
+    if latest_round_p0 > 0:
+        reasons.append(
+            f"latest_round_p0_unresolved: round {latest_round_num} recorded p0_count={latest_round_p0}; "
+            "fix all P0s and record a verified P0=0 closure round before launching 3-referee / Tier-2 review"
+        )
+    if active_audit_p0_files:
+        desc = ", ".join(f"{x['file']} (P0={x['p0_count']})" for x in active_audit_p0_files)
+        reasons.append(
+            f"active_audit_p0_unresolved: active audit report(s) show unresolved P0s ({desc}); "
+            "fix all P0s before launching 3-referee / Tier-2 review"
+        )
+    if manuscript_placeholders:
+        sample = ", ".join(f"{h['file']}:{h['line']} ({h['marker']})" for h in manuscript_placeholders[:5])
+        reasons.append(
+            f"manuscript_unresolved_p0_placeholders: {len(manuscript_placeholders)} unresolved P0 placeholder(s) "
+            f"found ({sample}); fill/verify before launching 3-referee review"
+        )
+
+    allowed = len(reasons) == 0
+    return {
+        "ok": allowed,
+        "allowed": allowed,
+        "loop_type": lt,
+        "open_p0_count": len(open_p0_items),
+        "open_p0_items": open_p0_items,
+        "latest_round": latest_round_num,
+        "latest_round_p0": latest_round_p0,
+        "active_audit_p0_files": active_audit_p0_files,
+        "manuscript_p0_placeholders": manuscript_placeholders,
+        "reasons": reasons,
+        "next_action": (
+            f"CLEAR: P0=0 verified for {lt} loop; cleared to launch 3-referee / Tier-2 review."
+            if allowed
+            else "BLOCKED (不许带着 P0 跑三审): resolve and verify ALL P0 defects to P0=0 first, then re-run `loop_controller.py check-three-referee`."
+        ),
+    }
+
+
+def cmd_check_three_referee(args: argparse.Namespace) -> int:
+    root = daemon.normalize_local_path(args.project_root)
+    lt = _resolve_loop_type(root, args.loop_type)
+    res = evaluate_three_referee_gate(
+        root,
+        loop_type=lt,
+        manuscript_paths=list(args.manuscript or []) or None,
+        audit_files=list(args.audit_file or []) or None,
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res["allowed"] else 2
+
+
 def cmd_profile_summary(args: argparse.Namespace) -> int:
     """Format a Python cProfile .prof file into Top-N cumtime & tottime tables (stdlib pstats)."""
     prof_path = daemon.normalize_local_path(args.prof_file)
@@ -3540,6 +3785,11 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--push", action="store_true")
     sp.add_argument("--skip-codex", action="store_true")
     sp.add_argument("--skip-web", action="store_true")
+    sp.add_argument(
+        "--allow-p0-escalation",
+        action="store_true",
+        help="Override Zero-P0 gate ONLY for Code Hub Stage-2 architectural_escalation after Carbon + 2x Astra cap",
+    )
     sp.set_defaults(func=cmd_run_cycle)
 
     sp = sub.add_parser("while-loop", help="True while-loop executor running full rounds until completed, paused, or budget_exhausted")
@@ -3652,6 +3902,16 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--profile-file", help="Optional path to cProfile summary file")
     sp.add_argument("--notes", help="Concise summary of verified checks and mitigations")
     sp.set_defaults(func=cmd_record_scale_audit)
+
+    sp = sub.add_parser(
+        "check-three-referee",
+        help="Fail-closed Zero-P0 gate: blocks 3-referee panel (三审) / Kill-Argument / Tier-2 review until ALL P0s are resolved to P0=0",
+    )
+    sp.add_argument("project_root")
+    sp.add_argument("--loop-type", choices=["code", "paper"], default="paper")
+    sp.add_argument("--manuscript", action="append", help="Optional manuscript .tex/.md file or directory to scan for unresolved P0 placeholders")
+    sp.add_argument("--audit-file", action="append", help="Optional extra audit .md report path(s) to verify P0=0")
+    sp.set_defaults(func=cmd_check_three_referee)
 
     sp = sub.add_parser("profile-summary", help="Summarize a Python cProfile .prof file into Top-N cumtime & tottime hotspot tables")
     sp.add_argument("prof_file", help="Path to .prof file generated by python3 -m cProfile -o ...")

@@ -191,6 +191,13 @@ wsl -- bash -lc 'python3 "$HOME/.aris/relay-dir/loop_controller.py" next-round "
 ```
 Execute the two tracks according to the round's dominant risk and venue tier (do NOT blindly run heavy checks on tiny typo edits):
 
+> **⛔ HARD ZERO-P0 GATE BEFORE 3-REFEREE PANEL (硬红线：不许带着 P0 跑三审)**
+> - **NEVER** launch **Mode A1 (Simulated Top-Venue 3-Referee Panel / 三审)** OR **Mode B3 (ChatGPT `6 Pro` Kill-Argument)** while **ANY** P0 defect remains unresolved (`p0_count > 0`, open P0 items in `loop_state_paper.json` / `04_revision_log.md`, unresolved Codex Track B numeric/citation/repro P0s, uncompiled/broken PDF, or unresolved `<!-- DATA_NEEDED: ... -->` / `% [VERIFY]` / `TODO(P0)` placeholders)!
+> - Fix and locally verify **ALL P0s to `P0 = 0`** first, then run the fail-closed programmatic gate and proceed to 3-referee review **ONLY on exit `0` (`allowed: true`)**:
+>   ```bash
+>   wsl -- bash -lc 'python3 "$HOME/.aris/relay-dir/loop_controller.py" check-three-referee "<wsl_project_root>" --loop-type paper'
+>   ```
+
 #### Track A — Prose, Structure, Exemplar, De-AI & PDF Visual Review (`Gemini Web Neon Max`)
 - **Thread Binding**: Reuse `<project>-paper-gemini` (or create via `relay_cli.py new-thread --site gemini --project "<workspace>" --task-type paper --model "Neon" --effort max`).
 - **3-Tier Bandwidth & Context Hygiene Rule (防网页重传大 PDF & 防主脑百轮重传高清图)**:
@@ -258,3 +265,4 @@ Run on first complete draft, after major numerical/structural changes, and manda
 4. **Never patch blindly into a "拧巴" Frankenstein** — protect global narrative flow and chapter-to-chapter logical progression above local reviewer appeasement.
 5. **Never block on heavy hashing or hanging exports** — keep runs fast, incremental, and resumable (`loop_state_paper.json` + per-round `04_revision_log.md`).
 6. **Never bloat context or proxy traffic with repeated image-laden PDFs or bulk raw PNG reads in the main thread** — routine web reviews upload text-only `.tex`/`.md` (no images); bulk local image/figure audits (>3–5 images) run inside a short-lived isolated subagent on 96–110 DPI JPEGs returning plain text only; compiled PDF visual scans run only 1–2 times (core freeze + pre-submission) using a 150 DPI compressed review PDF.
+7. **Never run a 3-Referee Panel (三审) or Kill-Argument with open P0 defects (不许带着 P0 跑三审)** — ALWAYS fix, verify, and clear ALL P0 defects (`P0 = 0`, zero unresolved Track B truth/citation P0s, zero `<!-- DATA_NEEDED -->` / `% [VERIFY]` placeholders, passing `loop_controller.py check-three-referee --loop-type paper`) BEFORE invoking Mode A1 (3-Referee Panel) or Mode B3 (Kill-Argument).
