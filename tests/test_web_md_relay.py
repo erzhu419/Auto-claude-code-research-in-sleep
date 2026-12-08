@@ -2095,7 +2095,7 @@ def test_gemini_native_attach_and_inline_guard_extension_contract() -> None:
     content_js = (ext_dir / "content.js").read_text(encoding="utf-8")
     bg_js = (ext_dir / "background.js").read_text(encoding="utf-8")
 
-    assert manifest["version"] == "1.3.18"
+    assert manifest["version"] == "1.3.19"
 
     # 0. v1.3.11: Strict scoped Stop-button detection (never matches chat-history resource-card buttons)
     #    + bounded pre-send waiting loop with silent reload & early waiting_human escalation
@@ -4624,7 +4624,7 @@ def test_chatgpt_62_astra_pro_default_and_gemini_raf_promo_v1318(
     content_js = (ext_dir / "content.js").read_text(encoding="utf-8")
     bg_js = (ext_dir / "background.js").read_text(encoding="utf-8")
 
-    assert manifest["version"] == "1.3.18"
+    assert manifest["version"] == "1.3.19"
     main_world_scripts = [
         cs for cs in manifest["content_scripts"]
         if cs.get("world") == "MAIN" and cs.get("run_at") == "document_start"
@@ -4644,6 +4644,19 @@ def test_chatgpt_62_astra_pro_default_and_gemini_raf_promo_v1318(
     assert "startGeminiRafPump" in content_js
     assert "flushGeminiRafPump" in content_js
     assert "scheduleStopGeminiRafPump" in content_js
+    # v1.3.19: Per-tab bound-tag highlight (toolbar TAG badge, in-page glowing pill, popup current-match highlight)
+    popup_html = (ext_dir / "popup.html").read_text(encoding="utf-8")
+    popup_js = (ext_dir / "popup.js").read_text(encoding="utf-8")
+    assert "findBindingsForTab" in bg_js
+    assert "refreshTabBindingIndicators" in bg_js
+    assert 'text: "TAG"' in bg_js
+    assert "content_get_tab_bindings" in bg_js
+    assert "activeTabBindings" in bg_js
+    assert "aris-relay-binding-badge" in content_js
+    assert 'data-aris-overlay="1"' in content_js
+    assert "sync_binding_badge" in content_js
+    assert "bound-active" in popup_html and "current-match" in popup_html
+    assert "activeTabBindings" in popup_js and "current-match" in popup_js
     # Skills & docs default to 6.2 Astra Pro
     for rel in (
         "skills/gpt-web-review/SKILL.md",

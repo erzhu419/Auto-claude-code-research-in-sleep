@@ -320,6 +320,7 @@
     const controls = [];
     const pushIfControl = (el) => {
       if (!el || seen.has(el) || !isVisible(el)) return;
+      if (el.closest && el.closest('[data-aris-overlay="1"]')) return;
       const disabled = Boolean(el.disabled || el.getAttribute("aria-disabled") === "true");
       const text = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
       const ariaLabel = (el.getAttribute("aria-label") || "").trim();
@@ -815,7 +816,7 @@
     return Boolean(
       el &&
         el.closest(
-          'user-query, model-response, message-content, .conversation-turn, article, [data-message-author-role], [class*="resource-card"], nav, aside'
+          'user-query, model-response, message-content, .conversation-turn, article, [data-message-author-role], [class*="resource-card"], nav, aside, [data-aris-overlay="1"]'
         )
     );
   }
@@ -3275,6 +3276,12 @@
         return;
       }
 
+      if (action === "sync_binding_badge") {
+        renderArisBindingBadge(msg.aliases || [], msg.bindings || []);
+        sendResponse({ ok: true });
+        return;
+      }
+
       if (action === "stage_attachment_chunk") {
         const ok = stageAttachmentChunk(msg);
         sendResponse({ ok });
@@ -3332,7 +3339,7 @@
           visible: isVisible(el),
         }));
         const buttons = Array.from(document.querySelectorAll("button"))
-          .filter((b) => isVisible(b))
+          .filter((b) => isVisible(b) && !(b.closest && b.closest('[data-aris-overlay="1"]')))
           .slice(-40)
           .map((b) => ({
             testid: b.getAttribute("data-testid"),
@@ -4155,4 +4162,181 @@
     });
     return true; // keep async message channel open
   });
+
+  // ─── In-Page Bound-Tag Highlight Pill (Zero-Click Visibility for Bound Chats) ───
+
+  const ARIS_BADGE_ID = "aris-relay-binding-badge";
+  let arisBadgeDismissedKey = "";
+  let arisLastAliasesKey = "";
+
+  function removeArisBindingBadge() {
+    const existing = document.getElementById(ARIS_BADGE_ID);
+    if (existing && existing.parentNode) {
+      existing.parentNode.removeChild(existing);
+    }
+  }
+
+  function renderArisBindingBadge(aliases, bindings) {
+    const cleanAliases = Array.isArray(aliases)
+      ? aliases.map((a) => String(a || "").trim()).filter(Boolean)
+      : [];
+    const aliasesKey = cleanAliases.join("|");
+    const curKey = `${location.href}::${aliasesKey}`;
+
+    if (!cleanAliases.length) {
+      arisLastAliasesKey = "";
+      removeArisBindingBadge();
+      return;
+    }
+
+    // If aliases changed (e.g. user just added/updated a tag), re-show even if previously dismissed
+    if (aliasesKey !== arisLastAliasesKey) {
+      arisBadgeDismissedKey = "";
+      arisLastAliasesKey = aliasesKey;
+    }
+    if (arisBadgeDismissedKey === curKey) {
+      removeArisBindingBadge();
+      return;
+    }
+
+    let host = document.getElementById(ARIS_BADGE_ID);
+    if (!host) {
+      host = document.createElement("div");
+      host.id = ARIS_BADGE_ID;
+      host.setAttribute("data-aris-overlay", "1");
+      host.setAttribute("data-markdown-copy", "exclude");
+      Object.assign(host.style, {
+        position: "fixed",
+        top: "8px",
+        left: "50%",
+        transform: "translateX(-50%)",
+        zIndex: "2147483000",
+        pointerEvents: "none",
+        fontFamily: 'system-ui, -apple-system, "Segoe UI", sans-serif',
+      });
+      (document.body || document.documentElement).appendChild(host);
+    }
+
+    while (host.firstChild) host.removeChild(host.firstChild);
+
+    const pill = document.createElement("div");
+    pill.setAttribute("data-aris-overlay", "1");
+    Object.assign(pill.style, {
+      display: "inline-flex",
+      alignItems: "center",
+      gap: "6px",
+      padding: "4px 10px 4px 9px",
+      borderRadius: "999px",
+      background: "rgba(10, 29, 25, 0.90)",
+      border: "1.5px solid #34d399",
+      boxShadow: "0 2px 14px rgba(16, 185, 129, 0.36), 0 0 0 1px rgba(52, 211, 153, 0.22)",
+      color: "#ecfdf5",
+      fontSize: "12px",
+      lineHeight: "1.2",
+      fontWeight: "600",
+      backdropFilter: "blur(8px)",
+      WebkitBackdropFilter: "blur(8px)",
+      pointerEvents: "auto",
+      maxWidth: "70vw",
+      whiteSpace: "nowrap",
+      overflow: "hidden",
+    });
+
+    const detailTitle = Array.isArray(bindings) && bindings.length
+      ? bindings.map((b) => `${b.alias}${b.model_label ? ` (${b.model_label})` : ""}`).join(" · ")
+      : cleanAliases.join(" · ");
+    pill.title = `ARIS Web MD Relay — 当前对话已绑定标签: ${detailTitle}`;
+
+    const dot = document.createElement("span");
+    Object.assign(dot.style, {
+      width: "8px",
+      height: "8px",
+      borderRadius: "50%",
+      background: "#34d399",
+      boxShadow: "0 0 8px #34d399",
+      flexShrink: "0",
+    });
+    pill.appendChild(dot);
+
+    const prefix = document.createElement("span");
+    prefix.textContent = "已绑定标签";
+    Object.assign(prefix.style, {
+      color: "#a7f3d0",
+      fontSize: "11px",
+      fontWeight: "600",
+      flexShrink: "0",
+    });
+    pill.appendChild(prefix);
+
+    for (const alias of cleanAliases) {
+      const chip = document.createElement("span");
+      chip.textContent = alias;
+      Object.assign(chip.style, {
+        fontFamily: 'ui-monospace, Consolas, "SFMono-Regular", monospace',
+        fontSize: "11.5px",
+        fontWeight: "700",
+        padding: "1px 7px",
+        borderRadius: "999px",
+        background: "rgba(16, 185, 129, 0.28)",
+        border: "1px solid rgba(52, 211, 153, 0.65)",
+        color: "#ffffff",
+        maxWidth: "280px",
+        overflow: "hidden",
+        textOverflow: "ellipsis",
+      });
+      pill.appendChild(chip);
+    }
+
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.textContent = "×";
+    closeBtn.setAttribute("aria-label", "隐藏 ARIS 标签提示");
+    closeBtn.title = "暂时隐藏（切换对话或更新标签后会重新显示）";
+    Object.assign(closeBtn.style, {
+      marginLeft: "2px",
+      padding: "0 3px",
+      border: "none",
+      background: "transparent",
+      color: "#a7f3d0",
+      fontSize: "14px",
+      lineHeight: "1",
+      cursor: "pointer",
+      flexShrink: "0",
+    });
+    closeBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      arisBadgeDismissedKey = curKey;
+      removeArisBindingBadge();
+    });
+    pill.appendChild(closeBtn);
+
+    host.appendChild(pill);
+  }
+
+  let arisLastObservedHref = location.href;
+
+  function requestCurrentTabBindingBadge() {
+    if (!detectSite()) return;
+    sendSwMessage({ type: "content_get_tab_bindings" }).then((res) => {
+      if (res && res.ok) {
+        renderArisBindingBadge(res.aliases || [], res.bindings || []);
+      }
+    });
+  }
+
+  if (detectSite()) {
+    requestCurrentTabBindingBadge();
+    window.addEventListener("popstate", () => {
+      arisLastObservedHref = location.href;
+      requestCurrentTabBindingBadge();
+    });
+    // Lightweight SPA URL watcher (ChatGPT/Gemini use history.pushState on sidebar conversation clicks)
+    setInterval(() => {
+      if (location.href !== arisLastObservedHref) {
+        arisLastObservedHref = location.href;
+        arisBadgeDismissedKey = "";
+        requestCurrentTabBindingBadge();
+      }
+    }, 1200);
+  }
 })();

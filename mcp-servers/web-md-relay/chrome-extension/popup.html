@@ -29,6 +29,55 @@
       border-radius: 8px;
       padding: 10px;
       margin-bottom: 10px;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+    .card.bound-active {
+      border-color: #34d399;
+      box-shadow: 0 0 0 1px rgba(52, 211, 153, 0.35), 0 0 14px rgba(16, 185, 129, 0.18);
+      background: linear-gradient(180deg, rgba(16, 185, 129, 0.12) 0%, #1c2128 55%);
+    }
+    .status-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 5px;
+      margin-top: 6px;
+      padding: 5px 8px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .status-row.is-bound {
+      background: rgba(16, 185, 129, 0.18);
+      border: 1px solid rgba(52, 211, 153, 0.55);
+      color: #a7f3d0;
+    }
+    .status-row.is-unbound {
+      background: rgba(210, 153, 34, 0.12);
+      border: 1px solid rgba(210, 153, 34, 0.35);
+      color: #e3b341;
+    }
+    .tag-chip {
+      display: inline-block;
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: rgba(16, 185, 129, 0.32);
+      border: 1px solid #34d399;
+      color: #ffffff;
+      font-family: ui-monospace, Consolas, monospace;
+      font-size: 11px;
+      font-weight: 700;
+    }
+    .current-pill {
+      display: inline-block;
+      margin-left: 5px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: #10b981;
+      color: #06281e;
+      font-size: 10px;
+      font-weight: 700;
+      vertical-align: middle;
     }
     .label { font-size: 11px; color: #8b949e; margin-bottom: 4px; }
     .row { display: flex; gap: 6px; margin-top: 6px; }
@@ -58,11 +107,24 @@
       display: flex;
       justify-content: space-between;
       align-items: center;
-      padding: 5px 0;
+      padding: 6px 4px;
       border-bottom: 1px solid #262c36;
       gap: 6px;
     }
+    .binding-item.current-match {
+      background: rgba(16, 185, 129, 0.16);
+      border: 1px solid #34d399;
+      border-left: 4px solid #34d399;
+      border-radius: 6px;
+      padding: 7px 8px;
+      margin-bottom: 6px;
+      box-shadow: 0 0 10px rgba(16, 185, 129, 0.2);
+    }
+    .binding-item.current-match .mono b {
+      color: #6ee7b7;
+    }
     .binding-item:last-child { border-bottom: none; }
+    .binding-item.current-match:last-child { border-bottom: 1px solid #34d399; }
     .mono { font-family: ui-monospace, Consolas, monospace; font-size: 11px; }
     .muted { color: #8b949e; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 210px; }
     pre {
@@ -85,11 +147,12 @@
     <span id="connPill" class="pill off">OFF</span>
   </h1>
 
-  <div class="card">
+  <div id="activeCard" class="card">
     <div class="label">当前标签页绑定别名（供 Antigravity / Codex 指定续聊）</div>
     <div id="activeTabInfo" class="muted">检测中...</div>
+    <div id="activeTabTagStatus" class="status-row" style="display:none"></div>
     <div class="row">
-      <input id="aliasInput" placeholder="例如 myproj-gpt6 或 thesis-gemini" />
+      <input id="aliasInput" placeholder="例如 myproj-code-gpt 或 thesis-paper-gemini" />
       <button id="bindBtn">绑定</button>
     </div>
     <div class="row">

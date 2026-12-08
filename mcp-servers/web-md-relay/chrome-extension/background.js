@@ -20,6 +20,7 @@ let lastPongAt = 0;
 let pingTimer = null;
 let reconnectTimer = null;
 let cachedBindings = {};
+let cachedProfileId = "";
 const activeJobs = new Map(); // job_id -> { cancelled, tabId, site }
 
 // ─── 100% Silent Attachment Capture (Zero Save-As, Zero Download Bubble) ────
@@ -730,6 +731,147 @@ function isSpecificConversationUrl(url) {
   return false;
 }
 
+function findBindingsForTab(tab, bindings = cachedBindings, profileId = cachedProfileId) {
+  if (!tab) return [];
+  const tabId = tab.id != null ? tab.id : tab.tab_id;
+  const tabUrl = tab.url || "";
+  const site = tab.site || classifySite(tabUrl);
+  if (!site) return [];
+  const normTab = normalizeThreadUrl(tabUrl).toLowerCase();
+  const matched = [];
+  for (const b of Object.values(bindings || {})) {
+    if (!b || !b.alias) continue;
+    if (b.site && b.site !== site) continue;
+    const bUrl = b.thread_url || "";
+    if (bUrl && isSpecificConversationUrl(bUrl)) {
+      const normBind = normalizeThreadUrl(bUrl).toLowerCase();
+      if (normTab && (normTab === normBind || normTab.startsWith(normBind + "/"))) {
+        matched.push({ ...b, match_type: "url" });
+      }
+      continue;
+    }
+    // Non-specific URL (e.g. fresh /app or / or Project root): match by exact tab_id on same Chrome profile
+    if (tabId != null && b.tab_id != null && Number(b.tab_id) === Number(tabId)) {
+      if (!b.client_id || !profileId || b.client_id === profileId) {
+        matched.push({ ...b, match_type: "tab" });
+      }
+    }
+  }
+  matched.sort((a, b) => String(a.alias || "").localeCompare(String(b.alias || "")));
+  return matched;
+}
+
+async function ensureCachedBindingsLoaded() {
+  if (Object.keys(cachedBindings || {}).length > 0 && cachedProfileId) return;
+  try {
+    const st = await chrome.storage.local.get(["bindings", "profileId"]);
+    if (!Object.keys(cachedBindings || {}).length && st.bindings) {
+      cachedBindings = st.bindings;
+    }
+    if (!cachedProfileId && st.profileId) {
+      cachedProfileId = st.profileId;
+    }
+  } catch (_e) {}
+}
+
+async function applyTabBindingIndicator(tab) {
+  if (!tab || tab.id == null) return;
+  const tabId = tab.id;
+  const site = classifySite(tab.url);
+  if (!site) return;
+
+  await ensureCachedBindingsLoaded();
+  const matched = findBindingsForTab(tab, cachedBindings, cachedProfileId);
+  const aliases = matched.map((b) => b.alias);
+
+  // 1. Update per-tab Chrome toolbar action badge + hover tooltip
+  try {
+    let waitingHuman = false;
+    for (const j of activeJobs.values()) {
+      if (j.waitingHuman) waitingHuman = true;
+    }
+    if (!wsConnected) {
+      chrome.action.setBadgeText({ tabId, text: "OFF" });
+      chrome.action.setBadgeBackgroundColor({ tabId, color: "#C62828" });
+      chrome.action.setTitle({
+        tabId,
+        title: aliases.length
+          ? `ARIS Web MD Relay (OFF) — 已绑定标签: ${aliases.join(", ")}`
+          : "ARIS Web MD Relay (OFF)",
+      });
+    } else if (waitingHuman) {
+      chrome.action.setBadgeText({ tabId, text: "!" });
+      chrome.action.setBadgeBackgroundColor({ tabId, color: "#EF6C00" });
+      chrome.action.setTitle({
+        tabId,
+        title: aliases.length
+          ? `ARIS Web MD Relay (需要人工确认) — 已绑定标签: ${aliases.join(", ")}`
+          : "ARIS Web MD Relay (需要人工确认)",
+      });
+    } else if (activeJobs.size > 0) {
+      chrome.action.setBadgeText({ tabId, text: String(activeJobs.size) });
+      chrome.action.setBadgeBackgroundColor({ tabId, color: "#1976D2" });
+      chrome.action.setTitle({
+        tabId,
+        title: aliases.length
+          ? `ARIS Web MD Relay (运行中 ${activeJobs.size}) — 已绑定标签: ${aliases.join(", ")}`
+          : `ARIS Web MD Relay (运行中 ${activeJobs.size})`,
+      });
+    } else if (aliases.length > 0) {
+      chrome.action.setBadgeText({ tabId, text: "TAG" });
+      chrome.action.setBadgeBackgroundColor({ tabId, color: "#00B894" });
+      chrome.action.setTitle({
+        tabId,
+        title: `ARIS Web MD Relay — 当前对话已添加标签: ${aliases.join(", ")}`,
+      });
+    } else {
+      chrome.action.setBadgeText({ tabId, text: "ON" });
+      chrome.action.setBadgeBackgroundColor({ tabId, color: "#2E7D32" });
+      chrome.action.setTitle({
+        tabId,
+        title: "ARIS Web MD Relay — 当前对话未添加标签",
+      });
+    }
+  } catch (_e) {}
+
+  // 2. Push live binding state to the page's floating highlight pill (best-effort; ignores unloaded/discarded tabs)
+  if (!tab.discarded) {
+    chrome.tabs
+      .sendMessage(tabId, {
+        action: "sync_binding_badge",
+        aliases,
+        bindings: matched.map((b) => ({
+          alias: b.alias,
+          site: b.site || site,
+          model_label: b.model_label || "",
+          thread_url: b.thread_url || "",
+        })),
+      })
+      .catch(() => {});
+  }
+}
+
+async function refreshTabBindingIndicators(targetTabId = null) {
+  await ensureCachedBindingsLoaded();
+  try {
+    if (targetTabId != null) {
+      const tab = await chrome.tabs.get(targetTabId);
+      if (tab) await applyTabBindingIndicator(tab);
+      return;
+    }
+    const all = await chrome.tabs.query({
+      url: [
+        "https://chatgpt.com/*",
+        "https://chat.openai.com/*",
+        "https://gemini.google.com/*",
+      ],
+    });
+    for (const tab of all) {
+      await applyTabBindingIndicator(tab);
+    }
+  } catch (_e) {}
+}
+
 function isNonChatUtilityUrl(url) {
   const norm = normalizeThreadUrl(url).toLowerCase();
   return /^https:\/\/(chatgpt\.com|chat\.openai\.com)\/(library|images|gpts|codex|settings|auth)(\/|$)/.test(norm);
@@ -871,6 +1013,7 @@ async function connectWS() {
           profileId = `prof-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
           await chrome.storage.local.set({ profileId });
         }
+        cachedProfileId = profileId;
       } catch (_e) {}
       sendWS({
         type: "hello",
@@ -938,6 +1081,7 @@ function scheduleReconnect() {
 function refreshBadgeForJobs() {
   if (!wsConnected) {
     updateBadge("OFF", "#C62828");
+    refreshTabBindingIndicators().catch(() => {});
     return;
   }
   let waitingHuman = false;
@@ -951,6 +1095,7 @@ function refreshBadgeForJobs() {
   } else {
     updateBadge("ON", "#2E7D32");
   }
+  refreshTabBindingIndicators().catch(() => {});
 }
 
 async function runRelayJob(msg) {
@@ -1930,7 +2075,11 @@ async function handleDaemonMessage(msg) {
   const type = msg.type;
   if (type === "hello_ack" || type === "bindings_sync") {
     cachedBindings = msg.bindings || {};
+    if (msg.client_id) {
+      cachedProfileId = String(msg.client_id);
+    }
     await chrome.storage.local.set({ bindings: cachedBindings });
+    await refreshTabBindingIndicators();
     return;
   }
   if (type === "pong") {
@@ -2447,11 +2596,37 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       .catch(() => sendResponse({ ok: true }));
     return true;
   }
+  if (msg && msg.type === "content_get_tab_bindings") {
+    const tab = sender && sender.tab;
+    if (!tab || tab.id == null) {
+      sendResponse({ ok: false, aliases: [], bindings: [] });
+      return false;
+    }
+    (async () => {
+      await ensureCachedBindingsLoaded();
+      const matched = findBindingsForTab(tab, cachedBindings, cachedProfileId);
+      const aliases = matched.map((b) => b.alias);
+      applyTabBindingIndicator(tab).catch(() => {});
+      sendResponse({
+        ok: true,
+        aliases,
+        bindings: matched.map((b) => ({
+          alias: b.alias,
+          site: b.site || classifySite(tab.url),
+          model_label: b.model_label || "",
+          thread_url: b.thread_url || "",
+        })),
+      });
+    })().catch(() => sendResponse({ ok: false, aliases: [], bindings: [] }));
+    return true;
+  }
   (async () => {
     if (msg.type === "popup_get_state") {
+      await ensureCachedBindingsLoaded();
       const cfg = await loadConfig();
       const tabs = await listSupportedTabs();
       const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      const activeMatched = activeTab ? findBindingsForTab(activeTab, cachedBindings, cachedProfileId) : [];
       sendResponse({
         connected: wsConnected,
         port: cfg.port,
@@ -2467,6 +2642,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               title: activeTab.title || "",
             }
           : null,
+        activeTabBindings: activeMatched.map((b) => b.alias),
         activeJobCount: activeJobs.size,
       });
       return;
@@ -2527,9 +2703,13 @@ async function broadcastTabs() {
 }
 
 chrome.tabs.onRemoved.addListener(() => broadcastTabs());
-chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
+chrome.tabs.onActivated.addListener(({ tabId }) => {
+  refreshTabBindingIndicators(tabId).catch(() => {});
+});
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if ((changeInfo.status === "complete" || changeInfo.url) && classifySite(tab.url)) {
     broadcastTabs();
+    applyTabBindingIndicator(tab).catch(() => {});
   }
 });
 
