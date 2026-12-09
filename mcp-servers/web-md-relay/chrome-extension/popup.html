@@ -6,7 +6,7 @@
   <style>
     * { box-sizing: border-box; }
     body {
-      width: 340px;
+      width: 372px;
       margin: 0;
       padding: 12px;
       font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
@@ -22,6 +22,12 @@
       font-weight: 600;
     }
     .ok { background: #1b4332; color: #74c69d; }
+    .busy {
+      background: rgba(56, 139, 253, 0.25);
+      border: 1px solid #58a6ff;
+      color: #79c0ff;
+      box-shadow: 0 0 10px rgba(56, 139, 253, 0.35);
+    }
     .off { background: #4a1c1c; color: #f28b82; }
     .card {
       background: #1c2128;
@@ -35,6 +41,11 @@
       border-color: #34d399;
       box-shadow: 0 0 0 1px rgba(52, 211, 153, 0.35), 0 0 14px rgba(16, 185, 129, 0.18);
       background: linear-gradient(180deg, rgba(16, 185, 129, 0.12) 0%, #1c2128 55%);
+    }
+    .card.busy-card {
+      border-color: #58a6ff;
+      box-shadow: 0 0 0 1px rgba(88, 166, 255, 0.4), 0 0 14px rgba(56, 139, 253, 0.22);
+      background: linear-gradient(180deg, rgba(56, 139, 253, 0.14) 0%, #1c2128 55%);
     }
     .status-row {
       display: flex;
@@ -79,7 +90,54 @@
       font-weight: 700;
       vertical-align: middle;
     }
+    @keyframes arisBusyPulse {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(88, 166, 255, 0.55); }
+      50% { box-shadow: 0 0 8px 2px rgba(88, 166, 255, 0.35); }
+    }
+    .busy-pill {
+      display: inline-block;
+      margin-left: 5px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: #2563eb;
+      border: 1px solid #60a5fa;
+      color: #eff6ff;
+      font-size: 10px;
+      font-weight: 700;
+      vertical-align: middle;
+      animation: arisBusyPulse 2s ease-in-out infinite;
+    }
+    .busy-count-pill {
+      display: inline-block;
+      margin-left: 6px;
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: rgba(37, 99, 235, 0.28);
+      border: 1px solid #58a6ff;
+      color: #93c5fd;
+      font-size: 10px;
+      font-weight: 700;
+    }
+    .unbound-pill {
+      display: inline-block;
+      margin-left: 5px;
+      padding: 1px 5px;
+      border-radius: 999px;
+      background: rgba(148, 163, 184, 0.2);
+      border: 1px solid rgba(148, 163, 184, 0.45);
+      color: #cbd5e1;
+      font-size: 10px;
+      font-weight: 600;
+      vertical-align: middle;
+    }
+    .section-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 6px;
+    }
     .label { font-size: 11px; color: #8b949e; margin-bottom: 4px; }
+    .section-header .label { margin-bottom: 0; }
     .row { display: flex; gap: 6px; margin-top: 6px; }
     input {
       width: 100%;
@@ -102,20 +160,35 @@
     }
     button.secondary { background: #30363d; color: #e6edf3; }
     button.danger { background: #8b2635; padding: 3px 7px; font-size: 11px; }
+    button.jump {
+      background: rgba(37, 99, 235, 0.25);
+      border: 1px solid rgba(96, 165, 250, 0.55);
+      color: #bfdbfe;
+      padding: 3px 7px;
+      font-size: 11px;
+    }
     button:disabled { opacity: 0.5; cursor: not-allowed; }
+    #bindingsList {
+      max-height: 360px;
+      overflow-y: auto;
+      padding-right: 2px;
+    }
     .binding-item {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      padding: 6px 4px;
+      padding: 6px 5px;
       border-bottom: 1px solid #262c36;
       gap: 6px;
+      border-radius: 6px;
+      transition: background 0.15s ease, border-color 0.15s ease;
     }
+    .binding-item.clickable { cursor: pointer; }
+    .binding-item.clickable:hover { background: rgba(139, 148, 158, 0.08); }
     .binding-item.current-match {
       background: rgba(16, 185, 129, 0.16);
       border: 1px solid #34d399;
       border-left: 4px solid #34d399;
-      border-radius: 6px;
       padding: 7px 8px;
       margin-bottom: 6px;
       box-shadow: 0 0 10px rgba(16, 185, 129, 0.2);
@@ -123,10 +196,50 @@
     .binding-item.current-match .mono b {
       color: #6ee7b7;
     }
+    .binding-item.busy-active {
+      background: rgba(37, 99, 235, 0.18);
+      border: 1px solid #58a6ff;
+      border-left: 4px solid #3b82f6;
+      padding: 7px 8px;
+      margin-bottom: 6px;
+      box-shadow: 0 0 12px rgba(59, 130, 246, 0.28);
+    }
+    .binding-item.busy-active:hover {
+      background: rgba(37, 99, 235, 0.25);
+    }
+    .binding-item.busy-active .mono b {
+      color: #79c0ff;
+    }
+    .binding-item.busy-active .meta-line {
+      color: #93c5fd;
+    }
     .binding-item:last-child { border-bottom: none; }
     .binding-item.current-match:last-child { border-bottom: 1px solid #34d399; }
-    .mono { font-family: ui-monospace, Consolas, monospace; font-size: 11px; }
-    .muted { color: #8b949e; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 210px; }
+    .binding-item.busy-active:last-child { border-bottom: 1px solid #58a6ff; }
+    .item-left { min-width: 0; flex: 1; }
+    .mono {
+      font-family: ui-monospace, Consolas, monospace;
+      font-size: 11px;
+      word-break: break-all;
+      line-height: 1.35;
+    }
+    .muted {
+      color: #8b949e;
+      font-size: 11px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 265px;
+    }
+    .meta-line {
+      color: #7d8590;
+      font-size: 10px;
+      margin-top: 2px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 265px;
+    }
     pre {
       background: #0d1117;
       border: 1px solid #30363d;
@@ -162,7 +275,11 @@
   </div>
 
   <div class="card">
-    <div class="label">已绑定的项目会话 (<span id="bindCount">0</span>)</div>
+    <div class="section-header">
+      <div class="label">
+        已绑定的项目会话 (<span id="bindCount">0</span>)<span id="busyCountPill" class="busy-count-pill" style="display:none"></span>
+      </div>
+    </div>
     <div id="bindingsList" class="muted">暂无绑定</div>
   </div>
 

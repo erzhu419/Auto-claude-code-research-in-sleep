@@ -2095,7 +2095,7 @@ def test_gemini_native_attach_and_inline_guard_extension_contract() -> None:
     content_js = (ext_dir / "content.js").read_text(encoding="utf-8")
     bg_js = (ext_dir / "background.js").read_text(encoding="utf-8")
 
-    assert manifest["version"] == "1.3.20"
+    assert manifest["version"] == "1.3.21"
 
     # 0. v1.3.11: Strict scoped Stop-button detection (never matches chat-history resource-card buttons)
     #    + bounded pre-send waiting loop with silent reload & early waiting_human escalation
@@ -4645,7 +4645,7 @@ def test_chatgpt_62_astra_pro_default_and_gemini_raf_promo_v1318(
     content_js = (ext_dir / "content.js").read_text(encoding="utf-8")
     bg_js = (ext_dir / "background.js").read_text(encoding="utf-8")
 
-    assert manifest["version"] == "1.3.20"
+    assert manifest["version"] == "1.3.21"
     main_world_scripts = [
         cs for cs in manifest["content_scripts"]
         if cs.get("world") == "MAIN" and cs.get("run_at") == "document_start"
@@ -4685,6 +4685,10 @@ def test_chatgpt_62_astra_pro_default_and_gemini_raf_promo_v1318(
     assert "sync_binding_badge" in content_js
     assert "bound-active" in popup_html and "current-match" in popup_html
     assert "activeTabBindings" in popup_js and "current-match" in popup_js
+    # v1.3.21: Unified blue BUSY highlight (bound + unbound across all profiles) & last-activity timestamp
+    assert "busy-active" in popup_html and "busy-pill" in popup_html and "busyCountPill" in popup_html
+    assert "bindingActivity" in bg_js and "popup_focus_tab" in bg_js and "/api/status" in bg_js
+    assert "busy-active" in popup_js and "formatLastActivity" in popup_js and "unbound_busy" in popup_js
     # Skills & docs default to 6.2 Astra Pro
     for rel in (
         "skills/gpt-web-review/SKILL.md",
@@ -5225,6 +5229,113 @@ def test_same_account_inplace_upgrade_legacy_6pro_to_62_astra_pro(
         to.cancel()
         w_m.close()
         w_o.close()
+        await server.stop()
+
+    asyncio.run(scenario())
+
+
+def test_status_snapshot_exposes_binding_activity_and_active_job_titles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify daemon status_snapshot exposes binding_activity last-used timestamps and active_jobs tab_title."""
+    monkeypatch.setattr(daemon, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(daemon, "JOBS_DIR", tmp_path / "state" / "jobs")
+    monkeypatch.setattr(daemon, "BINDINGS_FILE", tmp_path / "state" / "bindings.json")
+    monkeypatch.setattr(daemon, "PROFILE_COOLDOWNS_FILE", tmp_path / "state" / "profile_cooldowns.json")
+    monkeypatch.setattr(daemon, "PID_FILE", tmp_path / "state" / "daemon.pid")
+    daemon.ensure_state_dir()
+
+    token = "popup-busy-activity-token"
+    hub = daemon.RelayHub(token=token)
+    server = daemon.RelayServer(hub=hub, host="127.0.0.1", port=0)
+
+    bound_url = "https://chatgpt.com/c/conv-bound-busy"
+    adhoc_url = "https://gemini.google.com/app/conv-adhoc-busy"
+    hub._upsert_binding(
+        "proj-alpha-gpt",
+        site="chatgpt",
+        tab_id=301,
+        thread_url=bound_url,
+        title="Alpha Review Thread",
+        model_label="6.2 Astra Pro",
+        client_id="prof-a",
+    )
+
+    async def scenario() -> None:
+        await server.start()
+        r_a, w_a, st = await ws_connect("127.0.0.1", server.port, f"/ws?token={token}")
+        assert st == 101
+        await ws_send_masked_text(
+            w_a,
+            json.dumps({
+                "type": "hello",
+                "version": "1.3.21",
+                "profile_id": "prof-a",
+                "tabs": [
+                    {"tab_id": 301, "site": "chatgpt", "url": bound_url, "title": "Alpha Review Thread"},
+                    {"tab_id": 302, "site": "gemini", "url": adhoc_url, "title": "Adhoc Gemini Paper Check"},
+                ],
+            }),
+        )
+        assert (await ws_recv_server_text(r_a))["type"] == "hello_ack"
+
+        # Inject one active bound job and one active unbound job (no completion yet)
+        now = time.time()
+        j_bound = daemon.RelayJob(
+            job_id="job-bound-1",
+            kind="send",
+            state="generating",
+            created_at=now - 42,
+            updated_at=now - 2,
+            target={"alias": "proj-alpha-gpt", "site": "chatgpt", "tab_id": 301, "thread_url": bound_url},
+            prompt="audit",
+            mode="auto",
+            attachment_paths=[],
+            output_md=str(tmp_path / "a.md"),
+            timeout_sec=600,
+            stable_sec=6.0,
+            site="chatgpt",
+            tab_id=301,
+            thread_url=bound_url,
+            client_id="prof-a",
+            model_label="6.2 Astra Pro",
+            current_chars=1280,
+        )
+        j_adhoc = daemon.RelayJob(
+            job_id="job-adhoc-2",
+            kind="send",
+            state="sending",
+            created_at=now - 10,
+            updated_at=now - 1,
+            target={"site": "gemini", "tab_id": 302, "thread_url": adhoc_url},
+            prompt="review",
+            mode="auto",
+            attachment_paths=[],
+            output_md=str(tmp_path / "b.md"),
+            timeout_sec=600,
+            stable_sec=6.0,
+            site="gemini",
+            tab_id=302,
+            thread_url=adhoc_url,
+            client_id="prof-a",
+            model_label="Neon 高",
+        )
+        hub.jobs[j_bound.job_id] = j_bound
+        hub.jobs[j_adhoc.job_id] = j_adhoc
+        hub._touch_binding_activity(j_bound, now - 2)
+
+        snap = hub.status_snapshot()
+        assert "binding_activity" in snap
+        act = snap["binding_activity"]["proj-alpha-gpt"]
+        assert act["last_activity_at"] is not None and act["last_activity_at"] >= now - 3
+        assert act["last_job_kind"] == "send"
+        assert act["last_state"] == "generating"
+
+        by_id = {j["job_id"]: j for j in snap["active_jobs"]}
+        assert by_id["job-bound-1"]["tab_title"] == "Alpha Review Thread"
+        assert by_id["job-adhoc-2"]["tab_title"] == "Adhoc Gemini Paper Check"
+
+        w_a.close()
         await server.stop()
 
     asyncio.run(scenario())

@@ -1100,17 +1100,41 @@ function refreshBadgeForJobs() {
 
 async function runRelayJob(msg) {
   const jobId = msg.job_id;
-  const ctx = { cancelled: false, waitingHuman: false, tabId: null, site: null };
+  const targetObj = msg.target || {};
+  const ctx = {
+    cancelled: false,
+    waitingHuman: false,
+    tabId: targetObj.tab_id != null ? Number(targetObj.tab_id) : null,
+    site: targetObj.site || null,
+    alias: targetObj.alias || null,
+    threadUrl: targetObj.thread_url || null,
+    title: "",
+    kind: msg.kind || "send",
+    state: "dispatching",
+    startedAt: Date.now() / 1000,
+    currentChars: 0,
+    detail: "",
+  };
   let unfocusedPrevTab = null;
   activeJobs.set(jobId, ctx);
   refreshBadgeForJobs();
 
-  const emit = (payload) => sendWS({ type: "job_event", job_id: jobId, ...payload });
+  const emit = (payload) => {
+    if (payload && payload.state) ctx.state = payload.state;
+    if (payload && payload.thread_url) ctx.threadUrl = payload.thread_url;
+    if (payload && payload.tab_id != null) ctx.tabId = Number(payload.tab_id);
+    if (payload && payload.site) ctx.site = payload.site;
+    if (payload && typeof payload.current_chars === "number") ctx.currentChars = payload.current_chars;
+    if (payload && payload.detail) ctx.detail = String(payload.detail);
+    sendWS({ type: "job_event", job_id: jobId, ...payload });
+  };
 
   try {
-    const tab = await resolveTargetTab(msg.target || {});
+    const tab = await resolveTargetTab(targetObj);
     ctx.tabId = tab.tab_id;
     ctx.site = tab.site;
+    if (tab.url) ctx.threadUrl = tab.url;
+    if (tab.title) ctx.title = tab.title;
 
     // Prevent Chrome from discarding this background tab while Pro thinks
     try {
@@ -2630,13 +2654,82 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const cfg = await loadConfig();
       const tabs = await listSupportedTabs();
       const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+
+      // Pull daemon-wide status (all Chrome profiles' active_jobs + binding_activity) with fast timeout
+      let daemonStatus = null;
+      if (wsConnected && cfg.token) {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 1500);
+        try {
+          const resp = await fetch(`http://127.0.0.1:${cfg.port}/api/status`, {
+            method: "GET",
+            headers: { "X-Relay-Token": cfg.token },
+            cache: "no-store",
+            signal: ctrl.signal,
+          });
+          if (resp.ok) {
+            const data = await resp.json();
+            if (data && data.ok) {
+              daemonStatus = data;
+              if (data.bindings && typeof data.bindings === "object") {
+                cachedBindings = data.bindings;
+              }
+            }
+          }
+        } catch (_stErr) {
+          // Graceful fallback to local cachedBindings & local activeJobs
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+
       const activeMatched = activeTab ? findBindingsForTab(activeTab, cachedBindings, cachedProfileId) : [];
+
+      // Merge daemon-wide active_jobs with local activeJobs (deduped by job_id)
+      const mergedActiveJobs = [];
+      const seenJobIds = new Set();
+      if (daemonStatus && Array.isArray(daemonStatus.active_jobs)) {
+        for (const j of daemonStatus.active_jobs) {
+          if (!j || !j.job_id || seenJobIds.has(j.job_id)) continue;
+          seenJobIds.add(j.job_id);
+          mergedActiveJobs.push(j);
+        }
+      }
+      const nowSec = Date.now() / 1000;
+      for (const [jid, ctx] of activeJobs.entries()) {
+        if (seenJobIds.has(jid)) continue;
+        seenJobIds.add(jid);
+        mergedActiveJobs.push({
+          job_id: jid,
+          kind: ctx.kind || "send",
+          state: ctx.waitingHuman ? "waiting_human" : (ctx.state || "generating"),
+          site: ctx.site || null,
+          tab_id: ctx.tabId,
+          thread_url: ctx.threadUrl || null,
+          client_id: cachedProfileId || null,
+          target: {
+            alias: ctx.alias || null,
+            site: ctx.site || null,
+            tab_id: ctx.tabId,
+            thread_url: ctx.threadUrl || null,
+          },
+          tab_title: ctx.title || "",
+          elapsed_sec: Math.max(0, Math.round((nowSec - (ctx.startedAt || nowSec)) * 10) / 10),
+          current_chars: Number(ctx.currentChars || 0),
+          phase_detail: ctx.detail || "",
+          created_at: ctx.startedAt || nowSec,
+        });
+      }
+
       sendResponse({
         connected: wsConnected,
         port: cfg.port,
         hasToken: Boolean(cfg.token),
         tokenPreview: cfg.token ? cfg.token.slice(0, 8) + "…" : "",
+        profileId: cachedProfileId || null,
         bindings: cachedBindings,
+        bindingActivity: (daemonStatus && daemonStatus.binding_activity) || {},
+        activeJobs: mergedActiveJobs,
         tabs,
         activeTab: activeTab
           ? {
@@ -2647,8 +2740,37 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             }
           : null,
         activeTabBindings: activeMatched.map((b) => b.alias),
-        activeJobCount: activeJobs.size,
+        activeJobCount: mergedActiveJobs.length,
+        serverNow: nowSec,
       });
+      return;
+    }
+    if (msg.type === "popup_focus_tab") {
+      try {
+        const tabs = await listSupportedTabs();
+        let hit = null;
+        if (msg.tab_id != null) {
+          hit = tabs.find((t) => Number(t.tab_id) === Number(msg.tab_id)) || null;
+        }
+        if (!hit && msg.thread_url) {
+          const want = normalizeThreadUrl(msg.thread_url);
+          if (want && isSpecificConversationUrl(want)) {
+            hit =
+              tabs.find((t) => {
+                const tu = normalizeThreadUrl(t.url);
+                return tu === want || tu.startsWith(want + "/") || want.startsWith(tu + "/");
+              }) || null;
+          }
+        }
+        if (!hit) {
+          sendResponse({ ok: false, reason: "not_in_this_profile" });
+          return;
+        }
+        await chrome.tabs.update(hit.tab_id, { active: true });
+        sendResponse({ ok: true, tab_id: hit.tab_id });
+      } catch (err) {
+        sendResponse({ ok: false, error: String(err) });
+      }
       return;
     }
     if (msg.type === "popup_save_config") {

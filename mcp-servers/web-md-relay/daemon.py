@@ -1585,6 +1585,7 @@ class RelayHub:
                 )
             prev_threads = prev_threads[-50:]
 
+        now_ts = time.time()
         entry: dict[str, Any] = {
             "alias": alias,
             "site": site or old.get("site"),
@@ -1592,8 +1593,13 @@ class RelayHub:
             "thread_url": thread_url or old_url,
             "title": title or old.get("title", ""),
             "model_label": model_label or old.get("model_label"),
-            "updated_at": time.time(),
+            "updated_at": now_ts,
         }
+        prev_used = old.get("last_used_at")
+        if isinstance(prev_used, (int, float)) and prev_used > 0:
+            entry["last_used_at"] = prev_used
+        if old.get("last_job_kind"):
+            entry["last_job_kind"] = old.get("last_job_kind")
         cid = client_id or old.get("client_id")
         if cid:
             entry["client_id"] = cid
@@ -1607,6 +1613,60 @@ class RelayHub:
         )
         self._save_bindings()
         return entry
+
+    @staticmethod
+    def _norm_thread_url(url: str | None) -> str:
+        return str(url or "").split("?")[0].split("#")[0].rstrip("/").lower()
+
+    def _find_matching_binding_aliases(
+        self,
+        *,
+        alias: str | None = None,
+        thread_url: str | None = None,
+        client_id: str | None = None,
+        tab_id: int | None = None,
+    ) -> list[str]:
+        matched: list[str] = []
+        if alias and alias in self.bindings:
+            matched.append(alias)
+        u_norm = self._norm_thread_url(thread_url)
+        u_specific = bool(u_norm and is_specific_conversation_url(u_norm))
+        for k, b in self.bindings.items():
+            if k in matched or not isinstance(b, dict):
+                continue
+            b_norm = self._norm_thread_url(b.get("thread_url"))
+            if u_specific and b_norm and (b_norm == u_norm or u_norm.startswith(b_norm + "/") or b_norm.startswith(u_norm + "/")):
+                matched.append(k)
+                continue
+            if (
+                tab_id is not None
+                and b.get("tab_id") is not None
+                and int(b["tab_id"]) == int(tab_id)
+                and (not client_id or not b.get("client_id") or b.get("client_id") == client_id)
+            ):
+                matched.append(k)
+        return matched
+
+    def _touch_binding_activity(self, job: RelayJob, ts: float | None = None) -> None:
+        stamp = float(ts if ts is not None else time.time())
+        aliases = self._find_matching_binding_aliases(
+            alias=job.target.get("alias"),
+            thread_url=job.thread_url or job.target.get("thread_url"),
+            client_id=job.client_id or job.target.get("client_id"),
+            tab_id=job.tab_id if job.tab_id is not None else job.target.get("tab_id"),
+        )
+        changed = False
+        for a in aliases:
+            b = self.bindings.get(a)
+            if not isinstance(b, dict):
+                continue
+            cur = float(b.get("last_used_at") or 0.0)
+            if stamp >= cur:
+                b["last_used_at"] = stamp
+                b["last_job_kind"] = job.kind
+                changed = True
+        if changed:
+            self._save_bindings()
 
     async def create_and_bind_thread(
         self,
@@ -2526,6 +2586,7 @@ class RelayHub:
                     job.phase_detail = "saved markdown output"
                 job.waiting_reason = None
                 job.finished_at = time.time()
+                self._touch_binding_activity(job, job.finished_at)
             except Exception as exc:
                 job.state = "error"
                 job.error = f"failed writing output_md: {exc}"
@@ -3635,6 +3696,7 @@ class RelayHub:
                     else:
                         job.phase_detail = "dispatching to Chrome extension"
                     self._notify_job(job)
+                    self._touch_binding_activity(job, time.time())
 
                     # Strip textContent before sending over WS unless auto fallback needs it
                     wire_atts = []
@@ -3842,7 +3904,76 @@ class RelayHub:
     def status_snapshot(self) -> dict[str, Any]:
         active_clients = self._active_clients()
         connected = bool(active_clients)
-        active = [j.to_public() for j in self.jobs.values() if j.state not in {"done", "error", "cancelled"}]
+        tab_title_by_key: dict[tuple[str, int], str] = {}
+        tab_title_by_url: dict[str, str] = {}
+        for t in self.tabs:
+            title = str(t.get("title") or "").strip()
+            if not title:
+                continue
+            cid = str(t.get("client_id") or "")
+            tid = t.get("tab_id")
+            if cid and tid is not None:
+                tab_title_by_key[(cid, int(tid))] = title
+            nu = self._norm_thread_url(t.get("url"))
+            if nu and is_specific_conversation_url(nu):
+                tab_title_by_url[nu] = title
+
+        active: list[dict[str, Any]] = []
+        for j in self.jobs.values():
+            if j.state in {"done", "error", "cancelled"}:
+                continue
+            pub = j.to_public()
+            title = ""
+            j_cid = str(j.client_id or j.target.get("client_id") or "")
+            j_tid = j.tab_id if j.tab_id is not None else j.target.get("tab_id")
+            if j_cid and j_tid is not None:
+                title = tab_title_by_key.get((j_cid, int(j_tid)), "")
+            if not title:
+                nu = self._norm_thread_url(j.thread_url or j.target.get("thread_url"))
+                if nu:
+                    title = tab_title_by_url.get(nu, "")
+            if not title:
+                al = j.target.get("alias")
+                if al and al in self.bindings:
+                    title = str(self.bindings[al].get("title") or "")
+            pub["tab_title"] = title
+            active.append(pub)
+
+        binding_activity: dict[str, dict[str, Any]] = {}
+        for a, b in self.bindings.items():
+            if not isinstance(b, dict):
+                continue
+            last_ts = max(
+                float(b.get("last_used_at") or 0.0),
+                float(b.get("updated_at") or 0.0),
+            )
+            binding_activity[a] = {
+                "last_activity_at": last_ts if last_ts > 0 else None,
+                "last_job_kind": b.get("last_job_kind"),
+                "last_state": None,
+            }
+        for j in self.jobs.values():
+            ts = float(j.finished_at or j.updated_at or j.created_at or 0.0)
+            if ts <= 0:
+                continue
+            for a in self._find_matching_binding_aliases(
+                alias=j.target.get("alias"),
+                thread_url=j.thread_url or j.target.get("thread_url"),
+                client_id=j.client_id or j.target.get("client_id"),
+                tab_id=j.tab_id if j.tab_id is not None else j.target.get("tab_id"),
+            ):
+                rec = binding_activity.get(a)
+                if rec is None:
+                    continue
+                cur = float(rec.get("last_activity_at") or 0.0)
+                if ts >= cur:
+                    rec["last_activity_at"] = ts
+                    rec["last_job_kind"] = j.kind
+                    rec["last_state"] = j.state
+                elif rec.get("last_state") is None:
+                    rec["last_job_kind"] = rec.get("last_job_kind") or j.kind
+                    rec["last_state"] = j.state
+
         recent = sorted(self.jobs.values(), key=lambda j: j.created_at, reverse=True)[:10]
         return {
             "ok": True,
@@ -3874,6 +4005,7 @@ class RelayHub:
             ),
             "open_tabs_count": len(self.tabs),
             "bindings": self.bindings,
+            "binding_activity": binding_activity,
             "active_jobs": active,
             "recent_jobs": [j.to_public() for j in recent],
         }
