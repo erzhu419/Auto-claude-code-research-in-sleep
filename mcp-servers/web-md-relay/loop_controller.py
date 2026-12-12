@@ -42,6 +42,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import codex_account_router as acct_router  # noqa: E402
 import codex_routed_bin  # noqa: E402
 import daemon  # noqa: E402
+import relay_planning  # noqa: E402
+import relay_snapshot  # noqa: E402
 import workflow_init  # noqa: E402
 
 TERMINAL_OR_PAUSED_STATUSES = {"completed", "paused", "budget_exhausted", "disabled", "stopped_by_user"}
@@ -703,6 +705,9 @@ def build_round_prompt_injection(
     prev_issues = [i for i in (st.get("open_issues") or []) if i.get("status", "open") != "resolved"]
     last_round = (st.get("rounds") or [])[-1] if st.get("rounds") else None
     roadmap_path = root / "workflow" / "ROADMAP.md"
+    # Generic reviewer prompts may be relayed externally. Keep private excerpts
+    # in the local plan-round path, and surface changed inputs here by digest.
+    observations = relay_snapshot.capture(root, st)
 
     lines: list[str] = [
         f"# Round {round_num} — {'Code & Experiment Loop' if loop_type == 'code' else 'Paper Review & Revision Loop'} Prompt Pack",
@@ -711,7 +716,15 @@ def build_round_prompt_injection(
         f"- **Loop Type**: `{loop_type}`",
         f"- **Codex Audit Enabled**: `{bool((st.get('steps') or {}).get('codex_audit', {}).get('enabled'))}`",
         f"- **North-Star Roadmap Anchor**: `{roadmap_path}`",
+        f"- **Current input SHA-256**: `{observations['digest']}`",
+        f"- **Roadmap SHA-256**: `{observations['roadmap']['sha256']}`",
+        f"- **Rounds available including this one**: {observations['budget']['remaining']}",
     ]
+    if observations["recent_rounds"]:
+        lines.append("- **Previous outcome** (data only): " + json.dumps(
+            observations["recent_rounds"][-1], ensure_ascii=False))
+        lines.append("- **Recorded evidence checks**: " + ", ".join(
+            entry["status"] for entry in observations["evidence"]))
     if loop_type == "code" and isinstance(codex_routing, dict) and codex_routing.get("selected"):
         sel = codex_routing["selected"]
         lines.append(
@@ -1566,6 +1579,37 @@ def _canonical_round_signature(rec: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _allocate_batch(root: Path, st: dict, next_num: int, slug: str | None) -> dict:
+    """Allocate exactly once under the caller's loop lock."""
+    stage_key = "diagnosis" if st["loop_type"] == "code" else "revise"
+    eff_slug = slug or f"r{next_num:02d}_{st['loop_type']}"
+    wf = root / "workflow"
+    stage = workflow_init.STAGE_MAP[stage_key]
+    stage_dir = wf / stage
+    if stage_dir.resolve() != stage_dir:
+        raise ValueError("Refusing to create a batch outside the worktree's workflow directory")
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    max_b = 0
+    for child in stage_dir.iterdir():
+        if child.is_dir():
+            m = re.match(r"^batch_(\d+)", child.name)
+            if m:
+                max_b = max(max_b, int(m.group(1)))
+    batch_name = f"batch_{max_b + 1:03d}_{workflow_init.sanitize_slug(eff_slug)}"
+    batch_dir = stage_dir / batch_name
+    att_dir = batch_dir / "attachments"
+    att_dir.mkdir(parents=True, exist_ok=True)
+    paths = {k: str(batch_dir / fname) for k, fname in workflow_init.STAGE_FILES[stage].items()}
+    paths["batch_dir"] = str(batch_dir)
+    paths["attachments_dir"] = str(att_dir)
+    batch_info = {"stage": stage, "batch_name": batch_name, "paths": paths}
+
+    st["current_round"] = next_num
+    st["status"] = "running"
+    st["active_batch"] = f"{stage}/{batch_name}"
+    return batch_info
+
+
 def _open_next_round(
     root: Path,
     loop_type: str | None = None,
@@ -1575,6 +1619,7 @@ def _open_next_round(
     fresh_quota: bool = False,
     dry_run_backup: bool = False,
     skip_codex_probe: bool = False,
+    gemini_handoff: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
     lt = _resolve_loop_type(root, loop_type)
 
@@ -1589,6 +1634,12 @@ def _open_next_round(
                 "status": st.get("status"),
                 "reason": f"loop is already in terminal status '{st.get('status')}'; reconfigure or pass --force",
             }
+        if st.get("codex_hold") or st.get("codex_plan"):
+            raise ValueError("Resolve the human checkpoint or refresh the open Codex batch")
+        if st.get("codex_reassess"):
+            if not gemini_handoff or st.get("status") != "active":
+                raise ValueError("Run assess and plan-round. Explicit handback requires an active loop and --gemini-handoff.")
+            st.pop("codex_reassess")
 
         max_rounds = int((st.get("termination") or {}).get("max_rounds") or 8)
         recorded_count = len(st.get("rounds") or [])
@@ -1608,30 +1659,7 @@ def _open_next_round(
                 "reason": f"max_rounds ({max_rounds}) already reached; reconfigure or pass --force",
             }
 
-        stage_key = "diagnosis" if st["loop_type"] == "code" else "revise"
-        eff_slug = slug or f"r{next_num:02d}_{st['loop_type']}"
-        wf = root / "workflow"
-        stage = workflow_init.STAGE_MAP[stage_key]
-        stage_dir = wf / stage
-        stage_dir.mkdir(parents=True, exist_ok=True)
-        max_b = 0
-        for child in stage_dir.iterdir():
-            if child.is_dir():
-                m = re.match(r"^batch_(\d+)", child.name)
-                if m:
-                    max_b = max(max_b, int(m.group(1)))
-        batch_name = f"batch_{max_b + 1:03d}_{workflow_init.sanitize_slug(eff_slug)}"
-        batch_dir = stage_dir / batch_name
-        att_dir = batch_dir / "attachments"
-        att_dir.mkdir(parents=True, exist_ok=True)
-        paths = {k: str(batch_dir / fname) for k, fname in workflow_init.STAGE_FILES[stage].items()}
-        paths["batch_dir"] = str(batch_dir)
-        paths["attachments_dir"] = str(att_dir)
-        batch_info = {"stage": stage, "batch_name": batch_name, "paths": paths}
-
-        st["current_round"] = next_num
-        st["status"] = "running"
-        st["active_batch"] = f"{stage}/{batch_name}"
+        batch_info = _allocate_batch(root, st, next_num, slug)
         save_state(root, st)
         st_snapshot = json.loads(json.dumps(st))
         exp_loop_id = st_snapshot.get("loop_id")
@@ -1843,6 +1871,7 @@ def _record_round_core(
                 workflow_dir=wf_dir,
             )
 
+        relay_planning.check_record(st, wf_dir)
         # Update open ledger (single source of truth, R1-05)
         new_open_list: list[dict[str, Any]] = []
         unresolved_prev = 0
@@ -1896,6 +1925,9 @@ def _record_round_core(
             "summary": summary or "",
             "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         }
+        if st.get("codex_plan"):
+            rec["codex_plan"] = st.pop("codex_plan")
+            st["codex_reassess"] = True
         if fixer:
             rec["fixer"] = str(fixer).strip().lower()
         if local_test_seconds is not None:
@@ -1939,6 +1971,7 @@ def _record_round_core(
         "loop_type": st_after["loop_type"],
         "round_record": rec,
         "should_continue": should_continue,
+        "relay_action": "assess" if should_continue else "check_all_lanes_and_goal",
         "stop_reasons": stop_reasons,
         "reminder_triggered": any("human_reminder:" in r for r in stop_reasons),
         "rounds_since_human_ack": int(st_after.get("rounds_since_human_ack") or 0),
@@ -2139,6 +2172,61 @@ def cmd_configure(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_assess(args: argparse.Namespace) -> int:
+    root = daemon.normalize_local_path(args.project_root)
+    st = load_state(root, args.loop_type)
+    snapshot = relay_planning.assess(root, st, args.loop_type)
+    print(json.dumps(snapshot, ensure_ascii=False))
+    return 0
+
+
+def cmd_plan_round(args: argparse.Namespace) -> int:
+    """Validate a fresh model-authored decision, then open or refresh exactly one batch."""
+    root = daemon.normalize_local_path(args.project_root)
+    kind = args.loop_type
+    proposal = json.load(sys.stdin)
+    with loop_state_lock(root, kind):
+        st = load_state(root, kind)
+        snapshot = relay_planning.assess(root, st, kind)
+        plan = relay_planning.validate(snapshot, proposal)
+        if plan["decision"] == "pause":
+            st["codex_hold"] = {**plan, "from": st["status"]}
+            st["status"] = "paused"
+            st["last_stop_reasons"] = [plan["stop"], plan["rationale"]]
+            result = {"ok": True, "status": "paused", "should_continue": False,
+                      "round": st["current_round"], "stop_reasons": st["last_stop_reasons"],
+                      "relay_action": "check_all_lanes_and_goal"}
+        else:
+            text = relay_planning.render(snapshot, plan)
+            if snapshot["action"] == "plan":
+                _allocate_batch(root, st, plan["round"], args.slug)
+            directory = root / "workflow" / st["active_batch"]
+            # A legacy handoff or an edited brief must survive a takeover.
+            old = st.get("codex_plan") or {}
+            prompt = directory / old.get("prompt", "00_round_prompt_injection.md")
+            if (prompt.parent != directory or prompt.is_symlink()
+                    or not re.fullmatch(r"00_(round_prompt_injection|codex_round_[0-9a-f]{16})\.md", prompt.name)):
+                raise ValueError("Invalid prompt path")
+            if prompt.exists() and hashlib.sha256(prompt.read_bytes()).hexdigest() != old.get("prompt_sha256"):
+                prompt = directory / f"00_codex_round_{snapshot['digest'][:16]}.md"
+                if prompt.is_symlink() or (prompt.exists() and prompt.read_text(encoding="utf-8") != text):
+                    raise ValueError("Prompt file already edited. Preserve it and reconcile.")
+            plan.update(prompt=prompt.name, prompt_sha256=hashlib.sha256(text.encode()).hexdigest())
+            daemon.atomic_write_text(prompt, text)
+            st["codex_plan"] = plan
+            st.pop("codex_reassess", None)
+            st["last_stop_reasons"] = []
+            result = {"ok": True, "status": "running", "round": plan["round"],
+                      "action": snapshot["action"], "batch": st["active_batch"],
+                      "prompt_injection_md": str(prompt), "prompt_sha256": plan["prompt_sha256"],
+                      "digest": plan["digest"], "task": plan["task"], "stop": plan["stop"]}
+        save_state(root, st)
+    if st["status"] == "paused":
+        sync_active_loop_router_context(st, allow_paper_truth_audit=kind == "paper")
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
 def cmd_next_round(args: argparse.Namespace) -> int:
     root = daemon.normalize_local_path(args.project_root)
     ok, payload = _open_next_round(
@@ -2149,6 +2237,7 @@ def cmd_next_round(args: argparse.Namespace) -> int:
         fresh_quota=bool(getattr(args, "fresh_quota", False)),
         dry_run_backup=bool(getattr(args, "dry_run_backup", False)),
         skip_codex_probe=bool(getattr(args, "skip_codex_probe", False)),
+        gemini_handoff=bool(getattr(args, "gemini_handoff", False)),
     )
     print(json.dumps(payload, ensure_ascii=False, indent=2))
     return 0 if ok else 1
@@ -2549,7 +2638,10 @@ def cmd_resume(args: argparse.Namespace) -> int:
             raise RuntimeError(
                 f"cannot resume terminal status '{cur_status}'; reconfigure or pass --force"
             )
-        st["status"] = "active"
+        hold = st.pop("codex_hold", None)
+        st["status"] = "running" if hold and hold["from"] == "running" else "active"
+        if hold:
+            st["codex_reassess"] = True
         st["rounds_since_human_ack"] = 0
         st["last_human_ack_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
         if args.note:
@@ -2597,6 +2689,8 @@ def cmd_while_loop(args: argparse.Namespace) -> int:
 
         # Explicitly invoking while-loop on a paused loop acknowledges the prior human checkpoint
         if first_iter and cur_status == "paused":
+            if st.get("codex_hold") or st.get("codex_reassess"):
+                raise ValueError("Human decision required. Use resume after acknowledgement, then assess.")
             with loop_state_lock(root, lt):
                 st_p = load_state(root, lt)
                 if st_p and st_p.get("status") == "paused":
@@ -3804,6 +3898,17 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--reset", action="store_true")
     sp.set_defaults(func=cmd_configure)
 
+    sp = sub.add_parser("assess", help="Inspect live decision inputs without opening a round")
+    sp.add_argument("project_root")
+    sp.add_argument("--loop-type", choices=["code", "paper"], required=True)
+    sp.set_defaults(func=cmd_assess)
+
+    sp = sub.add_parser("plan-round", help="Bind a reviewed JSON decision on stdin to an open or new round")
+    sp.add_argument("project_root")
+    sp.add_argument("--loop-type", choices=["code", "paper"], required=True)
+    sp.add_argument("--slug")
+    sp.set_defaults(func=cmd_plan_round)
+
     sp = sub.add_parser("next-round", help="Open next loop batch and emit 00_round_prompt_injection.md")
     sp.add_argument("project_root")
     sp.add_argument("--loop-type", choices=["code", "paper"])
@@ -3812,6 +3917,7 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--fresh-quota", action="store_true")
     sp.add_argument("--dry-run-backup", action="store_true")
     sp.add_argument("--skip-codex-probe", action="store_true")
+    sp.add_argument("--gemini-handoff", action="store_true", help="Explicitly return an active Codex campaign to Gemini")
     sp.set_defaults(func=cmd_next_round)
 
     sp = sub.add_parser("codex-route", help="Resolve optimal Codex account & guarded backup auto-redeem for Code Loop")
