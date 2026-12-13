@@ -176,7 +176,7 @@ C:\Users\<你的Windows用户名>\.gemini\config\mcp_config.json
 
 ### 场景 2：代码与实验自适应多模型闭环（`research-relay-workflow`）
 适合中大型科研代码开发、算法迭代、多轮 Bug 修复与实验验证。
-- **分工架构（方案 A，零 Carbon 配额消耗）**：Antigravity **Gemini Neon** 专职掌握全局路线图 `workflow/ROADMAP.md`、架构设计、审稿研判与边界契约（Harness，Gemini 订阅额度全部留给主脑）→ 单路或多路并发直接驱动本地 **Codex `gpt-6.3-astra @ ultra` CLI** 执行代码编写、重构、性能优化、P0 修复（`workspace-write`，多路写任务自动用独立 `git worktree` 隔离）以及并行只读代码/日志调研与真值审计（`read-only`，全自动走 `~/.codex-accounts/*` 多账号池原子预留与分流）→ 里程碑节点自动推送并发送给 **ChatGPT Web `6.3 Astra Pro` Max** 做深度架构/理论诊断。**全面停用 Gemini Carbon `/swarm`**，避免透支 Gemini 订阅配额。
+- **分工架构（方案 A，零 `/swarm` 配额消耗）**：Antigravity **Gemini Neon** 专职掌握全局路线图 `workflow/ROADMAP.md`、架构设计、审稿研判与边界契约（Harness，Gemini 订阅额度全部留给主脑）→ 单路或多路并发直接驱动本地 **Codex `gpt-6.3-astra @ ultra` CLI** 执行代码编写、重构、性能优化、P0 修复（`workspace-write`，多路写任务自动用独立 `git worktree` 隔离）以及并行只读代码/日志调研与真值审计（`read-only`，全自动走 `~/.codex-accounts/*` 多账号池原子预留与分流）→ 里程碑节点自动推送并发送给 **ChatGPT Web `6.3 Astra Pro` Max** 做深度架构/理论诊断。**全面停用 `swarm(action="add")` 启动任何 Gemini（Carbon/Hydrogen/Neon）或 Claude worker**，避免透支 Gemini 订阅配额。
 
 **直接复制使用示例：**
 - 新建或接手科研代码项目：
