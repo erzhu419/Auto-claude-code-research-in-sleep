@@ -896,7 +896,7 @@ def build_round_prompt_injection(
             "   - `new_direction_proposed`: `yes` / `no`",
             "   - `disagreement_status`: `aligned` / `minor` / `ping_pong` (flag if asking to revert something the other model intentionally changed)",
             "   - `goal_achieved`: `yes` / `no` (whether code stage can be considered complete)",
-            "   - `verdict`: `code_stage_complete` | `ready_for_paper` | `milestone_passed` | `needs_targeted_fix` | `strategic_fork`",
+            "   - `verdict`: `code_stage_complete` | `ready_for_paper` | `milestone_passed` | `needs_targeted_fix` | `strategic_fork` | `direction_refuted`",
             "",
             "## 3. PI Triage Constitution (For Antigravity Neon)",
             "- **MUST FIX** all verified `P0` code bugs, data/eval leaks, cheating/shortcuts, numerical mismatches, and premature closures.",
@@ -1549,8 +1549,15 @@ def evaluate_termination(st: dict[str, Any], round_rec: dict[str, Any], *,
         reasons.append("dual-model ping-pong disagreement detected (needs human tie-break)")
         status = "paused"
 
-    if term.get("pause_on_strategic_fork", True) and (strategic_fork or verdict == "strategic_fork"):
-        reasons.append("strategic fork requires human decision")
+    if term.get("pause_on_strategic_fork", True) and (
+        strategic_fork or verdict in ("strategic_fork", "direction_refuted", "dead_end")
+    ):
+        if verdict in ("direction_refuted", "dead_end"):
+            reasons.append(
+                f"{verdict}: unanimous falsification / dead-end stop-loss pause (awaiting user pivot or closeout)"
+            )
+        else:
+            reasons.append("strategic fork requires human decision")
         status = "paused"
 
     if st.get("loop_type") == "code" and term.get("pause_on_strategic_fork", True):

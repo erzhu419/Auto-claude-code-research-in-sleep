@@ -2420,6 +2420,23 @@ def test_pre_experiment_audit_gate_blocks_bypass_and_allows_audited_commits(
     assert "Carbon/Hydrogen/Neon" in skill_md
     assert "Scheme A" in skill_md
     assert "`IDEA_SEED`" in skill_md
+    assert "direction_refuted" in skill_md
+
+    # Verify direction_refuted / dead_end stop-loss verdicts immediately pause (never falsely complete)
+    proj_refuted = tmp_path / "refuted_stop_loss_proj"
+    proj_refuted.mkdir()
+    assert loop_controller.main(["configure", str(proj_refuted), "--loop-type", "code", "--max-rounds", "8"]) == 0
+    capsys.readouterr()
+    assert loop_controller.main(["next-round", str(proj_refuted), "--loop-type", "code", "--slug", "r1_refute", "--skip-codex-probe"]) == 0
+    capsys.readouterr()
+    assert loop_controller.main([
+        "record-round", str(proj_refuted), "--loop-type", "code",
+        "--verdict", "direction_refuted", "--p0-count", "0", "--p1-count", "0",
+    ]) == 0
+    ref_out = json.loads(capsys.readouterr().out)
+    assert ref_out["status"] == "paused"
+    assert ref_out["should_continue"] is False
+    assert any("direction_refuted:" in r for r in ref_out["stop_reasons"])
     for rel_skill in ("skills/paper-writing-relay/SKILL.md", "skills/gpt-web-review/SKILL.md"):
         s_txt = (repo_root / rel_skill).read_text(encoding="utf-8")
         assert 'NEVER call `swarm(action="add", ...)`' in s_txt
