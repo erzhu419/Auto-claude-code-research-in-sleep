@@ -66,6 +66,20 @@ class Relay:
         return self.call("record-round", "--round", str(n), "--verdict", "needs_targeted_fix",
                          "--not-goal-achieved", "--summary", summary, *args)
 
+    def confirm_pause(self, proposal):
+        snap = self.call("assess")
+        return {**proposal, "digest": snap["digest"], "pause_review": {
+            "proposal_digest": snap["pause_review"]["proposal_digest"],
+            "gate": "scope",
+            "constraint": "The user authorized archived rows from the primary parser only.",
+            "evidence": "Both authorized sign traces passed. Row 4 belongs to a different parser.",
+            "resume_when": "The user includes the secondary parser in the comparison.",
+            "local_check": {"task": "Replay the primary pair", "barrier": "exhausted",
+                            "why": "Both signs were verified against the archive."},
+            "pivot": {"task": "Compare the secondary parser", "barrier": "outside_scope",
+                      "why": "Row 4 is excluded by the frozen cohort."},
+        }}
+
 
 @pytest.mark.parametrize("kind", ["code", "paper"])
 def test_fresh_assessment_then_refresh_same_batch(tmp_path, kind):
@@ -131,8 +145,13 @@ def test_refutation_requires_pivot_or_pause_without_spending_round(tmp_path):
     plan = relay.proposal(hypothesis="refuted", findings="The conversion preserved both signs.",
                           approach="check-input-source")
     relay.call("plan-round", payload=plan, reject=True)
-    paused = relay.call("plan-round", payload={**plan, "decision": "pause"})
+    pause = {**plan, "decision": "pause"}
+    proposed = relay.call("plan-round", payload=pause)
+    assert proposed["should_continue"] and proposed["action"] == "review-pause"
+    assert proposed["relay_action"] == "assess"
+    paused = relay.call("plan-round", payload=relay.confirm_pause(pause))
     assert paused["status"] == "paused"
+    assert not paused["should_continue"] and paused["pause_review"]["gate"] == "scope"
     assert relay.call("assess")["action"] == "hold"
     assert relay.state["current_round"] == len(relay.state["rounds"]) == 1
 
@@ -142,7 +161,12 @@ def test_running_pause_requires_refresh_after_explicit_resume(tmp_path):
     relay.call("plan-round", payload=relay.proposal())
     batch = relay.state["active_batch"]
     pause = relay.proposal(decision="pause", rationale="The second parser needs a scope decision.")
-    assert relay.call("plan-round", payload=pause)["status"] == "paused"
+    assert relay.call("plan-round", payload=pause)["action"] == "review-pause"
+    relay.call("run-cycle", "--skip-codex", "--skip-web", reject=True)
+    relay.call("record-round", "--round", "1", "--verdict", "needs_targeted_fix", reject=True)
+    assert relay.call("plan-round", payload=relay.confirm_pause(pause))["status"] == "paused"
+    relay.call("run-cycle", "--skip-codex", "--skip-web", reject=True)
+    assert "codex_pause_review" not in relay.state
     assert relay.call("assess")["action"] == "hold"
     relay.call("resume", "--note", "Inspect both parsers offline.")
     assert relay.state["status"] == "running" and relay.state["active_batch"] == batch
@@ -153,6 +177,61 @@ def test_running_pause_requires_refresh_after_explicit_resume(tmp_path):
     assert relay.call("plan-round", payload=revision)["round"] == 1
     result = relay.record(1, "Only the secondary parser lost the sign.")
     assert result["round_record"]["batch"] == batch and len(relay.state["rounds"]) == 1
+
+
+@pytest.mark.parametrize("kind", ["code", "paper"])
+def test_milestone_does_not_stop_campaign_or_spend_round(tmp_path, kind):
+    relay = Relay(tmp_path, kind=kind)
+    relay.call("plan-round", payload=relay.proposal())
+    assert relay.record(1, "Both parallel checks finished.")["should_continue"]
+    pause = relay.proposal(decision="pause", stop="Both offline studies are done. Hand back.",
+                           task="Summarize the two studies.", approach="handover")
+    reply = relay.call("plan-round", payload=pause)
+    assert reply["status"] == "active" and reply["should_continue"]
+    assert reply["action"] == "review-pause" and "prompt_injection_md" not in reply
+    assert relay.state["current_round"] == len(relay.state["rounds"]) == 1
+    assert relay.call("assess")["pending_pause"] == relay.state["codex_pause_review"]
+    relay.call("plan-round", payload=pause, reject=True)
+    relay.call("plan-round", payload=relay.proposal(decision="pause"), reject=True)
+    relay.call("next-round", "--gemini-handoff", "--skip-codex-probe", reject=True)
+    relay.call("resume", "--note", "skip review", reject=True)
+    followup = relay.proposal(decision="pivot", approach="signed-residual",
+                              task="Check remaining unmatched residuals on the authorized rows.")
+    opened = relay.call("plan-round", payload=followup)
+    assert opened["round"] == 2 and opened["status"] == "running"
+    assert followup["task"] in Path(opened["prompt_injection_md"]).read_text()
+    assert "codex_pause_review" not in relay.state
+    assert relay.state["codex_plan"]["reconsidered_pause"] == pause["stop"]
+
+
+def test_review_binds_proposal_evidence_and_tests_alternatives(tmp_path):
+    relay = Relay(tmp_path)
+    opened = relay.call("plan-round", payload=relay.proposal())
+    batch = relay.state["active_batch"]
+    pause = relay.proposal(decision="pause")
+    relay.call("plan-round", payload={**pause, "pause_review": {}}, reject=True)
+    relay.call("plan-round", payload=pause)
+    for patch in ({"gate": "elapsed_time"}, {"gate": "batch_complete"}, {"proposal_digest": "stale"},
+                  {"constraint": ""}, {"local_check": None}, {"evidence": " "},
+                  {"pivot": {"task": "Check archived input", "barrier": "available", "why": "local"}}):
+        review = relay.confirm_pause(pause)
+        review["pause_review"].update(patch)
+        relay.call("plan-round", payload=review, reject=True)
+    review = relay.confirm_pause(pause)
+    (relay.workflow / "ROADMAP.md").write_text("New allowed rows from the second parser.")
+    relay.call("plan-round", payload=review, reject=True)
+    refreshed = relay.call("plan-round", payload=relay.proposal(task="Check the newly authorized rows."))
+    assert refreshed["round"] == opened["round"] and relay.state["active_batch"] == batch
+    assert relay.state["rounds"] == [] and "codex_pause_review" not in relay.state
+
+
+def test_user_stop_takes_priority_during_review(tmp_path):
+    relay = Relay(tmp_path)
+    relay.call("plan-round", payload=relay.proposal(decision="pause"))
+    relay.call("stop", "--reason", "Stop at the user's request")
+    assert relay.state["status"] == "stopped_by_user"
+    assert "codex_pause_review" not in relay.state
+    assert relay.call("assess")["action"] == "hold"
 
 
 def test_plan_tamper_blocks_record_and_refresh_updates_audit_trail(tmp_path):

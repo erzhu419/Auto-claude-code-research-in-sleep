@@ -1,4 +1,4 @@
 interface:
   display_name: "Research Relay"
-  short_description: "根据新证据逐轮评估和重写研究任务，跨回合推进并按约定停止"
-  default_prompt: "用 $research-relay-workflow 接续当前研究，请创建或沿用匹配的 Codex Goal，每轮和每次恢复时按新证据重新评估并生成专属提示，持续推进到完成、需要我决策或现有预算耗尽，汇报证据后结束本次目标。"
+  short_description: "逐轮重评假设、消融和独立验证，跟进网页审查及论文终审"
+  default_prompt: "用 $research-relay-workflow 接续当前研究。沿用匹配的 Goal、原始预算和已有作业，每轮和恢复后读取最新证据并重写提示。按授权推进假设竞争、淘汰、消融改版、独立验证、网页审核与论文择优终审。达到原始目标并验证后才标记完成。遇到真实决策或预算边界时保留进度并报告。"

@@ -1,0 +1,10 @@
+[Unit]
+Description=Check Codex voucher deadlines on every wall-clock minute
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

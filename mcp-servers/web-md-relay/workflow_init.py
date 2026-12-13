@@ -79,17 +79,18 @@ STAGE_FILES = {
 
 DEFAULT_MODEL_ROUTING = {
     "antigravity": {
-        "code_and_experiments": "Carbon",
+        "harness_and_triage": "Neon",
+        "code_and_experiments": "Neon Harness + Codex gpt-6.3-astra (ultra)",
         "analysis_writing_push": "Neon",
     },
     "codex_audit": {
         "purpose": "code_project_data_verification",
-        "model": "gpt-6.2-sol",
+        "model": "gpt-6.3-astra",
         "deep_effort": "ultra",
         "quick_effort": "xhigh",
     },
     "web_reviewers": {
-        "diagnosis_and_strategy": {"provider": "chatgpt_web", "expected_model": "6.2 Astra Pro"},
+        "diagnosis_and_strategy": {"provider": "chatgpt_web", "expected_model": daemon.CHATGPT_WEB_MODEL, "effort": "max"},
         "paper_review": {"provider": "gemini_web", "expected_model": None},
     },
 }
@@ -139,6 +140,16 @@ def save_cfg(wf_dir: Path, cfg: dict[str, Any]) -> Path:
     return p
 
 
+def _set_web_reviewer(routing: dict[str, Any], model: str | None, *, explicit: bool) -> str:
+    reviewer = routing.setdefault("web_reviewers", {}).setdefault("diagnosis_and_strategy", {})
+    reviewer.setdefault("provider", "chatgpt_web")
+    expected = daemon.normalize_chatgpt_web_model(model or reviewer.get("expected_model"), explicit=explicit)
+    reviewer["expected_model"] = expected
+    if expected == daemon.CHATGPT_WEB_MODEL:
+        reviewer["effort"] = "max"
+    return expected
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     root = daemon.normalize_local_path(args.project_root)
     if not root.is_dir():
@@ -150,11 +161,10 @@ def cmd_init(args: argparse.Namespace) -> int:
 
     codex_proj = lookup_codex_project(root)
     cfg = load_cfg(wf)
-    codex_model = args.codex_model or cfg.get("codex_model") or "gpt-6.2-sol"
+    codex_model = args.codex_model or cfg.get("codex_model") or "gpt-6.3-astra"
     codex_effort = args.codex_effort or cfg.get("codex_effort") or "ultra"
     web_alias = args.web_alias or cfg.get("web_alias")
     paper_alias = args.paper_alias or (cfg.get("web_aliases") or {}).get("revise_paper")
-    expected_web_model = args.web_model or cfg.get("web_expected_model") or "6.2 Astra Pro"
 
     routing = json.loads(json.dumps(DEFAULT_MODEL_ROUTING))
     if isinstance(cfg.get("model_routing"), dict):
@@ -165,7 +175,9 @@ def cmd_init(args: argparse.Namespace) -> int:
                 routing[k] = v
     routing["codex_audit"]["model"] = codex_model
     routing["codex_audit"]["deep_effort"] = codex_effort
-    routing["web_reviewers"]["diagnosis_and_strategy"]["expected_model"] = expected_web_model
+    expected_web_model = _set_web_reviewer(
+        routing, args.web_model or cfg.get("web_expected_model"), explicit=bool(args.web_model)
+    )
 
     web_aliases = dict(cfg.get("web_aliases") or {})
     if web_alias:
@@ -206,7 +218,7 @@ def cmd_init(args: argparse.Namespace) -> int:
             f"- **Current Stage**: `01_brainstorm`\n"
             f"- **Latest Batch**: `(none yet)`\n\n"
             f"## Model Routing Policy\n"
-            f"- **Code & Experiments (Antigravity)**: `Carbon`\n"
+            f"- **Code & Experiments (Neon Harness + Codex CLI)**: `Neon` harness -> `Codex {codex_model}` (`{codex_effort}`, `workspace-write`)\n"
             f"- **Analysis / Paper Writing / Push / Triage / Rollover Brief (Antigravity)**: `Neon`\n"
             f"- **Code / Project / Data Audit (Tier-1)**: `Codex MCP` (`{codex_model}`, effort `{codex_effort}`, same WSL `cwd`)\n"
             f"- **Milestone Diagnosis (Tier-2)**: `ChatGPT Web Pro` (`{web_alias or 'alias'}`)\n"
@@ -223,7 +235,10 @@ def cmd_init(args: argparse.Namespace) -> int:
             f"> **Purpose**: Every code/paper loop round cross-checks progress against this living blueprint\n"
             f"> to prevent drift into local micro-fixes, shortcutting, or chasing an outdated architecture.\n"
             f"> When empirical evidence reveals that an early idea was too vague or flawed, explicitly\n"
-            f"> record a `ROADMAP_UPDATE` below instead of silently drifting.\n\n"
+            f"> record a `ROADMAP_UPDATE` below instead of silently drifting.\n"
+            f"> For a registered continuing project, treat stage completion as a checkpoint. "
+            f"Reassess the original research objective and the remaining shared budget. "
+            f"Continue with the next authorized question until the full objective or a genuine stop condition is reached.\n\n"
             f"## 1. Original Research Thesis & Problem Framing\n"
             f"- **Core Claim / Hypothesis**: _(Fill from initial thought / preregistration / initial web chat)_\n"
             f"- **Primary Architecture & Mechanisms**: _(Core modules and why each is hypothesized to matter)_\n"
@@ -349,8 +364,11 @@ def cmd_record_thread(args: argparse.Namespace) -> int:
                 )
             cfg["web_thread_history"] = w_hist[-50:]
         cfg["web_url"] = args.web_url
-    if args.web_model:
-        cfg["web_expected_model"] = args.web_model
+    if args.web_model or cfg.get("web_expected_model") or cfg.get("model_routing", {}).get("web_reviewers"):
+        cfg["web_expected_model"] = _set_web_reviewer(
+            cfg.setdefault("model_routing", {}), args.web_model or cfg.get("web_expected_model"),
+            explicit=bool(args.web_model),
+        )
     cfg["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     save_cfg(wf, cfg)
     print(json.dumps({"ok": True, "config": cfg}, ensure_ascii=False, indent=2))
@@ -394,7 +412,7 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--web-alias")
     sp.add_argument("--paper-alias", help="Optional Gemini Web alias for independent paper review")
     sp.add_argument("--web-url")
-    sp.add_argument("--web-model", help="Expected web Pro model label (default '6.2 Astra Pro')")
+    sp.add_argument("--web-model", help="Expected web Pro model label (default '6.3 Astra Pro')")
     sp.add_argument("--codex-model")
     sp.add_argument("--codex-effort")
     sp.set_defaults(func=cmd_init)

@@ -27,6 +27,10 @@ DAEMON_SCRIPT = Path(__file__).resolve().parent / "daemon.py"
 _LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
+def is_codex_client() -> bool:
+    return bool(os.environ.get("CODEX_THREAD_ID") or os.environ.get("CODEX_SESSION_ID"))
+
+
 def get_token() -> str:
     env_tok = os.environ.get("WEB_MD_RELAY_TOKEN", "").strip()
     if env_tok:

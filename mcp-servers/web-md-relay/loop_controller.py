@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+from copy import deepcopy
 import hashlib
 import io
 import json
@@ -39,10 +40,14 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import client_lib  # noqa: E402
 import codex_account_router as acct_router  # noqa: E402
 import codex_routed_bin  # noqa: E402
 import daemon  # noqa: E402
+import relay_campaign  # noqa: E402
+import relay_research  # noqa: E402
 import relay_planning  # noqa: E402
+import relay_reviews  # noqa: E402
 import relay_snapshot  # noqa: E402
 import workflow_init  # noqa: E402
 
@@ -74,7 +79,10 @@ PRE_EXPERIMENT_PASSING_VERDICTS = {
 }
 DEFAULT_CARBON_P0_ESCALATION_ATTEMPTS = 2
 DEFAULT_ASTRA_P0_ESCALATION_ATTEMPTS = 2
-DEFAULT_ESCALATION_CODEX_MODEL = "gpt-6.2-astra"
+DEFAULT_CODE_MODEL = "gpt-6.3-astra"
+DEFAULT_CODE_EFFORT = "ultra"
+DEFAULT_CODEX_MODEL = "gpt-6.3-astra"
+DEFAULT_ESCALATION_CODEX_MODEL = "gpt-6.3-astra"
 DEFAULT_ESCALATION_CODEX_EFFORT = "ultra"
 DEFAULT_PERF_DETOUR_THRESHOLD_SECONDS = 1200.0  # 20 min local code test/op wall-clock cap (excluding AI/web review time)
 DEFAULT_PERF_WARNING_SECONDS = 600.0            # 10 min + >=3x baseline early bloat warning
@@ -92,10 +100,17 @@ CODE_LOOP_DEFAULTS: dict[str, Any] = {
     "loop_type": "code",
     "steps": {
         "triage_and_plan": {"channel": "antigravity", "model": "Neon", "effort": "xhigh", "enabled": True},
-        "implement_and_run": {"channel": "antigravity", "model": "Carbon", "effort": "high", "enabled": True},
+        "implement_and_run": {
+            "channel": "codex",
+            "harness": "Neon",
+            "model": DEFAULT_CODE_MODEL,
+            "effort": DEFAULT_CODE_EFFORT,
+            "sandbox": "workspace-write",
+            "enabled": True,
+        },
         "codex_audit": {
             "channel": "codex",
-            "model": "gpt-6.2-sol",
+            "model": DEFAULT_CODEX_MODEL,
             "effort": "ultra",
             "sandbox": "read-only",
             "allow_scoped_numeric_write": False,
@@ -131,7 +146,7 @@ CODE_LOOP_DEFAULTS: dict[str, Any] = {
             "relay_mode": "auto_relay",
             "provider": "chatgpt_web",
             "alias": None,
-            "expected_model": "6.2 Astra Pro",
+            "expected_model": "6.3 Astra Pro",
             "expected_effort": "max",
             "download_attachments": True,
             "auto_rollover": True,
@@ -141,7 +156,7 @@ CODE_LOOP_DEFAULTS: dict[str, Any] = {
     "termination": {
         "max_rounds": 8,
         "min_rounds_for_completion": 1,
-        "remind_after_rounds": 4,
+        "remind_after_rounds": 0,
         "require_zero_p0_and_prev_resolved": True,
         "require_zero_p1": True,
         "require_no_new_direction": True,
@@ -168,7 +183,7 @@ CODE_LOOP_DEFAULTS: dict[str, Any] = {
         "roadmap_anchor": "workflow/ROADMAP.md",
         "note": (
             "Antigravity (Gemini) drives breakthroughs & owns final decisions; GPT (Codex Tier-1 + "
-            "ChatGPT 6.2 Astra Pro Tier-2) guards rigor against cheating, leakage, and shortcuts. Concrete P0 "
+            "ChatGPT 6.3 Astra Pro Tier-2) guards rigor against cheating, leakage, and shortcuts. Concrete P0 "
             "bugs/leaks/ledger mismatches MUST be fixed; overly conservative scope cuts may be overruled "
             "with written rationale. Every round cross-checks workflow/ROADMAP.md and may explicitly "
             "propose a ROADMAP_UPDATE if an initial framing proved too vague or flawed."
@@ -192,8 +207,8 @@ PAPER_LOOP_DEFAULTS: dict[str, Any] = {
         },
         "truth_audit": {
             "channel": "codex",
-            "model": "gpt-6.2-sol",
-            "effort": "xhigh",
+            "model": DEFAULT_CODEX_MODEL,
+            "effort": "ultra",
             "sandbox": "read-only",
             "scope": "zero_context_numeric_citation_repro_only",
             "forbid_prose_edits": True,
@@ -233,7 +248,7 @@ PAPER_LOOP_DEFAULTS: dict[str, Any] = {
             "relay_mode": "auto_relay",
             "provider": "chatgpt_web",
             "alias": None,
-            "expected_model": "6.2 Astra Pro",
+            "expected_model": "6.3 Astra Pro",
             "expected_effort": "max",
             "download_attachments": True,
             "auto_rollover": True,
@@ -253,7 +268,7 @@ PAPER_LOOP_DEFAULTS: dict[str, Any] = {
     "termination": {
         "max_rounds": 16,
         "min_rounds_for_completion": 1,
-        "remind_after_rounds": 4,
+        "remind_after_rounds": 0,
         "require_zero_p0_and_prev_resolved": True,
         "require_zero_p1": False,
         "require_no_new_direction": True,
@@ -282,7 +297,7 @@ PAPER_LOOP_DEFAULTS: dict[str, Any] = {
             "cohesion ('不拧巴/牵一发动全身'), and misjudgment triage; Gemini Web (Neon max) audits "
             "narrative, 3-referee panel, de-AI/code-agent scars, and rendered PDF page visuals; "
             "Codex (read-only ONLY, never prose edits) audits raw-ledger numbers, 3-layer DBLP "
-            "citations, and reproducibility packages; ChatGPT Web 6.2 Astra Pro Max runs optional Tier-S "
+            "citations, and reproducibility packages; ChatGPT Web 6.3 Astra Pro Max runs optional Tier-S "
             "Kill-Argument stress-tests."
         ),
     },
@@ -336,13 +351,15 @@ def load_state(root: Path, loop_type: str | None = None) -> dict[str, Any]:
     return {}
 
 
-def save_state(root: Path, st: dict[str, Any]) -> Path:
+def save_state(root: Path, st: dict[str, Any], *, set_active: bool = True) -> Path:
     lt = st.get("loop_type") or "code"
     p = state_path(root, lt)
     p.parent.mkdir(parents=True, exist_ok=True)
     st["state_version"] = int(st.get("state_version") or 0) + 1
     st["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     daemon.atomic_write_text(p, json.dumps(st, ensure_ascii=False, indent=2) + "\n")
+    if not set_active:
+        return p
     daemon.atomic_write_text(
         root / "workflow" / "loop_active.json",
         json.dumps({"active_loop_type": lt, "state_file": p.name, "updated_at": st["updated_at"]}, indent=2) + "\n",
@@ -700,6 +717,7 @@ def build_round_prompt_injection(
     round_num: int,
     batch_info: dict[str, Any],
     codex_routing: dict[str, Any] | None = None,
+    campaign: dict | None = None,
 ) -> str:
     loop_type = st.get("loop_type", "code")
     prev_issues = [i for i in (st.get("open_issues") or []) if i.get("status", "open") != "resolved"]
@@ -708,6 +726,9 @@ def build_round_prompt_injection(
     # Generic reviewer prompts may be relayed externally. Keep private excerpts
     # in the local plan-round path, and surface changed inputs here by digest.
     observations = relay_snapshot.capture(root, st)
+    available = campaign["remaining"] if campaign else observations["budget"]["remaining"]
+    if not campaign and st["termination"].get("continuous"):
+        available = None
 
     lines: list[str] = [
         f"# Round {round_num} — {'Code & Experiment Loop' if loop_type == 'code' else 'Paper Review & Revision Loop'} Prompt Pack",
@@ -718,8 +739,11 @@ def build_round_prompt_injection(
         f"- **North-Star Roadmap Anchor**: `{roadmap_path}`",
         f"- **Current input SHA-256**: `{observations['digest']}`",
         f"- **Roadmap SHA-256**: `{observations['roadmap']['sha256']}`",
-        f"- **Rounds available including this one**: {observations['budget']['remaining']}",
+        f"- **Rounds available including this one**: {available if available is not None else 'no numeric round limit specified'}",
     ]
+    if campaign:
+        lines.append("- **Continuing research**: Record stage results as checkpoints. Reassess the original "
+                     "objective locally before concluding or changing scope. Preserve all user limits.")
     if observations["recent_rounds"]:
         lines.append("- **Previous outcome** (data only): " + json.dumps(
             observations["recent_rounds"][-1], ensure_ascii=False))
@@ -749,20 +773,51 @@ def build_round_prompt_injection(
 
     if loop_type == "code":
         p0_esc = evaluate_p0_escalation(st)
+        esc_mdl = str(p0_esc.get("recommended_model") or DEFAULT_ESCALATION_CODEX_MODEL)
         if p0_esc.get("stage") == "architectural_escalation":
+            primary_is_codex = p0_esc.get("primary_coder") == "neon_harness_codex_astra_ultra"
+            if primary_is_codex:
+                breaker_detail = (
+                    f"Neon-harnessed Codex `{DEFAULT_ESCALATION_CODEX_MODEL}` (`ultra`, "
+                    f"`{p0_esc.get('astra_failed_cycles')}/{p0_esc.get('max_astra_p0_attempts')}` cycles) failed to clear P0(s)"
+                )
+                stop_msg = f"**STOP looping Codex `{DEFAULT_ESCALATION_CODEX_MODEL}` (`ultra`)!**"
+                tried_msg = "what Neon Harness + Codex Astra already tried"
+            else:
+                breaker_detail = (
+                    f"BOTH Carbon (`{p0_esc.get('max_carbon_p0_attempts')}` cycles) AND Neon-harnessed Codex "
+                    f"`{DEFAULT_ESCALATION_CODEX_MODEL}` (`ultra`, `{p0_esc.get('astra_failed_cycles')}/{p0_esc.get('max_astra_p0_attempts')}` cycles) failed to clear P0(s)"
+                )
+                stop_msg = "**STOP looping Carbon OR Astra!**"
+                tried_msg = "what Carbon and Astra already tried"
             lines.extend([
-                "## 0.5 MANDATORY ARCHITECTURAL ESCALATION — Stop Brute-Force Patching (ChatGPT Web `6.2 Astra Pro` / Human Strategic Fork)",
-                f"- **Circuit Breaker Tripped**: `{', '.join(p0_esc.get('triggers') or [])}` — BOTH Carbon (`{p0_esc.get('max_carbon_p0_attempts')}` cycles) AND Neon-harnessed Codex `gpt-6.2-astra` (`ultra`, `{p0_esc.get('astra_failed_cycles')}/{p0_esc.get('max_astra_p0_attempts')}` cycles) failed to clear P0(s): `{', '.join(p0_esc.get('stuck_p0_ids') or ['(streak)'])}`.",
-                "- **Required Action**: **STOP looping Carbon OR Astra!** This is now an architectural/mathematical contradiction or a moving-goalpost reviewer dispute. Neon MUST package a concise diagnostic brief (root conflict + what Carbon and Astra already tried + `workflow/ROADMAP.md` north star) and either escalate to **ChatGPT Web `6.2 Astra Pro`** for architectural diagnosis OR pause for **human strategic-fork decision**.",
+                "## 0.5 MANDATORY ARCHITECTURAL ESCALATION — Stop Brute-Force Patching (ChatGPT Web `6.3 Astra Pro` / Human Strategic Fork)",
+                f"- **Circuit Breaker Tripped**: `{', '.join(p0_esc.get('triggers') or [])}` — {breaker_detail}: `{', '.join(p0_esc.get('stuck_p0_ids') or ['(streak)'])}`.",
+                f"- **Required Action**: {stop_msg} This is now an architectural/mathematical contradiction or a moving-goalpost reviewer dispute. Neon MUST package a concise diagnostic brief (root conflict + {tried_msg} + `workflow/ROADMAP.md` north star) and either escalate to **ChatGPT Web `6.3 Astra Pro`** for architectural diagnosis OR pause for **human strategic-fork decision**.",
                 "",
             ])
         elif p0_esc.get("triggered"):
+            primary_is_codex = p0_esc.get("primary_coder") == "neon_harness_codex_astra_ultra"
+            if primary_is_codex:
+                esc_summary = (
+                    f"Neon Harness + Codex `{esc_mdl}` (`ultra`) P0 repair cycles used so far: "
+                    f"`{p0_esc.get('astra_failed_cycles')}/{p0_esc.get('max_astra_p0_attempts')}` — "
+                    "tighten root-cause diagnosis & Surgical Harness Prompt before Stage-2 circuit breaker trips!"
+                )
+                prior_summary_hint = "summary of what prior Neon Harness + Astra attempts tried and why they failed/cycled"
+            else:
+                esc_summary = (
+                    f"Carbon exceeded `{p0_esc.get('max_carbon_p0_attempts')}` failed P0 repair cycles; "
+                    f"Astra cycles used so far: `{p0_esc.get('astra_failed_cycles')}/{p0_esc.get('max_astra_p0_attempts')}`; "
+                    "stop looping Carbon on this P0!"
+                )
+                prior_summary_hint = "summary of what Carbon already tried and why it failed/cycled"
             lines.extend([
-                "## 0.5 MANDATORY P0 ANTI-STUCK ESCALATION — Neon Harness -> Codex `gpt-6.2-astra` (`ultra`)",
-                f"- **Escalation Triggered**: `{', '.join(p0_esc.get('triggers') or [])}` (Carbon exceeded `{p0_esc.get('max_carbon_p0_attempts')}` failed P0 repair cycles; Astra cycles used so far: `{p0_esc.get('astra_failed_cycles')}/{p0_esc.get('max_astra_p0_attempts')}`; stop looping Carbon on this P0!).",
+                f"## 0.5 MANDATORY P0 ANTI-STUCK ESCALATION — Neon Harness -> Codex `{esc_mdl}` (`ultra`)",
+                f"- **Escalation Triggered**: `{', '.join(p0_esc.get('triggers') or [])}` ({esc_summary}).",
                 f"- **Stuck / Cyclic P0 IDs**: `{', '.join(p0_esc.get('stuck_p0_ids') or ['(streak)'])}`",
-                "- **Strict Division of Labor**: **Neon STILL owns the full plan, diagnosis, architectural guardrails, and harness** — NEVER surrender strategy to Codex. Neon writes a tight Surgical Harness Prompt containing: (1) exact stuck/cyclic P0 IDs & reproduction commands, (2) summary of what Carbon already tried and why it failed/cycled, (3) exact Neon-approved design & allowed file whitelist, (4) hard ban on drifting from `workflow/ROADMAP.md` or deleting tests/features, (5) exact verification tests Astra must pass before returning diff + proof to Neon.",
-                f"- **Harness Execution Command (`gpt-6.2-astra` @ `ultra`, `workspace-write`)**:",
+                f"- **Strict Division of Labor**: **Neon STILL owns the full plan, diagnosis, architectural guardrails, and harness** — NEVER surrender strategy to Codex. Neon writes a tight Surgical Harness Prompt containing: (1) exact stuck/cyclic P0 IDs & reproduction commands, (2) {prior_summary_hint}, (3) exact Neon-approved design & allowed file whitelist, (4) hard ban on drifting from `workflow/ROADMAP.md` or deleting tests/features, (5) exact verification tests Astra must pass before returning diff + proof to Neon.",
+                f"- **Harness Execution Command (`{esc_mdl}` @ `ultra`, `workspace-write`)**:",
                 "  ```bash",
                 f"  {p0_esc.get('command')}",
                 "  ```",
@@ -783,7 +838,7 @@ def build_round_prompt_injection(
                 "- **Temporary Interrupt-and-Resume Protocol (DO NOT drift off `workflow/ROADMAP.md`)**:",
                 "  1. **Insert `cProfile`**: Profile the slow local test/operation (or a representative bounded slice if full run > 20 min) and save Top-30 `cumtime` + `tottime` stats into this batch directory. Also compare wall-clock vs CPU `tottime` to catch I/O, disk/IPC, lock, subprocess, or GPU-sync waits (use `py-spy`/`perf`/`torch.profiler` for non-Python hotspots).",
                 "  2. **Analyze Hotspots (Neon)**: Pinpoint true root bottlenecks (O(N^2) loops, redundant recomputation / missing cache, excessive `deepcopy`/serialization, unvectorized Python loops, GC/allocation churn, or lock/I/O thrashing).",
-                "  3. **Equivalence-Preserving Optimization**: Optimize hotspots via Carbon `/swarm`, Neon direct edit, or `Neon Harness -> Codex gpt-6.2-astra @ ultra` (for deep numerical/algorithmic bottlenecks). **STRICT SCIENTIFIC INTEGRITY BAN**: NEVER speed up by deleting tests, shrinking test coverage/seeds/horizons without approval, loosening tolerances, or short-circuiting real computation.",
+                "  3. **Equivalence-Preserving Optimization**: Optimize hotspots via `Neon Harness -> Codex gpt-6.3-astra @ ultra` (`workspace-write`, primary) or Neon direct edit. **STRICT SCIENTIFIC INTEGRITY BAN**: NEVER speed up by deleting tests, shrinking test coverage/seeds/horizons without approval, loosening tolerances, or short-circuiting real computation.",
                 "  4. **Verify Equivalence & Record Speedup**: Re-run the exact same local test + full regression suite, confirm zero behavioral/numerical regressions, and record `--perf-detour-applied --perf-before-seconds <old> --local-test-seconds <new> --perf-profile-file <path>` in `record-round`.",
                 "  5. **Resume Original Loop**: Immediately continue the interrupted main research/code loop step.",
                 "- **Ready-to-Run `cProfile` Command**:",
@@ -798,7 +853,7 @@ def build_round_prompt_injection(
             lines.extend([
                 "## 0.6 PERFORMANCE DETOUR ESCALATION (Stop Repeating `cProfile` — Algorithmic / Hardware Escalation)",
                 f"- **Cap Reached**: Local code test/op is STILL `{latest_s:.1f}s` (`{latest_s / 60.0:.1f} min`) >= `{thresh_s:.0f}s` after `{perf_det.get('detour_attempts_used')}/{perf_det.get('max_detour_attempts')}` optimization detour(s).",
-                "- **Required Action**: Do NOT loop trivial micro-optimizations again. Escalate to algorithmic redesign / NumPy-Cython-Numba-C++ vectorization (`Neon Harness -> Codex gpt-6.2-astra @ ultra`), offload heavy workload to remote `scheduler` GPU/CPU cluster, OR if profiling proves remaining cost is mathematically irreducible at current scale, document it with `--perf-irreducible-reason` (or raise `--perf-detour-threshold-seconds`) and resume the main loop.",
+                "- **Required Action**: Do NOT loop trivial micro-optimizations again. Escalate to algorithmic redesign / NumPy-Cython-Numba-C++ vectorization (`Neon Harness -> Codex gpt-6.3-astra @ ultra`), offload heavy workload to remote `scheduler` GPU/CPU cluster, OR if profiling proves remaining cost is mathematically irreducible at current scale, document it with `--perf-irreducible-reason` (or raise `--perf-detour-threshold-seconds`) and resume the main loop.",
                 "",
             ])
         elif perf_det.get("stage") == "perf_warning":
@@ -832,7 +887,7 @@ def build_round_prompt_injection(
 
         lines.extend([
             "",
-            "## 2. Standard Code-Loop Audit Questions (Tier-1 Codex & Tier-2 ChatGPT 6.2 Astra Pro)",
+            "## 2. Standard Code-Loop Audit Questions (Tier-1 Codex & Tier-2 ChatGPT 6.3 Astra Pro)",
             "1. **Previous-Issue Closure**: Are all defects/counterexamples from the previous audit genuinely resolved in code and verified on fresh runs (no shortcuts or narrative-only patches)?",
             "2. **Convergence & Main-Contribution Ablation**: Do experimental metrics show convergence, and does the core mechanism's ablation beat bare baselines and previous milestones without alternative explanations or leakage?",
             "3. **Roadmap Alignment & Next Direction**: Relative to `workflow/ROADMAP.md`, is there any remaining high-leverage next direction or necessary experiment — OR can we declare the code stage complete?",
@@ -846,12 +901,12 @@ def build_round_prompt_injection(
             "## 3. PI Triage Constitution (For Antigravity Neon)",
             "- **MUST FIX** all verified `P0` code bugs, data/eval leaks, cheating/shortcuts, numerical mismatches, and premature closures.",
             "- **PI FINAL AUTHORITY**: Antigravity (Gemini) owns breakthrough direction and final triage decisions; GPT's overly conservative scope-shrink suggestions may be overruled with written rationale in `04_triage_decision.md`.",
-            "- **Fix All P0s First Before 3-Referee / Tier-2 Review (先解决所有 P0 再送三审)**: Whenever any local/self-discovered/Codex `P0` is open (`P0 > 0`), do NOT send to Tier-2 `6.2 Astra Pro` / 3-Referee Panel yet — actively fix all P0s first (**Carbon `/swarm` up to 2 attempts → if still unresolved after 2 Carbon tries, escalate via Neon Harness to Codex `gpt-6.2-astra @ ultra`**), re-verify to `P0 = 0`, and then immediately send to Tier-2 / 3-Referee (only exception: Stage-2 `architectural_escalation` after Carbon + 2x Astra cap).",
+            "- **Fix All P0s First Before 3-Referee / Tier-2 Review (先解决所有 P0 再送三审)**: Whenever any local/self-discovered/Codex `P0` is open (`P0 > 0`), do NOT send to Tier-2 `6.3 Astra Pro` / 3-Referee Panel yet — actively fix all P0s first directly via **Neon Harness -> Codex `gpt-6.3-astra @ ultra` (`workspace-write`)** (max 2 cycles before Stage-2 architectural escalation), re-verify to `P0 = 0`, and then immediately send to Tier-2 / 3-Referee (only exception: Stage-2 `architectural_escalation` after 2 failed Astra cycles).",
             "",
             "## 4. Pre-Live-Experiment & Post-Build Mandatory Audit Gate (Hard Anti-Bypass Rule)",
             "- **Plan Review != Code Review**: A prior blueprint/plan review NEVER waives post-build code audit once implementation is written.",
             "- **Quantified Anti-Skip Line**: NEVER skip external review when changed code lines >= `300` (or >= `150` touching core/runner/eval files), even when unit tests pass 100%.",
-            "- **Mandatory Gate Before Launching Paid/Large Live Experiments**: Run `loop_controller.py check-pre-experiment <project_root> --experiment-tier <pilot|confirmation|large_sweep>` before burning live LLM/CLI/GPU runs (requires post-build external audit on current `HEAD` for `pilot`, and BOTH Codex `tier1` + ChatGPT Web `6.2 Astra Pro` `tier2` post-build audits on frozen `HEAD` for `confirmation`/`large_sweep`).",
+            "- **Mandatory Gate Before Launching Paid/Large Live Experiments**: Run `loop_controller.py check-pre-experiment <project_root> --experiment-tier <pilot|confirmation|large_sweep>` before burning live LLM/CLI/GPU runs (requires post-build external audit on current `HEAD` for `pilot`, and BOTH Codex `tier1` + ChatGPT Web `6.3 Astra Pro` `tier2` post-build audits on frozen `HEAD` for `confirmation`/`large_sweep`).",
             "- **Mandatory Pre-Launch Scale-Safety Tri-Audit (`> 1` Account OR `>= 2` CLI Threads)**: Before launching ANY large-scale task using `> 1` account or `>= 2` concurrent CLI threads, ALWAYS audit **(1) Code Efficiency** (hot loops/cProfile/idempotent resume), **(2) Network Traffic Leakage** (prompt/context bloat, base64/image blobs, uncapped retries/missing timeouts, per-worker redundant fetches), and **(3) Disk Space Abuse** (free disk >= 15 GB, no per-run repo/data duplication, bounded log/checkpoint size), then run `loop_controller.py check-scale-safety` -> `record-scale-audit` -> `check-pre-experiment --accounts <A> --cli-threads <T>`.",
         ])
     else:
@@ -877,7 +932,7 @@ def build_round_prompt_injection(
                 f"- **Unresolved P0s detected**: `open_p0_ledger={len(open_p0s_paper)}`, `last_round_p0={last_round_p0_paper}`.",
                 "- **Fix-First Workflow (不带着 P0 送三审)**: Do NOT send to Mode A1 (Simulated Top-Venue 3-Referee Panel / 三审) or Mode B3 (Kill-Argument) yet, and do NOT pause — immediately resolve ALL known P0s first:",
                 "  - **Prose / LaTeX / citation / cohesion P0s**: Neon fixes directly & verifies;",
-                "  - **Code / experiment / plotting / repro-script P0s**: fix via **Carbon `/swarm` (up to 2 attempts)**; if still unresolved after 2 Carbon attempts, immediately escalate via **Neon Harness -> Codex `gpt-6.2-astra @ ultra`** (never let Codex edit manuscript prose).",
+                "  - **Code / experiment / plotting / repro-script P0s**: fix directly via **Neon Harness -> Codex `gpt-6.3-astra @ ultra` (`workspace-write`)** (never let Codex edit manuscript prose).",
                 "- Once all P0s are fixed and verified (`P0 = 0`, `loop_controller.py check-three-referee <project_root> --loop-type paper` exits `0`), **immediately launch 3-Referee Panel (三审)**.",
                 "",
             ])
@@ -886,7 +941,7 @@ def build_round_prompt_injection(
             f"- **Target Venue / Standard**: {venue} (`venue_tier={venue_tier}`, `format={ms_fmt}`)",
             "- **Codex Prose/Style Review**: **DISABLED** (manuscript prose & layout review route strictly to Gemini Web Neon Max / Antigravity Neon; Codex MUST NEVER edit prose).",
             f"- **Zero-Context Read-Only Truth Audit (Codex)**: `{'ENABLED (read-only numeric/citation/repro only)' if truth_enabled else 'DISABLED'}`",
-            f"- **Kill-Argument Adversarial Gate (ChatGPT 6.2 Astra Pro Web)**: `{'ENABLED' if kill_enabled else 'ON-DEMAND (tier_s pre-submission)'}`",
+            f"- **Kill-Argument Adversarial Gate (ChatGPT 6.3 Astra Pro Web)**: `{'ENABLED' if kill_enabled else 'ON-DEMAND (tier_s pre-submission)'}`",
             f"- **Distribution Anchors (Target: 1–2 Experts + 4–8 Offline Data, ≥5 total)**: `experts={len(expert_anchors)}`, `offline_data={len(offline_anchors)}`, `overlays={len(anchors)}`",
         ])
         if expert_anchors:
@@ -903,11 +958,13 @@ def build_round_prompt_injection(
                 lines.append(f"  - `{a}`")
         if total_dist_anchors < 5:
             lines.append(
-                "- **Anchor Coverage Reminder**: Fewer than 5 distribution anchors are configured; before major drafting/restructuring, first decompose the project into **3–4 specific sub-categories** (never just 1 broad umbrella), mine prior GPT-6.2 Astra Pro / Gemini discussions **AND** run fresh web searches for every sub-category to build `paper/DISTRIBUTION_PROFILE.md` (1–2 Experts + 4–8 strong Offline Data, quality over quantity)."
+                "- **Anchor Coverage Reminder**: Fewer than 5 distribution anchors are configured; before major drafting/restructuring, first decompose the project into **3–4 specific sub-categories** (never just 1 broad umbrella), mine prior GPT-6.3 Astra Pro / Gemini discussions **AND** run fresh web searches for every sub-category to build `paper/DISTRIBUTION_PROFILE.md` (1–2 Experts + 4–8 strong Offline Data, quality over quantity)."
             )
-        lines.append(
-            "- **True While-Loop Stop Rule**: Keep rolling continuously until EITHER (1) venue-tier submittable convergence (`P0=0`, truth/citation/De-AI/PDF-visual clean, `goal_achieved=yes`) OR (2) a genuine human decision gate (`strategic_fork`, `ping_pong`, `remind_after_rounds > 4`, large experiment confirmation). Never stop early just to politely ask."
-        )
+        if not campaign:
+            lines.append(
+                "- Verify the full objective, including claims, citations and rendered PDF. Execute feasible proposals now. "
+                "Respect user-defined limits, real decisions, explicit reminders and required experiment confirmation."
+            )
         lines.append(
             "- **Origin Genesis Soul Check**: Preserve the project's first-principles intellectual lineage & co-created human–AI sparks distilled in `paper/ORIGIN_GENESIS.md` (excavated across early local docs, Antigravity chat transcripts, AND same-project ChatGPT Web / Gemini Web ideation threads — capturing both user intuitions and AI-co-evolved conceptual leaps) so multi-round revisions never sand the paper down into a soulless template imitation — while keeping ideation sparks clearly separated from verified empirical claims."
         )
@@ -915,7 +972,7 @@ def build_round_prompt_injection(
             "- **Distribution Support Rule**: Innovate freely *within* the anchor distribution; anything NONE of the anchors do (e.g., `.py` filenames, internal version/hash dumps, defensive audit disclaimers) is **OOD-forbidden**; anything most anchors include that we lack must be flagged explicitly as a structural gap (`<!-- DATA_NEEDED -->`)."
         )
         lines.append(
-            "- **Fix All P0s Before 3-Referee Panel (先改好所有已知 P0 再送三审)**: Always fix and verify ALL self-discovered, local-check, and Track B P0 defects (`P0 = 0`, zero unresolved `<!-- DATA_NEEDED -->` / `% [VERIFY]` slots) BEFORE sending to Mode A1 (3-Referee Panel / 三审) or Mode B3 (Kill-Argument). For code/experiment/script P0s, follow the same escalation ladder (**Carbon `/swarm` ×2 → Codex `gpt-6.2-astra @ ultra`** via Neon Harness); for prose/LaTeX P0s, Neon fixes directly. Confirm `loop_controller.py check-three-referee <project_root> --loop-type paper` exits `0`, then immediately launch 3-referee review."
+            "- **Fix All P0s Before 3-Referee Panel (先改好所有已知 P0 再送三审)**: Always fix and verify ALL self-discovered, local-check, and Track B P0 defects (`P0 = 0`, zero unresolved `<!-- DATA_NEEDED -->` / `% [VERIFY]` slots) BEFORE sending to Mode A1 (3-Referee Panel / 三审) or Mode B3 (Kill-Argument). For code/experiment/script P0s, dispatch directly via **Neon Harness -> Codex `gpt-6.3-astra @ ultra` (`workspace-write`)**; for prose/LaTeX P0s, Neon fixes directly (never let Codex edit manuscript prose). Confirm `loop_controller.py check-three-referee <project_root> --loop-type paper` exits `0`, then immediately launch 3-referee review."
         )
         lines.append(
             "- **3-Tier Media & Bandwidth Hygiene**: Routine web review rounds MUST upload **text-only `.tex` or source `.md` (NO images/heavy PDFs)**; bulk local image/figure audits (`> 3–5` images) MUST run in a short-lived isolated subagent on 96–110 DPI JPEGs returning plain text only (never keep raw PNGs in long-running main context); compiled PDF page-by-page visual scans run ONLY 1–2 times (core freeze & final pre-submission) using a 150 DPI compressed review PDF."
@@ -955,6 +1012,18 @@ def build_round_prompt_injection(
             "- Fix all valid `P0` and accepted `P1` items cohesively (never breaking global flow) and log item-by-item closure in `04_revision_log.md`.",
         ])
 
+    lines.extend([
+        "",
+        "## True While-Loop Stop Rule",
+        "After every result and on every wake, check the current ledger, evidence, scope, "
+        "pending work and remaining budget. Reassess the original objective before closing it.",
+        "If an authorized next step remains, set `new_direction_proposed` to `yes` and "
+        "`goal_achieved` to `no`. The owner must resume existing work or execute that step "
+        "with a fresh round brief. A milestone alone cannot close a continuing objective.",
+        "Honor user stops and hard limits. Record unavoidable decisions or dependencies as "
+        "holds. Only report completion after verifying the requested deliverables and checking "
+        "that no useful in-scope work remains.",
+    ])
     return "\n".join(lines).strip() + "\n"
 
 
@@ -1002,30 +1071,60 @@ def _same_bug_class(
     return len(inter) >= 3 or (len(inter) / max(1, min_sz)) >= 0.40
 
 
-def evaluate_p0_escalation(st: dict[str, Any]) -> dict[str, Any]:
-    """3-stage anti-stuck P0 escalation ladder (Code Loop ONLY; NEVER Paper Loop).
+def _is_codex_primary_coder(st: dict[str, Any] | None) -> bool:
+    """Return True when Code Loop primary implementation is Neon Harness + Codex (default since gpt-6.3-astra)."""
+    if not isinstance(st, dict):
+        return True
+    impl = (st.get("steps") or {}).get("implement_and_run") or {}
+    if not isinstance(impl, dict) or not impl:
+        return False
+    ch = str(impl.get("channel") or "").strip().lower()
+    mdl = str(impl.get("model") or "").strip().lower()
+    if ch == "codex":
+        return True
+    if ch == "antigravity" or mdl in ("carbon", "neon") or mdl.startswith("gemini"):
+        return False
+    return "gpt-" in mdl or "astra" in mdl or "codex" in mdl
 
-    Stage 0 (`normal`): Carbon `/swarm` handles up to 2 P0 repair cycles.
-    Stage 1 (`codex_astra_ultra`): After >=2 failed Carbon cycles (persistent ID,
-      cyclic reopen, same-class P0 cluster, or consecutive P0 streak), Neon writes
-      the plan & harness and dispatches Codex `gpt-6.2-astra` (`ultra`, `workspace-write`).
-    Stage 2 (`architectural_escalation`): If Codex `gpt-6.2-astra` (`ultra`) ALSO fails
-      >=2 cycles without clearing P0s, trip a hard `strategic_fork` pause so Neon
-      escalates to ChatGPT Web `6.2 Astra Pro` architectural diagnosis or human decision.
+
+def evaluate_p0_escalation(st: dict[str, Any]) -> dict[str, Any]:
+    """Anti-stuck P0 escalation & circuit breaker (Code Loop ONLY; NEVER Paper Loop).
+
+    Default mode (`Neon Harness + Codex gpt-6.3-astra @ ultra` primary coder):
+      - Round 1 (P0 discovered): `normal` — Neon writes the Surgical Harness Prompt and dispatches
+        Codex `gpt-6.3-astra` (`ultra`, `workspace-write`) directly.
+      - After 1 failed Astra cycle or cyclic reopen (`codex_astra_ultra`): tightened Neon Harness
+        warning (1/2 cycles used, 1 repair cycle remaining before circuit breaker).
+      - After >=2 failed Astra cycles (`architectural_escalation`): trips a hard `strategic_fork`
+        pause so Neon escalates to ChatGPT Web `6.3 Astra Pro` (`max`) architectural diagnosis or
+        human decision.
+
+    Legacy Carbon mode (explicit `--code-model Carbon` or legacy `implement_and_run.channel == "antigravity"`):
+      - Stage 0 (`normal`): Carbon `/swarm` handles up to 2 P0 repair cycles.
+      - Stage 1 (`codex_astra_ultra`): After >=2 failed Carbon cycles, escalate via Neon Harness
+        to Codex `gpt-6.3-astra` (`ultra`, `workspace-write`).
+      - Stage 2 (`architectural_escalation`): After >=2 failed Astra cycles, trip `strategic_fork`.
     """
     loop_type = st.get("loop_type")
     term = st.get("termination") or {}
+    primary_codex = _is_codex_primary_coder(st)
     max_attempts = max(1, int(term.get("carbon_p0_escalation_attempts") or DEFAULT_CARBON_P0_ESCALATION_ATTEMPTS))
     max_astra_attempts = max(1, int(term.get("astra_p0_escalation_attempts") or DEFAULT_ASTRA_P0_ESCALATION_ATTEMPTS))
     esc_model = str(term.get("escalation_codex_model") or DEFAULT_ESCALATION_CODEX_MODEL)
     esc_effort = str(term.get("escalation_codex_effort") or DEFAULT_ESCALATION_CODEX_EFFORT)
     wsl_root = str(st.get("wsl_project_root") or "<wsl_project_root>")
+    harness_cmd = (
+        f'python3 "$HOME/.aris/relay-dir/loop_controller.py" run-codex "{wsl_root}" '
+        f'--loop-type code --sandbox workspace-write --model {esc_model} --effort {esc_effort} '
+        f'--prompt-file "<neon_astra_harness_prompt.md>" -o "<codex_astra_fix_report.md>"'
+    )
 
     base_res: dict[str, Any] = {
         "triggered": False,
         "stage": "normal",
         "loop_type": loop_type,
-        "max_carbon_p0_attempts": max_attempts,
+        "primary_coder": "neon_harness_codex_astra_ultra" if primary_codex else "carbon_swarm",
+        "max_carbon_p0_attempts": 0 if primary_codex else max_attempts,
         "max_astra_p0_attempts": max_astra_attempts,
         "consecutive_p0_rounds": 0,
         "failed_carbon_cycles": 0,
@@ -1033,14 +1132,14 @@ def evaluate_p0_escalation(st: dict[str, Any]) -> dict[str, Any]:
         "triggers": [],
         "reasons": [],
         "stuck_p0_ids": [],
-        "recommended_fixer": None,
-        "recommended_model": None,
-        "recommended_effort": None,
-        "recommended_sandbox": None,
+        "recommended_fixer": "codex_workspace_write" if (loop_type == "code" and primary_codex) else None,
+        "recommended_model": esc_model if (loop_type == "code" and primary_codex) else None,
+        "recommended_effort": esc_effort if (loop_type == "code" and primary_codex) else None,
+        "recommended_sandbox": "workspace-write" if (loop_type == "code" and primary_codex) else None,
         "harness_owner": "Neon",
         "escalate_to_web_or_human": False,
         "trigger_strategic_fork": False,
-        "command": None,
+        "command": harness_cmd if (loop_type == "code" and primary_codex) else None,
     }
     if loop_type != "code":
         return base_res
@@ -1091,20 +1190,21 @@ def evaluate_p0_escalation(st: dict[str, Any]) -> dict[str, Any]:
     reasons: list[str] = []
     stuck_ids: set[str] = set()
     max_persistent_cycles = 0
+    trigger_threshold = 1 if primary_codex else max_attempts
 
-    # 1. Persistent open P0 ID across >= max_attempts fix cycles (e.g., opened R1, still open R3)
+    # 1. Persistent open P0 ID across >= trigger_threshold fix cycles
     for item in open_p0s:
         iid = str(item.get("id") or "")
         opened_r = int(item.get("opened_round") or cur_round)
         failed_cycles = cur_round - opened_r
         max_persistent_cycles = max(max_persistent_cycles, failed_cycles)
-        if failed_cycles >= max_attempts:
+        if failed_cycles >= trigger_threshold:
             if "persistent_p0_id" not in triggers:
                 triggers.append("persistent_p0_id")
             stuck_ids.add(iid)
             reasons.append(
                 f"P0 '{iid}' opened in round {opened_r} remains unresolved at round {cur_round} "
-                f"({failed_cycles} failed fix cycles >= {max_attempts})"
+                f"({failed_cycles} failed fix cycle(s) >= {trigger_threshold})"
             )
 
     # 2. Reopened / cyclic P0 (same ID or same bug class was resolved earlier, then came back as P0!)
@@ -1124,7 +1224,7 @@ def evaluate_p0_escalation(st: dict[str, Any]) -> dict[str, Any]:
                 )
                 break
 
-    # 3. Same-class P0 recurring across >= max_attempts + 1 distinct rounds (>= 2 failed Carbon cycles)
+    # 3. Same-class P0 recurring across >= trigger_threshold + 1 distinct rounds
     for item in open_p0s:
         iid = str(item.get("id") or "")
         opened_r = int(item.get("opened_round") or cur_round)
@@ -1133,17 +1233,18 @@ def evaluate_p0_escalation(st: dict[str, Any]) -> dict[str, Any]:
         for rnum, h_item, h_fam, h_toks in hist_p0s:
             if _same_bug_class(fam, toks, h_fam, h_toks):
                 matched_rounds.add(rnum)
-        if len(matched_rounds) >= max_attempts + 1:
+        if len(matched_rounds) >= trigger_threshold + 1:
             if "same_class_p0_cluster" not in triggers:
                 triggers.append("same_class_p0_cluster")
             stuck_ids.add(iid)
+            fixer_label = f"Codex {esc_model} ({esc_effort})" if primary_codex else "Carbon"
             reasons.append(
                 f"Same-class P0 family around '{iid}' recurred across {len(matched_rounds)} distinct rounds "
-                f"{sorted(matched_rounds)} (>= {max_attempts} failed Carbon cycles)"
+                f"{sorted(matched_rounds)} (>= {trigger_threshold} failed {fixer_label} cycle(s))"
             )
 
-    # 4. Consecutive P0 round streak >= max_attempts + 1 (catches rotating whack-a-mole P0s A->B->C)
-    if p0_streak >= max_attempts + 1:
+    # 4. Consecutive P0 round streak >= trigger_threshold + 1 (catches rotating whack-a-mole P0s A->B->C)
+    if p0_streak >= trigger_threshold + 1:
         if "consecutive_p0_round_streak" not in triggers:
             triggers.append("consecutive_p0_round_streak")
         for item in open_p0s:
@@ -1151,23 +1252,39 @@ def evaluate_p0_escalation(st: dict[str, Any]) -> dict[str, Any]:
                 stuck_ids.add(str(item["id"]))
         reasons.append(
             f"{p0_streak} consecutive rounds ended with P0 > 0 "
-            f"({p0_streak - 1} consecutive fix cycles failed to clear P0s)"
+            f"({p0_streak - 1} consecutive fix cycle(s) failed to clear P0s)"
         )
 
-    # Count Astra failed cycles in current P0 sequence:
-    # (a) explicit `--fixer codex_astra_ultra` tags on trailing P0 rounds,
-    # (b) trailing P0 rounds occurring AFTER a prior round had already entered `codex_astra_ultra` stage,
-    # (c) total streak / persistent cycles beyond Carbon's cap (`max_attempts`).
+    # Count Astra failed cycles in current P0 sequence
     explicit_astra_failures = sum(
         1 for r in trailing_p0_rounds if str(r.get("fixer") or "").strip().lower() == "codex_astra_ultra"
+    )
+    explicit_carbon_failures = sum(
+        1 for r in trailing_p0_rounds if str(r.get("fixer") or "").strip().lower() == "carbon"
     )
     prior_astra_stage_rounds = 0
     for idx_r, r in enumerate(trailing_p0_rounds[:-1]):
         if str(r.get("p0_escalation_stage") or "") in ("codex_astra_ultra", "architectural_escalation"):
             prior_astra_stage_rounds = len(trailing_p0_rounds) - 1 - idx_r
             break
-    overflow_astra_cycles = max(0, max(p0_streak - 1, max_persistent_cycles) - max_attempts)
-    astra_failed_cycles = max(explicit_astra_failures, prior_astra_stage_rounds, overflow_astra_cycles)
+    if primary_codex:
+        # Under Neon Harness + Codex gpt-6.3-astra primary coding, every post-discovery P0 repair round
+        # (not explicitly tagged as legacy carbon) is an Astra repair cycle.
+        non_carbon_repair_rounds = sum(
+            1 for r in trailing_p0_rounds[1:] if str(r.get("fixer") or "").strip().lower() != "carbon"
+        )
+        persistent_non_carbon = max(0, max_persistent_cycles - explicit_carbon_failures)
+        astra_failed_cycles = max(
+            explicit_astra_failures,
+            prior_astra_stage_rounds,
+            non_carbon_repair_rounds,
+            persistent_non_carbon,
+        )
+        failed_carbon_cycles = explicit_carbon_failures
+    else:
+        overflow_astra_cycles = max(0, max(p0_streak - 1, max_persistent_cycles) - max_attempts)
+        astra_failed_cycles = max(explicit_astra_failures, prior_astra_stage_rounds, overflow_astra_cycles)
+        failed_carbon_cycles = min(max_attempts, max(0, p0_streak - 1))
 
     if explicit_astra_failures >= max_astra_attempts and not triggers:
         triggers.append("astra_p0_cap_exceeded")
@@ -1176,19 +1293,19 @@ def evaluate_p0_escalation(st: dict[str, Any]) -> dict[str, Any]:
                 stuck_ids.add(str(item["id"]))
 
     base_res["consecutive_p0_rounds"] = p0_streak
-    base_res["failed_carbon_cycles"] = min(max_attempts, max(0, p0_streak - 1))
+    base_res["failed_carbon_cycles"] = failed_carbon_cycles
     base_res["astra_failed_cycles"] = astra_failed_cycles
     if not triggers:
         return base_res
 
-    # Stage 2 Circuit Breaker: Astra ALSO failed >= max_astra_attempts cycles -> escalate to 6.2 Astra Pro / Human strategic_fork!
+    # Stage 2 Circuit Breaker: Astra failed >= max_astra_attempts cycles -> escalate to 6.3 Astra Pro / Human strategic_fork!
     if astra_failed_cycles >= max_astra_attempts:
         if "astra_p0_cap_exceeded" not in triggers:
             triggers.append("astra_p0_cap_exceeded")
         reasons.append(
-            f"Codex {esc_model} ({esc_effort}) also failed {astra_failed_cycles} consecutive P0 cycle(s) "
+            f"Codex {esc_model} ({esc_effort}) failed {astra_failed_cycles} consecutive P0 cycle(s) "
             f"(>= {max_astra_attempts}); stopping brute-force patching -> trigger strategic_fork for "
-            "ChatGPT Web 6.2 Astra Pro architectural consultation or human decision."
+            "ChatGPT Web 6.3 Astra Pro architectural consultation or human decision."
         )
         base_res.update({
             "triggered": True,
@@ -1197,7 +1314,7 @@ def evaluate_p0_escalation(st: dict[str, Any]) -> dict[str, Any]:
             "reasons": reasons,
             "stuck_p0_ids": sorted(stuck_ids),
             "recommended_fixer": "chatgpt_web_6pro_or_human",
-            "recommended_model": "6.2 Astra Pro",
+            "recommended_model": "6.3 Astra Pro",
             "recommended_effort": "max",
             "recommended_sandbox": "read-only",
             "harness_owner": "Neon",
@@ -1207,7 +1324,7 @@ def evaluate_p0_escalation(st: dict[str, Any]) -> dict[str, Any]:
         })
         return base_res
 
-    # Stage 1 Escalation: Neon Harness -> Codex gpt-6.2-astra (ultra, workspace-write)
+    # Stage 1 Escalation / Tightened Harness: Neon Harness -> Codex gpt-6.3-astra (ultra, workspace-write)
     base_res.update({
         "triggered": True,
         "stage": "codex_astra_ultra",
@@ -1221,11 +1338,7 @@ def evaluate_p0_escalation(st: dict[str, Any]) -> dict[str, Any]:
         "harness_owner": "Neon",
         "escalate_to_web_or_human": False,
         "trigger_strategic_fork": False,
-        "command": (
-            f'python3 "$HOME/.aris/relay-dir/loop_controller.py" run-codex "{wsl_root}" '
-            f'--loop-type code --sandbox workspace-write --model {esc_model} --effort {esc_effort} '
-            f'--prompt-file "<neon_astra_harness_prompt.md>" -o "<codex_astra_fix_report.md>"'
-        ),
+        "command": harness_cmd,
     })
     return base_res
 
@@ -1245,7 +1358,7 @@ def evaluate_perf_detour(
       - `perf_detour_required`: local test/op >= threshold (default 1200s = 20 min); temporarily insert
         `cProfile` -> analyze -> equivalence-preserving optimization -> verify speedup -> resume main loop.
       - `perf_escalation`: >= 2 consecutive optimization detours still >= threshold; stop repeating
-        `cProfile` and escalate to algorithmic/vectorization/hardware (`scheduler`) or `gpt-6.2-astra @ ultra`.
+        `cProfile` and escalate to algorithmic/vectorization/hardware (`scheduler`) or `gpt-6.3-astra @ ultra`.
     """
     loop_type = st.get("loop_type")
     term = st.get("termination") or {}
@@ -1370,7 +1483,7 @@ def evaluate_perf_detour(
         reasons.append(
             f"{detour_attempts_used} optimization detour(s) already applied (>= {max_attempts}) without dropping "
             f"below {threshold_s / 60.0:.0f} min — escalate to algorithmic/vectorization/hardware (`scheduler`) "
-            "or Neon-harnessed Codex gpt-6.2-astra (ultra), or document --perf-irreducible-reason."
+            "or Neon-harnessed Codex gpt-6.3-astra (ultra), or document --perf-irreducible-reason."
         )
         base_res.update({
             "triggered": True,
@@ -1391,7 +1504,8 @@ def evaluate_perf_detour(
     return base_res
 
 
-def evaluate_termination(st: dict[str, Any], round_rec: dict[str, Any]) -> tuple[bool, list[str], str]:
+def evaluate_termination(st: dict[str, Any], round_rec: dict[str, Any], *,
+                         campaign: dict | None = None) -> tuple[bool, list[str], str]:
     """Evaluate 4-condition dual-model convergence gate & strict evidence/revision binding (R1-05, R1-18).
 
     Returns (should_continue, reasons, next_status).
@@ -1443,8 +1557,8 @@ def evaluate_termination(st: dict[str, Any], round_rec: dict[str, Any]) -> tuple
         p0_esc_term = evaluate_p0_escalation(st)
         if p0_esc_term.get("trigger_strategic_fork"):
             reasons.append(
-                "strategic_fork: P0 survived Carbon + Codex gpt-6.2-astra (ultra) repair cap "
-                "— escalate to ChatGPT Web 6.2 Astra Pro architectural consultation or human decision"
+                f"strategic_fork: P0 survived Neon Harness + Codex {DEFAULT_ESCALATION_CODEX_MODEL} (ultra) repair cap "
+                "— escalate to ChatGPT Web 6.3 Astra Pro architectural consultation or human decision"
             )
             status = "paused"
 
@@ -1504,25 +1618,41 @@ def evaluate_termination(st: dict[str, Any], round_rec: dict[str, Any]) -> tuple
             and cond_tests
             and cond_evidence
             and cond_reviewers
+            and not relay_reviews.unresolved(st)
         ):
-            reasons.append(
-                f"dual-model convergence reached (round={round_num}/{max_rounds}, verdict='{verdict}', "
-                f"commit='{commit_sha or '-'}', P0=0, P1=0, prev_resolved=all, "
-                "no_new_direction=true, disagreement='aligned', goal_achieved=true)"
-            )
-            status = "completed"
+            if not campaign and term.get("continuous") and (verdict == "milestone_passed" or new_dir):
+                round_rec["campaign_checkpoint"] = "Execute the next authorized direction before concluding."
+            elif st.get("research_program") and not relay_research.completion_ready(
+                    Path(st["wsl_project_root"]), st):
+                round_rec["research_checkpoint"] = "Reconcile pending comparisons, confirmation or final review."
+            elif campaign and not relay_campaign.can_complete(campaign, st, round_rec):
+                # Preserve the original stage verdict and its evidence for replay.
+                round_rec["campaign_checkpoint"] = (
+                    "Stage complete. Assess the full research objective and choose the next authorized stage."
+                )
+            else:
+                reasons.append(
+                    f"dual-model convergence reached (round={round_num}/{max_rounds}, verdict='{verdict}', "
+                    f"commit='{commit_sha or '-'}', P0=0, P1=0, prev_resolved=all, "
+                    "no_new_direction=true, disagreement='aligned', goal_achieved=true)"
+                )
+                status = "completed"
 
     # 3. Hard round budget cap -> distinct NON-SUCCESS `budget_exhausted` (NEVER false `completed`, R1-05)
-    if status == "active" and round_num >= max_rounds:
-        reasons.append(
-            f"budget_exhausted: reached max_rounds ({round_num}/{max_rounds}) without meeting convergence criteria"
-        )
+    if not campaign and term.get("continuous") and status != "completed" and round_num >= max_rounds:
+        # A new, explicitly open-ended lane has a rolling storage window.
+        # Never convert a user ceiling, a legacy ledger or a registered cap.
+        term["max_rounds"] = max_rounds = round_num + 1
+    exhausted = campaign["remaining"] == 0 if campaign else round_num >= max_rounds
+    if status == "active" and exhausted:
+        reasons.append("budget_exhausted: shared campaign allowance consumed" if campaign else
+                       f"budget_exhausted: reached max_rounds ({round_num}/{max_rounds}) without meeting convergence criteria")
         status = "budget_exhausted"
 
     # 4. Periodic human reminder after exceeding N continuous rounds (always AFTER completing full round)
     remind_after = int(term.get("remind_after_rounds") or 0)
     since_ack = int(st.get("rounds_since_human_ack") or 0)
-    if status in ("active", "paused") and remind_after > 0 and since_ack > remind_after:
+    if not campaign and status in ("active", "paused") and remind_after > 0 and since_ack > remind_after:
         reasons.append(
             f"human_reminder: completed {since_ack} continuous rounds (> {remind_after}-round threshold) "
             "without convergence; paused for manual intervention (stop or resume)"
@@ -1530,7 +1660,7 @@ def evaluate_termination(st: dict[str, Any], round_rec: dict[str, Any]) -> tuple
         status = "paused"
 
     # 5. Optional per-round human checkpoint (always AFTER completing full round)
-    if status == "active" and term.get("pause_each_round"):
+    if not campaign and status == "active" and term.get("pause_each_round"):
         reasons.append("pause_each_round enabled (awaiting user go-ahead for next round)")
         status = "paused"
 
@@ -1572,6 +1702,7 @@ def _canonical_round_signature(rec: dict[str, Any]) -> dict[str, Any]:
         "tier1_verdict": rec.get("tier1_verdict"),
         "tier2_verdict": rec.get("tier2_verdict"),
         "summary": rec.get("summary") or "",
+        "review_kind": rec.get("review_kind", "auto"),
         "evidence_hashes": sorted(
             (str(e.get("path") or ""), str(e.get("sha256") or ""))
             for e in (rec.get("evidence_files") or [])
@@ -1579,8 +1710,12 @@ def _canonical_round_signature(rec: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _allocate_batch(root: Path, st: dict, next_num: int, slug: str | None) -> dict:
-    """Allocate exactly once under the caller's loop lock."""
+def _allocate_batch(root: Path, st: dict, next_num: int, slug: str | None, *, campaign: dict | None = None) -> dict:
+    """Allocate once under the loop lock and any shared admission lock."""
+    if campaign and next_num > st["termination"]["max_rounds"]:
+        # Extend storage for exactly the slot just admitted. The registry
+        # remains authoritative for the user's shared research allowance.
+        st["termination"]["max_rounds"] = next_num
     stage_key = "diagnosis" if st["loop_type"] == "code" else "revise"
     eff_slug = slug or f"r{next_num:02d}_{st['loop_type']}"
     wf = root / "workflow"
@@ -1634,7 +1769,8 @@ def _open_next_round(
                 "status": st.get("status"),
                 "reason": f"loop is already in terminal status '{st.get('status')}'; reconfigure or pass --force",
             }
-        if st.get("codex_hold") or st.get("codex_plan"):
+        campaign = relay_planning.check_dispatch(st, root)
+        if st.get("codex_plan"):
             raise ValueError("Resolve the human checkpoint or refresh the open Codex batch")
         if st.get("codex_reassess"):
             if not gemini_handoff or st.get("status") != "active":
@@ -1644,7 +1780,7 @@ def _open_next_round(
         max_rounds = int((st.get("termination") or {}).get("max_rounds") or 8)
         recorded_count = len(st.get("rounds") or [])
         cur_round = int(st.get("current_round") or 0)
-        if cur_round > recorded_count and not force:
+        if cur_round > recorded_count and (campaign or not force):
             return False, {
                 "ok": False,
                 "should_continue": False,
@@ -1652,15 +1788,16 @@ def _open_next_round(
                 "reason": f"round {cur_round} is still open and unrecorded; call record-round first or pass --force",
             }
         next_num = recorded_count + 1
-        if next_num > max_rounds and not force:
+        if next_num > max_rounds and not campaign and not force:
             return False, {
                 "ok": False,
                 "should_continue": False,
                 "reason": f"max_rounds ({max_rounds}) already reached; reconfigure or pass --force",
             }
 
-        batch_info = _allocate_batch(root, st, next_num, slug)
-        save_state(root, st)
+        with relay_campaign.admission(root, lt, st):
+            batch_info = _allocate_batch(root, st, next_num, slug, campaign=campaign)
+            save_state(root, st)
         st_snapshot = json.loads(json.dumps(st))
         exp_loop_id = st_snapshot.get("loop_id")
         exp_ver = int(st_snapshot.get("state_version") or 0)
@@ -1685,7 +1822,17 @@ def _open_next_round(
     else:
         st_latest = st_snapshot
 
-    prompt_pack = build_round_prompt_injection(root, st_latest, next_num, batch_info, codex_routing=codex_routing)
+    prompt_pack = build_round_prompt_injection(root, st_latest, next_num, batch_info,
+                                               codex_routing=codex_routing, campaign=campaign)
+    research = relay_research.snapshot(root, st_latest)
+    if (
+        st_latest.get("research_program")
+        or research.get("studies")
+        or research.get("paper")
+        or research.get("claims")
+        or research.get("archived_failures")
+    ):
+        prompt_pack += relay_research.brief(research)
     prompt_file = Path(batch_info["paths"]["batch_dir"]) / "00_round_prompt_injection.md"
     daemon.atomic_write_text(prompt_file, prompt_pack)
     batch_info["paths"]["prompt_injection_md"] = str(prompt_file)
@@ -1693,7 +1840,8 @@ def _open_next_round(
     return True, {
         "ok": True,
         "round": next_num,
-        "max_rounds": max_rounds,
+        "max_rounds": campaign["max_rounds"] if campaign else (
+            None if st_latest["termination"].get("continuous") else max_rounds),
         "loop_type": st_latest["loop_type"],
         "roadmap_md": str(root / "workflow" / "ROADMAP.md"),
         "steps": st_latest["steps"],
@@ -1701,6 +1849,7 @@ def _open_next_round(
         "open_issues_count": len([i for i in st_latest.get("open_issues", []) if i.get("status", "open") != "resolved"]),
         "batch": batch_info,
         "prompt_injection_md": str(prompt_file),
+        "research": research,
     }
 
 
@@ -1734,6 +1883,8 @@ def _record_round_core(
     perf_profile_file: str | None = None,
     perf_irreducible_reason: str | None = None,
     summary: str = "",
+    review_kind: str = "auto",
+    codex_client: bool = False,
 ) -> dict[str, Any]:
     lt = _resolve_loop_type(root, loop_type)
 
@@ -1826,6 +1977,7 @@ def _record_round_core(
                 "tier2_verdict": tier2_verdict,
                 "summary": summary or "",
                 "evidence_files": evidence_records,
+                "review_kind": review_kind,
             }
             if _canonical_round_signature(candidate_rec) == _canonical_round_signature(prior_same):
                 return {
@@ -1833,6 +1985,7 @@ def _record_round_core(
                     "idempotent_replay": True,
                     "loop_type": st["loop_type"],
                     "round_record": prior_same,
+                    "web_review": relay_reviews.status(st),
                     "should_continue": st.get("status") == "active",
                     "stop_reasons": st.get("last_stop_reasons") or [],
                     "status": st.get("status"),
@@ -1871,7 +2024,7 @@ def _record_round_core(
                 workflow_dir=wf_dir,
             )
 
-        relay_planning.check_record(st, wf_dir)
+        campaign = relay_planning.check_record(st, wf_dir)
         # Update open ledger (single source of truth, R1-05)
         new_open_list: list[dict[str, Any]] = []
         unresolved_prev = 0
@@ -1944,20 +2097,37 @@ def _record_round_core(
             rec["perf_profile_file"] = str(perf_profile_file).strip()
         if perf_irreducible_reason:
             rec["perf_irreducible_reason"] = str(perf_irreducible_reason).strip()
+        if st.get("research_program"):
+            view = relay_research.snapshot(root, st)
+            rec["research_checkpoint"] = {k: view[k] for k in ("revision", "next", "confirmed_candidates")}
         existing_rounds.append(rec)
         st["rounds"] = existing_rounds
+        if (rec.get("codex_plan") or st.get("codex_reassess") or st.get("codex_reviews")
+                or review_kind != "auto" or codex_client):
+            stats = {}
+            if lt == "code" and (root / ".git").exists():
+                prev = existing_rounds[-2].get("commit_sha") if len(existing_rounds) > 1 else None
+                try:
+                    stats = _git_code_diff_stats(root, prev if is_valid_commit_sha(prev) else None)
+                except (OSError, subprocess.TimeoutExpired):
+                    stats["unavailable"] = True
+            relay_reviews.route(st, rec, review_kind, stats)
         st["rounds_since_human_ack"] = int(st.get("rounds_since_human_ack") or 0) + 1
 
         p0_escalation = evaluate_p0_escalation(st)
         rec["p0_escalation_stage"] = p0_escalation.get("stage", "normal")
         perf_detour = evaluate_perf_detour(st, batch_dir=(wf_dir / locked_batch) if locked_batch else None)
         rec["perf_detour_stage"] = perf_detour.get("stage", "normal")
-        should_continue, stop_reasons, next_status = evaluate_termination(st, rec)
+        should_continue, stop_reasons, next_status = evaluate_termination(st, rec, campaign=campaign)
         st["status"] = next_status
+        if campaign and next_status == "paused":
+            st["campaign_pause_anchor"] = campaign["anchor"]
         st["last_stop_reasons"] = stop_reasons
         st["p0_escalation"] = p0_escalation
         st["perf_detour"] = perf_detour
         save_state(root, st)
+        if campaign:
+            relay_campaign.checkpoint(campaign)
         st_after = json.loads(json.dumps(st))
 
     # Non-nested context sync/revocation outside loop_state_lock (R1-03, R1-17)
@@ -1970,8 +2140,11 @@ def _record_round_core(
         "ok": True,
         "loop_type": st_after["loop_type"],
         "round_record": rec,
+        "web_review": relay_reviews.status(st_after),
         "should_continue": should_continue,
         "relay_action": "assess" if should_continue else "check_all_lanes_and_goal",
+        **({"campaign_budget": {k: campaign[k] for k in ("max_rounds", "used", "remaining")}}
+           if campaign else {}),
         "stop_reasons": stop_reasons,
         "reminder_triggered": any("human_reminder:" in r for r in stop_reasons),
         "rounds_since_human_ack": int(st_after.get("rounds_since_human_ack") or 0),
@@ -1984,33 +2157,19 @@ def _record_round_core(
 
 # ─── Commands ────────────────────────────────────────────────────────────────
 
-def cmd_configure(args: argparse.Namespace) -> int:
-    root = daemon.normalize_local_path(args.project_root)
-    if not root.is_dir():
-        raise FileNotFoundError(f"project root does not exist: {root}")
-
-    default_alias = daemon.build_project_alias(
-        root.name,
-        "chatgpt" if args.loop_type == "code" else "gemini",
-        task_type=args.loop_type,
-    )
-    chosen_alias = args.web_alias or default_alias
-
-    wf_dir = root / "workflow"
-    if not (wf_dir / "relay_config.json").is_file() or not (wf_dir / "ROADMAP.md").is_file():
-        init_argv = ["init", str(root)]
-        if args.loop_type == "code":
-            init_argv += ["--web-alias", chosen_alias]
-        else:
-            init_argv += ["--paper-alias", chosen_alias]
-        with contextlib.redirect_stdout(io.StringIO()):
-            workflow_init.main(init_argv)
-
-    base = json.loads(json.dumps(CODE_LOOP_DEFAULTS if args.loop_type == "code" else PAPER_LOOP_DEFAULTS))
-
+def _configure_settings(args: argparse.Namespace, base: dict, chosen_alias: str) -> None:
     if args.loop_type == "code":
         if args.code_model:
             base["steps"]["implement_and_run"]["model"] = args.code_model
+            cm_low = args.code_model.strip().lower()
+            if cm_low in ("carbon", "neon") or cm_low.startswith("gemini"):
+                base["steps"]["implement_and_run"]["channel"] = "antigravity"
+                base["steps"]["implement_and_run"].pop("sandbox", None)
+                base["steps"]["implement_and_run"].pop("harness", None)
+            else:
+                base["steps"]["implement_and_run"]["channel"] = "codex"
+                base["steps"]["implement_and_run"]["harness"] = "Neon"
+                base["steps"]["implement_and_run"]["sandbox"] = "workspace-write"
         if args.code_effort:
             base["steps"]["implement_and_run"]["effort"] = args.code_effort
         if args.analysis_model:
@@ -2054,9 +2213,11 @@ def cmd_configure(args: argparse.Namespace) -> int:
         if args.relay_mode:
             base["steps"]["web_audit"]["relay_mode"] = args.relay_mode
         if args.web_model:
-            base["steps"]["web_audit"]["expected_model"] = args.web_model
+            base["steps"]["web_audit"]["expected_model"] = daemon.normalize_chatgpt_web_model(args.web_model)
         if args.web_effort:
             base["steps"]["web_audit"]["expected_effort"] = args.web_effort
+        if base["steps"]["web_audit"]["expected_model"] == daemon.CHATGPT_WEB_MODEL:
+            base["steps"]["web_audit"]["expected_effort"] = "max"
         if args.no_web:
             base["steps"]["web_audit"]["enabled"] = False
     else:
@@ -2094,6 +2255,8 @@ def cmd_configure(args: argparse.Namespace) -> int:
             t_routing["backup_auto_redeem"]["enabled"] = False
             t_routing["voucher_mode"] = "manual_only"
         base["steps"]["web_review"]["alias"] = chosen_alias
+        if getattr(args, "no_auto_push", False):
+            base["steps"]["handoff_and_push"] = {"auto_push": False}
         if args.relay_mode:
             base["steps"]["web_review"]["relay_mode"] = args.relay_mode
         if args.web_model:
@@ -2119,6 +2282,9 @@ def cmd_configure(args: argparse.Namespace) -> int:
 
     if args.max_rounds is not None:
         base["termination"]["max_rounds"] = max(1, int(args.max_rounds))
+        base["termination"].pop("continuous", None)
+    elif getattr(args, "continuous", False):
+        base["termination"]["continuous"] = True
     if args.min_rounds is not None:
         base["termination"]["min_rounds_for_completion"] = max(1, int(args.min_rounds))
     if getattr(args, "remind_after_rounds", None) is not None:
@@ -2141,8 +2307,41 @@ def cmd_configure(args: argparse.Namespace) -> int:
     if args.final_standard:
         base["termination"]["custom_final_standard"] = args.final_standard
 
+
+def cmd_configure(args: argparse.Namespace) -> int:
+    root = daemon.normalize_local_path(args.project_root)
+    if not root.is_dir():
+        raise FileNotFoundError(f"project root does not exist: {root}")
+    wf_dir = root / "workflow"
+    code = args.loop_type == "code"
+    default_alias = daemon.build_project_alias(root.name, "chatgpt" if code else "gemini", task_type=args.loop_type)
     with loop_state_lock(root, args.loop_type):
         existing = load_state(root, args.loop_type)
+        campaign = relay_campaign.lookup(root, args.loop_type, existing)
+        if existing and getattr(args, "continuous", False):
+            raise ValueError("Cannot turn an existing budget into an open-ended assignment")
+        if existing.get("termination", {}).get("continuous") and args.max_rounds is not None:
+            raise ValueError("Do not treat the storage window as a round ceiling")
+        if campaign or existing.get("research_program") or existing.get("termination", {}).get("continuous"):
+            # Reconfigure in place. Rebuilding from defaults would clear a
+            # pending decision, active batch, review history and user stop.
+            if (args.reset or args.pause_each_round or args.remind_after_rounds
+                    or args.max_rounds not in (None, existing["termination"]["max_rounds"])):
+                raise ValueError("Cannot reset or change a registered research budget via configure.")
+            if args.no_require_evidence or args.no_pause_on_fork or args.stop_verdict or args.final_standard:
+                raise ValueError("Cannot replace campaign acceptance criteria or safety gates via configure.")
+            if existing["status"] in TERMINAL_OR_PAUSED_STATUSES or not relay_planning.runnable(
+                    campaign, in_flight=existing["status"] == "running"):
+                raise ValueError("Cannot configure a stopped or suspended campaign.")
+            base = existing
+        else:
+            base = deepcopy(CODE_LOOP_DEFAULTS if code else PAPER_LOOP_DEFAULTS)
+        reviewer = base["steps"]["web_audit" if code else "web_review"]
+        chosen_alias = args.web_alias or reviewer.get("alias") or default_alias
+        if not (wf_dir / "relay_config.json").is_file() or not (wf_dir / "ROADMAP.md").is_file():
+            with contextlib.redirect_stdout(io.StringIO()):
+                workflow_init.main(["init", str(root), "--web-alias" if code else "--paper-alias", chosen_alias])
+        _configure_settings(args, base, chosen_alias)
         keep_history = (existing.get("loop_type") == args.loop_type) and (not args.reset)
         state = {
             "schema_version": 4,
@@ -2158,6 +2357,8 @@ def cmd_configure(args: argparse.Namespace) -> int:
             "rounds": existing.get("rounds", []) if keep_history else [],
             **base,
         }
+        if keep_history and existing.get("research_program"):
+            state["research_program"] = existing["research_program"]
         if args.initial_issue:
             for idx, txt in enumerate(args.initial_issue, 1):
                 state["open_issues"].append(
@@ -2169,6 +2370,224 @@ def cmd_configure(args: argparse.Namespace) -> int:
         sync_active_loop_router_context(state)
 
     print(json.dumps({"ok": True, "loop_state_path": str(p), "state": state}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _dependency_review_target(alias: str, commit: str) -> dict[str, Any]:
+    """Inspect the current binding, not an alias label copied into the review packet."""
+    status = client_lib.api_request("GET", "/api/status", auto_start=False, timeout=10)
+    bindings = status.get("bindings") or {}
+    bound = bindings.get(alias) or {}
+    client, tab = bound.get("client_id"), bound.get("tab_id")
+    url = daemon.RelayHub._norm_thread_url(bound.get("thread_url"))
+    if (status.get("ok") is not True or status.get("extension_connected") is not True
+            or bound.get("site") != "chatgpt" or not client or type(tab) is not int
+            or not re.fullmatch(r"https://(?:chatgpt\.com|chat\.openai\.com)(?:/.*)?", url)
+            or not daemon._matches_web_model(bound, relay_reviews.MODEL)):
+        raise ValueError("Verify the dedicated ChatGPT 6.3 Astra Pro alias and extension connection")
+    profile = next((p for p in status.get("connected_profiles", []) if p.get("client_id") == client), {})
+    if profile.get("astra_pro_guard") is not True or "chatgpt_cooldown" not in profile:
+        raise ValueError("The bound profile is disconnected or lacks the Astra Pro guard")
+    cooldown = profile["chatgpt_cooldown"]
+    if cooldown is not None and cooldown.get("severity") != "suspected_fast_reply":
+        raise ValueError("Respect the profile's confirmed or manual cooldown")
+
+    def same_target(record):
+        return ((record.get("client_id"), record.get("tab_id")) == (client, tab)
+                or (daemon.is_specific_conversation_url(url)
+                    and daemon.RelayHub._norm_thread_url(record.get("thread_url")) == url))
+
+    if any(other != alias and same_target(record) for other, record in bindings.items()):
+        raise ValueError("This tab or conversation is shared with another alias")
+    if not isinstance(status.get("active_jobs"), list):
+        raise ValueError("Cannot establish which Web jobs are in flight")
+    for job in status["active_jobs"]:
+        target = job.get("target") or {}
+        if (target.get("alias") == alias or same_target(target) or same_target(job)
+                or (job.get("repo_context") or {}).get("commit") == commit):
+            raise ValueError("Reconcile the active Web job before attempting recovery")
+    if any(job.get("kind") == "send" and (job.get("target") or {}).get("alias") == alias
+           and (job.get("repo_context") or {}).get("commit") == commit for job in status.get("recent_jobs", [])):
+        raise ValueError("Reconcile the existing review of this commit on the bound alias")
+    return {"alias": alias, "site": "chatgpt", "client_id": client, "tab_id": tab,
+            "thread_url": bound["thread_url"]}
+
+
+def _probe_dependency_reviewer(target: dict[str, Any]) -> None:
+    """Read the live selector and composer. Never persist DOM, draft or conversation data."""
+    result = client_lib.api_request("POST", "/api/probe", payload=target, auto_start=False, timeout=20)
+    probe = result.get("probe") or {}
+    debug = probe.get("composerDebug") or {}
+    if (result.get("ok") is not True or result.get("tab_id") != target["tab_id"]
+            or probe.get("ok") is not True or probe.get("site") != "chatgpt"
+            or daemon.RelayHub._norm_thread_url(probe.get("url"))
+            != daemon.RelayHub._norm_thread_url(target["thread_url"])
+            or not daemon._matches_web_model({"model_label": probe.get("modelLabel")}, relay_reviews.MODEL)):
+        raise ValueError("Live browser probe did not verify the bound 6.3 Astra Pro tab")
+    if (probe.get("composerFound") is not True or probe.get("threadLimitReached") is not False
+            or probe.get("waitingHuman") or probe.get("downgradeNotice")
+            or probe.get("waiting_human") or probe.get("downgrade_notice")
+            or str(probe.get("composerText") or "").strip()
+            or (debug.get("generating") or {}).get("active") is not False
+            or debug.get("uploadInProgress") or debug.get("filePreviews")):
+        raise ValueError("Web review tab is busy, unavailable or requires human attention")
+
+
+def _submit_dependency_review(root: Path, st: dict[str, Any], packet: dict[str, Any]) -> dict[str, Any]:
+    """Reserve an already authorized review under the caller's lane lock. Never resume the lane."""
+    recovery = packet.get("recover_dependency")
+    hold = st.get("codex_hold") or {}
+    review = hold.get("pause_review") or {}
+    if (not isinstance(recovery, dict) or packet.get("authorized") is not True
+            or st["status"] != "paused" or "codex_pause_review" in st
+            or st.get("stopped_at") or st.get("stop_reason") or st.get("human_hold")
+            or hold.get("decision") != "pause" or hold.get("from") not in ("active", "running")
+            or hold.get("source", "agent") != "agent"
+            or not re.fullmatch(r"[0-9a-f]{64}", str(hold.get("digest")))
+            or review.get("gate") != "dependency"
+            or not re.fullmatch(r"[0-9a-f]{64}", str(recovery.get("proposal_digest")))
+            or st.get("last_stop_reasons") != [hold.get("stop"), hold.get("rationale"),
+                                               review.get("constraint"), review.get("resume_when")]):
+        raise ValueError("Review recovery requires the original agent-confirmed dependency pause")
+    relay_planning._review_pause({"digest": recovery["proposal_digest"]}, review)
+    audit = {"proposal_digest": recovery["proposal_digest"]}
+    for key in ("authorization", "evidence"):
+        value = recovery.get(key)
+        if not isinstance(value, str) or not 0 < len(value.strip()) <= 600:
+            raise ValueError("Document the original review authorization and fresh availability evidence")
+        audit[key] = value.strip()
+    if audit["evidence"] in (review["evidence"], audit["authorization"]):
+        raise ValueError("Provide new reviewer availability evidence")
+
+    rounds, current, term = st["rounds"], st["current_round"], st["termination"]
+    reminder = term.get("remind_after_rounds", 0)
+    if (type(current) is not int or type(term["max_rounds"]) is not int or not 0 < current < term["max_rounds"]
+            or current != len(rounds) + (hold["from"] == "running")
+            or hold.get("round") != len(rounds) + 1
+            or [r["round"] for r in rounds] != list(range(1, len(rounds) + 1))
+            or term.get("pause_each_round")
+            or (reminder > 0 and st.get("rounds_since_human_ack", 0) > reminder)):
+        raise ValueError("Keep budget, human checkpoints and round boundaries intact")
+    step = st["steps"]["web_audit" if st["loop_type"] == "code" else "web_review"]
+    alias = packet.get("alias")
+    if (not relay_reviews.enabled(st) or step.get("provider") != "chatgpt_web"
+            or not isinstance(alias, str) or not alias.strip() or alias != step.get("alias")):
+        raise ValueError("Recovery requires the lane's authorized ChatGPT alias and Web/push policy")
+    rows = st.get("codex_reviews", [])
+    numbers = packet.get("rounds")
+    due = {r["round"] for r in rows if r["status"] == "due" and not r.get("job_id")}
+    if (not isinstance(numbers, list) or not numbers
+            or any(type(n) is not int or not 1 <= n <= len(rounds) for n in numbers)
+            or len(set(numbers)) != len(numbers) or not set(numbers) <= due
+            or any(r["status"] == "pending" for r in rows)
+            or not re.fullmatch(r"[0-9a-f]{40}", str(packet.get("commit")))):
+        raise ValueError("Only recorded due rounds without prior jobs qualify for recovery")
+
+    # The temporary view allows normal packet, Git and attachment validation.
+    # Neither a successful reservation nor the rejection rollback can clear the hold.
+    view = deepcopy(st)
+    view["status"] = view.pop("codex_hold")["from"]
+    target = _dependency_review_target(alias, packet["commit"])
+    _probe_dependency_reviewer(target)
+
+    def save_reviews(project, temporary):
+        saved = deepcopy(temporary["codex_reviews"])
+        pending = [r for r in saved if r["round"] in numbers and r["status"] == "pending"]
+        if pending:
+            if target != _dependency_review_target(alias, packet["commit"]):
+                raise ValueError("Web reviewer binding changed during verification")
+            for row in pending:
+                row["dependency_recovery"] = {**audit, "verified_ns": time.time_ns(),
+                                               "model": relay_reviews.MODEL, "tab_id": target["tab_id"]}
+        st["codex_reviews"] = saved
+        save_state(project, st, set_active=False)
+
+    return relay_reviews.submit(root, view, packet, save_reviews)
+
+
+def _review_command(root, kind, cmd, packet, *, recording=None):
+    # Serialize just the reservation and enqueue RPC for this lane. Never wait
+    # for a browser reply while holding this lock or any other lane's lock.
+    with loop_state_lock(root, kind):
+        st = load_state(root, kind)
+        if not st or st.get("loop_type") != kind or Path(st["wsl_project_root"]).resolve() != root.resolve():
+            raise ValueError("Wrong review ledger or worktree")
+        result = {}
+        if cmd != "review-status" and (not isinstance(packet, dict) or packet.get("loop_id") != st["loop_id"]):
+            raise ValueError("Supply the matching loop_id")
+        if cmd == "review-submit":
+            if not evaluate_three_referee_gate(root, loop_type=kind)["allowed"]:
+                raise ValueError("Review blocked by the zero-P0 gate. Resolve defects first.")
+            # A packet supplied as part of the last authorized record may
+            # finish that round. Never reopen the lane for a later submission.
+            final_packet = (st["status"] == "budget_exhausted" and recording == st["current_round"]
+                            and recording in (packet.get("rounds") or []))
+            campaign = relay_campaign.lookup(root, kind, st)
+            if not relay_planning.runnable(campaign, in_flight=st["status"] == "running" or final_packet):
+                raise ValueError("Campaign boundary. Reconcile existing review receipts without submitting.")
+            if "recover_dependency" in packet:
+                if recording is not None:
+                    raise ValueError("Dependency recovery is only available via review-submit")
+                result = _submit_dependency_review(root, st, packet)
+            else:
+                result = relay_reviews.submit(root, st, packet, save_state, final_packet=final_packet)
+        elif cmd == "review-queue":
+            # Import explicit historical decision boundaries. This never
+            # unpauses a lane, modifies a completed round or authorizes a send.
+            before = len(st.get("codex_reviews", []))
+            for n in packet["rounds"]:
+                relay_reviews.enqueue(st, n, "historical")
+            if len(st.get("codex_reviews", [])) != before:
+                save_state(root, st)
+        elif cmd == "review-resolve":
+            if packet.get("decision") not in ("accept", "fix", "retry"):
+                raise ValueError("Use accept, fix or retry")
+            relay_reviews.resolve(st, packet["job_id"], packet["decision"], packet["summary"])
+            save_state(root, st)
+        elif cmd == "review-disposition":
+            relay_reviews.disposition(root, st, packet)
+            save_state(root, st)
+        elif cmd == "review-policy":
+            relay_reviews.update_policy(st, packet)
+            save_state(root, st)
+        return {"ok": True, "loop_id": st["loop_id"], "web_review": relay_reviews.status(st), **result}
+
+
+def cmd_review(args: argparse.Namespace) -> int:
+    packet = {} if args.cmd == "review-status" else json.load(sys.stdin)
+    result = _review_command(daemon.normalize_local_path(args.project_root), args.loop_type, args.cmd, packet)
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+def cmd_research(args: argparse.Namespace) -> int:
+    root = daemon.normalize_local_path(args.project_root).resolve()
+    kind = args.loop_type
+    packet = json.load(sys.stdin) if args.cmd == "research-apply" else None
+    if not (root / "workflow").is_dir():
+        raise ValueError("Select an existing workflow")
+    with contextlib.ExitStack() as locks:
+        # Both lanes may reference frozen code claims. Always acquire code first.
+        locks.enter_context(loop_state_lock(root, "code"))
+        if kind == "paper":
+            locks.enter_context(loop_state_lock(root, kind))
+        st = load_state(root, kind)
+        if (not st or st.get("loop_type") != kind or not st.get("loop_id")
+                or Path(st["wsl_project_root"]).resolve() != root):
+            raise ValueError("Use the original loop and worktree")
+        replay = False
+        if args.cmd == "research-apply":
+            relay_planning.check_dispatch(st, root)
+            replay = relay_research.apply(root, st, packet)
+        view = relay_research.snapshot(root, st)
+        campaign = relay_campaign.lookup(root, kind, st)
+        if not relay_planning.runnable(campaign, in_flight=st["status"] == "running"):
+            view.update(dispatch_allowed=False, next="hold")
+        if args.cmd == "research-verify":
+            view["verified_files"] = relay_research.verify(root, st)
+        if args.cmd == "research-apply" and not replay:
+            save_state(root, st, set_active=False)
+    print(json.dumps(dict(ok=True, loop_id=st["loop_id"], idempotent_replay=replay, **view), ensure_ascii=False))
     return 0
 
 
@@ -2185,21 +2604,59 @@ def cmd_plan_round(args: argparse.Namespace) -> int:
     root = daemon.normalize_local_path(args.project_root)
     kind = args.loop_type
     proposal = json.load(sys.stdin)
-    with loop_state_lock(root, kind):
+    with loop_state_lock(root, kind), contextlib.ExitStack() as admission:
         st = load_state(root, kind)
         snapshot = relay_planning.assess(root, st, kind)
         plan = relay_planning.validate(snapshot, proposal)
-        if plan["decision"] == "pause":
+        campaign = snapshot.get("campaign")
+        pending = st.pop("codex_pause_review", None)
+        if "review_packet" in proposal:
+            if plan["decision"] == "pause" or not evaluate_three_referee_gate(root, loop_type=kind)["allowed"]:
+                raise ValueError("Review cannot launch under a pause or failed zero-P0 gate")
+            relay_reviews.submit(root, st, proposal["review_packet"], save_state)
+        if "review_packet" in proposal or (pending and plan["decision"] != "pause"):
+            snapshot["web_review"] = relay_reviews.status(st)
+        if plan["decision"] == "pause" and pending is None:
+            # The first model request is a checkpoint, not permission to close
+            # the campaign. Keep the existing batch and round number intact.
+            st["codex_pause_review"] = plan
+            # The pending flag is part of the registry digest. Instructions
+            # must refer to the new position, even before the next assess.
+            if campaign:
+                campaign = relay_campaign.lookup(root, kind, st)
+            result = {"ok": True, "status": st["status"], "round": st["current_round"],
+                      "action": "review-pause", "relay_action": "assess", "should_continue": True,
+                      "pause_review": relay_planning.pause_instructions(plan, campaign)}
+        elif plan["decision"] == "pause":
+            if campaign:
+                reason = relay_campaign.review_pause(campaign, plan)
+                if reason:
+                    # Keep the original proposal intact, without consuming a
+                    # round or allowing a rejected decision to stop the loop.
+                    print(json.dumps({"ok": False, "error": reason, "status": st["status"],
+                                      "action": "review-pause", "relay_action": "assess",
+                                      "should_continue": True, "pause_review": snapshot["pause_review"],
+                                      "campaign": campaign}, ensure_ascii=False))
+                    return 1
+                st["campaign_pause_anchor"] = campaign["anchor"]
             st["codex_hold"] = {**plan, "from": st["status"]}
             st["status"] = "paused"
-            st["last_stop_reasons"] = [plan["stop"], plan["rationale"]]
+            review = plan["pause_review"]
+            st["last_stop_reasons"] = [plan["stop"], plan["rationale"], review["constraint"],
+                                       review["resume_when"]]
             result = {"ok": True, "status": "paused", "should_continue": False,
                       "round": st["current_round"], "stop_reasons": st["last_stop_reasons"],
+                      "pause_review": review,
                       "relay_action": "check_all_lanes_and_goal"}
         else:
-            text = relay_planning.render(snapshot, plan)
+            if pending:
+                plan["reconsidered_pause"] = pending["stop"]
             if snapshot["action"] == "plan":
-                _allocate_batch(root, st, plan["round"], args.slug)
+                admission.enter_context(relay_campaign.admission(root, kind, st))
+                _allocate_batch(root, st, plan["round"], args.slug, campaign=campaign)
+            # Keep the decision digest tied to the input assessment. A research
+            # event, in contrast, applies to the newly allocated running batch.
+            text = relay_planning.render({**snapshot, "research": relay_research.snapshot(root, st)}, plan)
             directory = root / "workflow" / st["active_batch"]
             # A legacy handoff or an edited brief must survive a takeover.
             old = st.get("codex_plan") or {}
@@ -2220,6 +2677,7 @@ def cmd_plan_round(args: argparse.Namespace) -> int:
                       "action": snapshot["action"], "batch": st["active_batch"],
                       "prompt_injection_md": str(prompt), "prompt_sha256": plan["prompt_sha256"],
                       "digest": plan["digest"], "task": plan["task"], "stop": plan["stop"]}
+        result["web_review"] = relay_reviews.status(st) if plan["decision"] == "pause" else snapshot["web_review"]
         save_state(root, st)
     if st["status"] == "paused":
         sync_active_loop_router_context(st, allow_paper_truth_audit=kind == "paper")
@@ -2264,9 +2722,12 @@ def cmd_record_round(args: argparse.Namespace) -> int:
     elif args.tests_failed:
         tests_verified = False
 
+    packet = json.load(sys.stdin) if args.review_packet else None
     out = _record_round_core(
         root,
         args.loop_type,
+        review_kind=("result" if args.review_packet and args.review_kind == "auto" else args.review_kind),
+        codex_client=getattr(args, "codex_client", False),
         round_override=args.round,
         verdict=args.verdict,
         p0_count_arg=args.p0_count,
@@ -2294,14 +2755,25 @@ def cmd_record_round(args: argparse.Namespace) -> int:
         perf_irreducible_reason=args.perf_irreducible_reason,
         summary=args.summary or "",
     )
+    if packet is not None:
+        try:
+            reply = _review_command(root, out["loop_type"], "review-submit", packet,
+                                    recording=None if out.get("idempotent_replay") else out["round_record"]["round"])
+            out["review_submission"] = reply
+            out["web_review"] = reply["web_review"]
+        except (ValueError, KeyError, OSError, RuntimeError, TypeError) as exc:
+            # Recording succeeded. Preserve this receipt even on a failed send.
+            out["review_error"] = str(exc)
+            out["web_review"] = relay_reviews.status(load_state(root, out["loop_type"]))
     print(json.dumps(out, ensure_ascii=False, indent=2))
-    return 0
+    return 2 if "review_error" in out else 0
 
 
 def cmd_codex_route(args: argparse.Namespace) -> int:
     root = daemon.normalize_local_path(args.project_root)
     with loop_state_lock(root, "code"):
         st = load_state(root, "code")
+        relay_planning.check_dispatch(st, root)
         if not st:
             raise RuntimeError(f"code loop_state not initialized in {root}; run 'configure --loop-type code' first")
         expected_round = int(st.get("current_round") or 0)
@@ -2337,6 +2809,7 @@ def cmd_run_codex(args: argparse.Namespace) -> int:
     lt = getattr(args, "loop_type", None) or "code"
     with loop_state_lock(root, lt):
         st = load_state(root, lt)
+        relay_planning.check_dispatch(st, root)
         if not st:
             raise RuntimeError(f"{lt} loop_state not initialized in {root}; run 'configure --loop-type {lt}' first")
         expected_round = int(st.get("current_round") or 0)
@@ -2363,8 +2836,8 @@ def cmd_run_codex(args: argparse.Namespace) -> int:
     if not prompt_text:
         raise ValueError("either --prompt or --prompt-file is required")
 
-    default_effort = "xhigh" if lt == "paper" else "ultra"
-    model = args.model or codex_step.get("model") or "gpt-6.2-sol"
+    default_effort = "ultra"
+    model = args.model or codex_step.get("model") or DEFAULT_CODEX_MODEL
     effort = args.effort or codex_step.get("effort") or default_effort
     sandbox = "read-only" if lt == "paper" else (args.sandbox or codex_step.get("sandbox") or "read-only")
 
@@ -2476,8 +2949,9 @@ def cmd_run_codex(args: argparse.Namespace) -> int:
             input_bytes=prompt_text.encode("utf-8"),
         )
         if captured_tid and chosen_alias:
+            owner = acct_router.lookup_thread_account(captured_tid, accounts_root=accounts_root) or {}
             print(
-                f"[loop-codex] thread_id={captured_tid} pinned to alias={chosen_alias}",
+                f"[loop-codex] thread_id={captured_tid} pinned to alias={owner.get('alias') or chosen_alias}",
                 file=sys.stderr,
             )
         return rc
@@ -2493,6 +2967,7 @@ def cmd_run_cycle(args: argparse.Namespace) -> int:
     root = daemon.normalize_local_path(args.project_root)
     lt = _resolve_loop_type(root, args.loop_type)
     st = load_state(root, lt)
+    relay_planning.check_dispatch(st, root)
     if not st or not st.get("active_batch"):
         raise RuntimeError(f"no active batch for {lt} loop in {root}; run 'next-round' first")
 
@@ -2519,28 +2994,37 @@ def cmd_run_cycle(args: argparse.Namespace) -> int:
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return rc_c
 
-    # 2. Optional git push
-    if args.push or (steps.get("handoff_and_push") or {}).get("auto_push"):
+    # The Codex send path publishes once, after the review gates and model check.
+    web_step = steps.get("web_audit" if lt == "code" else "web_review") or {}
+    send_web = web_step.get("enabled", True) and not args.skip_web
+    codex_review = bool(st.get("codex_plan") or client_lib.is_codex_client())
+
+    # Zero-P0 Hard Gate: check BEFORE any git push or Tier-2 Web / 3-Referee dispatch!
+    if send_web and not bool(getattr(args, "allow_p0_escalation", False)):
+        p0_gate = evaluate_three_referee_gate(root, loop_type=lt)
+        if not p0_gate["allowed"]:
+            result["ok"] = False
+            result["blocked_by_open_p0"] = True
+            result["three_referee_gate"] = p0_gate
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 2
+
+    auto_push = (steps.get("handoff_and_push") or {}).get("auto_push")
+    if not (send_web and codex_review) and (args.push or (auto_push and not codex_review)):
         push_r = subprocess.run(["git", "-C", str(root), "push", "origin", "HEAD"], capture_output=True, text=True)
         result["git_push_rc"] = push_r.returncode
         if push_r.returncode != 0:
-            result["git_push_stderr"] = push_r.stderr.strip()[-500:]
+            result.update(ok=False, error="git push failed. Web review was not sent.")
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return push_r.returncode
 
     # 3. Tier-2 Web Relay send & silent attachment flowback
-    web_step = steps.get("web_audit" if lt == "code" else "web_review") or {}
-    if web_step.get("enabled", True) and not args.skip_web:
-        # Zero-P0 Hard Gate: NEVER dispatch Tier-2 Web / 3-Referee review while open P0s remain!
-        if not bool(getattr(args, "allow_p0_escalation", False)):
-            p0_gate = evaluate_three_referee_gate(root, loop_type=lt)
-            if not p0_gate["allowed"]:
-                result["ok"] = False
-                result["blocked_by_open_p0"] = True
-                result["three_referee_gate"] = p0_gate
-                print(json.dumps(result, ensure_ascii=False, indent=2))
-                return 2
+    if send_web:
         alias = args.web_alias or web_step.get("alias")
         if not alias:
             raise ValueError("web alias not configured")
+        if codex_review and auto_push is False:
+            raise ValueError("Codex web review blocked: auto_push is disabled for this loop")
         md_files = [str(daemon.normalize_local_path(f)) for f in (args.md_file or [])]
         if not md_files:
             for cand_name in ("01_handoff.md", "02_codex_audit.md"):
@@ -2554,22 +3038,34 @@ def cmd_run_cycle(args: argparse.Namespace) -> int:
         cmd = [
             sys.executable, str(relay_cli), "send",
             "-a", str(alias),
+            "--repo-dir", str(root),
             "-p", web_prompt,
             "-o", str(web_out),
             "--download-attachments",
             "--attachments-dir", str(att_dir),
             "--wait",
         ]
+        if codex_review:
+            cmd.append("--codex-review")
         for mf in md_files:
             cmd += ["-f", mf]
         wr = subprocess.run(cmd, capture_output=True, text=True)
         result["web_relay_rc"] = wr.returncode
         result["web_out_md"] = str(web_out)
+        try:
+            job = json.loads(wr.stdout)
+        except ValueError:
+            job = {}
         if wr.returncode != 0:
             result["ok"] = False
-            result["web_relay_stderr"] = wr.stderr.strip()[-500:]
+            result["web_relay_stderr"] = job.get("error") or wr.stderr.strip()[-500:]
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return wr.returncode
+        if codex_review:
+            receipt = job.get("repo_context") or {}
+            if not (job.get("repo_context_injected") and receipt.get("push_verified")):
+                raise RuntimeError("Missing verified Codex web review publication receipt")
+            result["repo_context"] = receipt
         att_digests = []
         for f in sorted(att_dir.rglob("*")):
             if f.is_file() and f.stat().st_size > 0:
@@ -2596,6 +3092,7 @@ def cmd_stop(args: argparse.Namespace) -> int:
         if not st:
             raise RuntimeError(f"loop_state not initialized in {root}")
         st["status"] = "stopped_by_user"
+        st.pop("codex_pause_review", None)
         st["stop_reason"] = reason
         st["stopped_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
         reasons = list(st.get("last_stop_reasons") or [])
@@ -2634,12 +3131,27 @@ def cmd_resume(args: argparse.Namespace) -> int:
         if not st:
             raise RuntimeError(f"loop_state not initialized in {root}")
         cur_status = str(st.get("status") or "")
+        if "codex_pause_review" in st:
+            raise ValueError("This loop is awaiting pause review. Use assess and plan-round.")
+        campaign = relay_campaign.lookup(root, lt, st)
+        if campaign:
+            # A model-authored note cannot release its own checkpoint. The
+            # registry must first bind a newer authorized user turn.
+            if (cur_status != "paused" or campaign["state"] != "active" or not (args.note or "").strip()
+                    or not campaign.get("anchor") or campaign["anchor"] == st.get("campaign_pause_anchor")):
+                raise ValueError("A paused campaign requires a new user-authorized turn and resume --note.")
         if cur_status in TERMINAL_STATUSES and not args.force:
             raise RuntimeError(
                 f"cannot resume terminal status '{cur_status}'; reconfigure or pass --force"
             )
         hold = st.pop("codex_hold", None)
         st["status"] = "running" if hold and hold["from"] == "running" else "active"
+        if campaign:
+            st.pop("campaign_pause_anchor", None)
+            # Check the prospective state to distinguish a paused, reserved
+            # final slot from a request to open work beyond the shared cap.
+            if not relay_planning.runnable(relay_campaign.lookup(root, lt, st), in_flight=st["status"] == "running"):
+                raise ValueError("A campaign limit or independent hold still applies.")
         if hold:
             st["codex_reassess"] = True
         st["rounds_since_human_ack"] = 0
@@ -2689,7 +3201,7 @@ def cmd_while_loop(args: argparse.Namespace) -> int:
 
         # Explicitly invoking while-loop on a paused loop acknowledges the prior human checkpoint
         if first_iter and cur_status == "paused":
-            if st.get("codex_hold") or st.get("codex_reassess"):
+            if st.get("codex_hold") or st.get("codex_reassess") or relay_campaign.lookup(root, lt, st):
                 raise ValueError("Human decision required. Use resume after acknowledgement, then assess.")
             with loop_state_lock(root, lt):
                 st_p = load_state(root, lt)
@@ -2852,6 +3364,7 @@ def _git_code_diff_stats(root: Path, base_commit: str | None) -> dict[str, Any]:
     dirty_lines = 0
     dirty_files: list[str] = []
     effective_base = base_commit
+    unavailable = not head_sha
 
     if head_sha:
         if not effective_base:
@@ -2871,6 +3384,8 @@ def _git_code_diff_stats(root: Path, base_commit: str | None) -> dict[str, Any]:
             )
             if diff_cp.returncode == 0:
                 committed_lines, committed_files = _parse_git_numstat_code_lines(diff_cp.stdout)
+            else:
+                unavailable = True
 
         wt_cp = subprocess.run(
             ["git", "-C", str(root), "diff", "--numstat", "HEAD"],
@@ -2882,6 +3397,8 @@ def _git_code_diff_stats(root: Path, base_commit: str | None) -> dict[str, Any]:
             wt_lines, wt_files = _parse_git_numstat_code_lines(wt_cp.stdout)
             dirty_lines += wt_lines
             dirty_files.extend(wt_files)
+        else:
+            unavailable = True
 
         untracked_cp = subprocess.run(
             ["git", "-C", str(root), "ls-files", "--others", "--exclude-standard"],
@@ -2897,15 +3414,21 @@ def _git_code_diff_stats(root: Path, base_commit: str | None) -> dict[str, Any]:
                 dirty_files.append(rel)
                 fpath = root / rel
                 try:
+                    if fpath.is_symlink() or not fpath.is_file():
+                        unavailable = True
+                        continue
                     dirty_lines += len(fpath.read_text(encoding="utf-8", errors="replace").splitlines())
                 except OSError:
-                    pass
+                    unavailable = True
+        else:
+            unavailable = True
 
     all_files = sorted(set(committed_files + dirty_files))
     core_files = [f for f in all_files if _is_core_or_runner_path(f)]
     return {
         "head_sha": head_sha,
         "effective_base": effective_base,
+        "unavailable": unavailable,
         "committed_code_lines": committed_lines,
         "dirty_code_lines": dirty_lines,
         "changed_code_lines": committed_lines + dirty_lines,
@@ -3319,6 +3842,10 @@ def evaluate_pre_experiment_gate(
 
     need_codex_enabled = bool((steps.get("codex_audit") or {}).get("enabled", True))
     need_web_enabled = bool((steps.get("web_audit") or {}).get("enabled", True))
+    if tier != "pilot" and (st.get("codex_plan") or st.get("codex_reassess") or st.get("codex_reviews")):
+        # A local-only policy disables automated calls. It is not an audit
+        # of the build and cannot by itself authorize a frozen experiment.
+        need_codex_enabled = need_web_enabled = True
 
     last_any_audited_sha: str | None = None
     last_dual_audited_sha: str | None = None
@@ -3359,6 +3886,10 @@ def evaluate_pre_experiment_gate(
         reasons.append("not_a_git_commit: cannot verify frozen HEAD commit before live experiment")
     if latest_head_p0 > 0:
         reasons.append(f"open_p0_on_head: latest audit on HEAD reported {latest_head_p0} unresolved P0 defect(s)")
+    if tier != "pilot" and relay_reviews.unresolved(st):
+        reasons.append("unresolved_web_review: reconcile outstanding reviews and verify corrections before sign-off")
+    if diff_stats.get("unavailable"):
+        reasons.append("unverified_code_diff: inspect missing Git history or unreadable code before launch")
 
     changed_lines = int(diff_stats["changed_code_lines"])
     dirty_lines = int(diff_stats["dirty_code_lines"])
@@ -3382,7 +3913,7 @@ def evaluate_pre_experiment_gate(
                 )
                 reasons.append(
                     f"post_build_audit_required_before_pilot: {changed_lines} unaudited code lines changed{prior_note}; "
-                    "run at least Codex read-only audit or ChatGPT Web 6.2 Astra Pro review on HEAD and record via `loop_controller.py record-round`."
+                    "run at least Codex read-only audit or ChatGPT Web 6.3 Astra Pro review on HEAD and record via `loop_controller.py record-round`."
                 )
     else:
         # confirmation / large_sweep: strict frozen dual-audit gate
@@ -3404,7 +3935,7 @@ def evaluate_pre_experiment_gate(
                 )
             if need_web_enabled and not has_head_t2:
                 reasons.append(
-                    f"missing_post_build_web_tier2_audit: frozen {tier} on HEAD {str(head_sha)[:9]} requires passing ChatGPT Web 6.2 Astra Pro `tier2_verdict` "
+                    f"missing_post_build_web_tier2_audit: frozen {tier} on HEAD {str(head_sha)[:9]} requires passing ChatGPT Web 6.3 Astra Pro `tier2_verdict` "
                     f"({changed_lines} unaudited code lines since last dual-audited commit)"
                 )
 
@@ -3696,15 +4227,16 @@ def evaluate_three_referee_gate(
     if allowed:
         recommended_fixer = None
     elif lt == "code":
-        recommended_fixer = (
-            "architectural_escalation"
-            if esc_stage == "architectural_escalation"
-            else ("codex_astra_ultra" if esc_stage == "codex_astra_ultra" else "carbon_swarm_then_astra_after_2")
-        )
+        if esc_stage == "architectural_escalation":
+            recommended_fixer = "architectural_escalation"
+        elif _is_codex_primary_coder(st):
+            recommended_fixer = "neon_harness_codex_astra_ultra"
+        else:
+            recommended_fixer = "codex_astra_ultra" if esc_stage == "codex_astra_ultra" else "carbon_swarm_then_astra_after_2"
     else:
-        recommended_fixer = "neon_prose_direct_or_carbon_x2_then_astra_for_scripts"
+        recommended_fixer = "neon_prose_direct_or_neon_harness_codex_astra_ultra_for_scripts"
 
-    recommended_chatgpt_model = "6.2 Astra Pro"
+    recommended_chatgpt_model = "6.3 Astra Pro"
     upgrade_notice = _legacy_chatgpt_model_upgrade_notice(st)
 
     clear_action = (
@@ -3734,8 +4266,8 @@ def evaluate_three_referee_gate(
             if allowed
             else (
                 "FIX_P0_FIRST (先改好所有已知 P0 再送三审): resolve all open P0s first "
-                "(prose/LaTeX -> Neon direct; code/experiment/script P0s -> Carbon /swarm up to 2 attempts, "
-                "then escalate via Neon Harness to Codex gpt-6.2-astra @ ultra if still unresolved), "
+                "(prose/LaTeX -> Neon direct; code/experiment/script P0s -> Neon Harness + Codex gpt-6.3-astra @ ultra [workspace-write], "
+                "max 2 cycles before Stage-2 architectural escalation), "
                 "re-verify to P0=0 (`check-three-referee` exit 0), then immediately launch 3-referee review."
             )
         ),
@@ -3802,20 +4334,19 @@ def _legacy_chatgpt_model_upgrade_notice(state: dict[str, Any] | None) -> str | 
     if not isinstance(state, dict):
         return None
     steps = state.get("steps") or {}
-    for step_key in ("web_audit", "kill_argument_web"):
+    for step_key in ("web_audit", "web_review", "kill_argument_web"):
         step = steps.get(step_key) or {}
         if not isinstance(step, dict):
             continue
         provider = str(step.get("provider") or "").lower()
         exp = str(step.get("expected_model") or "").strip()
-        if provider == "chatgpt_web" and exp and re.fullmatch(r"(?:gpt[-\s]*)?6\s+pro", exp, re.I):
+        if (provider == "chatgpt_web" and exp and exp != daemon.CHATGPT_WEB_MODEL
+                and daemon.normalize_chatgpt_web_model(exp) == daemon.CHATGPT_WEB_MODEL):
             alias = str(step.get("alias") or "<alias>")
             return (
                 f"Legacy ChatGPT expected_model={exp!r} detected in {step_key} (alias={alias!r}). "
-                f"Global default is now '6.2 Astra Pro' (max). Roll over or open a fresh '6.2 Astra Pro' thread via: "
-                f"`relay_cli.py rollover {alias} --expected-model \"6.2 Astra Pro\" --switch-profile` "
-                f"(or `relay_cli.py new-thread --site chatgpt --model \"6.2 Astra Pro\" --effort max`) "
-                f"and pass `--web-model \"6.2 Astra Pro\"` to `loop_controller.py configure`."
+                f"Codex reviews require {daemon.CHATGPT_WEB_MODEL} (max). The relay will try the existing thread first. "
+                f"If unavailable, roll over to a compatible profile with `relay_cli.py rollover {alias} --switch-profile`."
             )
     return None
 
@@ -3834,7 +4365,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                 "active_state": st_active or None,
                 "p0_escalation": evaluate_p0_escalation(st_active) if st_active else None,
                 "perf_detour": evaluate_perf_detour(st_active) if st_active else None,
-                "recommended_chatgpt_web_model": "6.2 Astra Pro",
+                "recommended_chatgpt_web_model": "6.3 Astra Pro",
                 "web_model_upgrade_notice": _legacy_chatgpt_model_upgrade_notice(st_active),
                 "code_loop_configured": bool(st_code),
                 "paper_loop_configured": bool(st_paper),
@@ -3877,15 +4408,18 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--venue-tier", choices=["tier_s", "tier_a", "standard", "thesis_cn"])
     sp.add_argument("--manuscript-format", choices=["latex", "docx", "markdown"])
     sp.add_argument("--no-truth-audit", action="store_true", help="Disable Codex read-only truth audit in paper loop")
-    sp.add_argument("--enable-kill-argument", action="store_true", help="Enable optional ChatGPT 6.2 Astra Pro Kill-Argument gate in paper loop")
-    sp.add_argument("--kill-argument-alias", help="Web relay alias for ChatGPT 6.2 Astra Pro Kill-Argument gate in paper loop")
+    sp.add_argument("--enable-kill-argument", action="store_true", help="Enable optional ChatGPT 6.3 Astra Pro Kill-Argument gate in paper loop")
+    sp.add_argument("--kill-argument-alias", help="Web relay alias for ChatGPT 6.3 Astra Pro Kill-Argument gate in paper loop")
     sp.add_argument("--target-venue")
     sp.add_argument("--expert-anchor", action="append", help="1–2 top exemplar anchor papers/theses (Expert)")
     sp.add_argument("--offline-anchor", action="append", help="4–8 strongly-related distribution anchor papers (Offline Data)")
     sp.add_argument("--anchor", action="append")
-    sp.add_argument("--max-rounds", type=int)
+    limits = sp.add_mutually_exclusive_group()
+    limits.add_argument("--max-rounds", type=int)
+    limits.add_argument("--continuous", action="store_true",
+                        help="New ongoing assignment without a numerical round limit. Preserve resource and scope limits.")
     sp.add_argument("--min-rounds", type=int, help="Minimum rounds before completion gate can pass (default 1)")
-    sp.add_argument("--remind-after-rounds", type=int, help="Pause & remind human after exceeding N continuous rounds (default 4; 0 disables)")
+    sp.add_argument("--remind-after-rounds", type=int, help="Pause after exceeding N continuous rounds (default 0, disabled)")
     sp.add_argument("--perf-detour-threshold-seconds", type=float, help="Local code test/op wall-clock threshold in seconds triggering temporary cProfile detour (default 1200 = 20 min; 0 disables)")
     sp.add_argument("--stop-verdict", action="append")
     sp.add_argument("--stop-when-zero-p1", action="store_true")
@@ -3897,6 +4431,19 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--initial-issue", action="append")
     sp.add_argument("--reset", action="store_true")
     sp.set_defaults(func=cmd_configure)
+
+    for action in ("review-status", "review-queue", "review-submit", "review-resolve",
+                   "review-disposition", "review-policy"):
+        sp = sub.add_parser(action, help="Inspect or process the lane's durable Web review queue (mutations take JSON on stdin)")
+        sp.add_argument("project_root")
+        sp.add_argument("--loop-type", choices=["code", "paper"], required=True)
+        sp.set_defaults(func=cmd_review)
+
+    for name in ("research-status", "research-apply", "research-verify"):
+        sp = sub.add_parser(name, help="Inspect, commit or verify the shared research decisions")
+        sp.add_argument("project_root")
+        sp.add_argument("--loop-type", choices=["code", "paper"], required=True)
+        sp.set_defaults(func=cmd_research)
 
     sp = sub.add_parser("assess", help="Inspect live decision inputs without opening a round")
     sp.add_argument("project_root")
@@ -3953,7 +4500,7 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument(
         "--allow-p0-escalation",
         action="store_true",
-        help="Override Zero-P0 gate ONLY for Code Hub Stage-2 architectural_escalation after Carbon + 2x Astra cap",
+        help="Override Zero-P0 gate ONLY for Code Hub Stage-2 architectural_escalation after 2x Astra repair cap",
     )
     sp.set_defaults(func=cmd_run_cycle)
 
@@ -3972,6 +4519,8 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--loop-type", choices=["code", "paper"])
     sp.add_argument("--round", type=int)
     sp.add_argument("--verdict", required=True)
+    sp.add_argument("--review-kind", choices=relay_reviews.KINDS, default="auto")
+    sp.add_argument("--review-packet", action="store_true", help="After recording, submit scoped review JSON on stdin without waiting")
     sp.add_argument("--p0-count", type=int)
     sp.add_argument("--p1-count", type=int)
     sp.add_argument("--resolved-id", action="append")
@@ -4092,6 +4641,9 @@ def main(argv: list[str] | None = None) -> int:
     sp.set_defaults(func=cmd_status)
 
     args = p.parse_args(argv)
+    # Only the process entry point gets its owner from the environment. Library
+    # callers (including Gemini integrations) identify Codex via the ledger or an explicit kind.
+    args.codex_client = argv is None and client_lib.is_codex_client()
     try:
         return args.func(args)
     except Exception as exc:

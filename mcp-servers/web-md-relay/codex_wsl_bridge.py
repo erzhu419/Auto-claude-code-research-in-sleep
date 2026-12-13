@@ -36,8 +36,8 @@ def build_upstream_env(
     env = dict(os.environ if base_env is None else base_env)
     if env.get("CODEX_ROUTER_DISABLED", "").strip().lower() in ("1", "true", "yes"):
         return env
-    if env.get("CODEX_BIN"):
-        return env
+    # An inherited CODEX_BIN may point straight at npm's binary. A configured
+    # account pool always owns the MCP entry point unless explicitly disabled.
     root = accounts_root or Path(
         env.get("CODEX_ACCOUNTS_ROOT") or str(Path.home() / ".codex-accounts")
     ).expanduser()

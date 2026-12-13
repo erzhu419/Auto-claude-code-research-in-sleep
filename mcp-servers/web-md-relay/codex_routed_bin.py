@@ -6,7 +6,7 @@ Hardened invariants (R1-03, R1-04, R1-08, R1-09, R1-11, R1-12, R1-17):
     final isolated auth.json disappears — NEVER falls back to default ~/.codex unless
     CODEX_ROUTER_DISABLED=1 explicitly!).
   - Handles all Codex CLI forms: passthrough (--version/--help/exec help/login),
-    thread-bound (resume/fork/exec resume/exec fork), fresh exec, and rejects unknown subcommands.
+    thread-bound (resume/fork/exec resume/exec fork), fresh exec, and desktop services.
   - Creates quota reservations for BOTH fresh executions AND resumes, releasing on exit/cancel.
   - Installs SIGTERM/SIGINT handlers BEFORE Popen and uses bounded SIGTERM -> SIGKILL
     escalation on the child process group so non-cooperative children can never hang pipes.
@@ -18,6 +18,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import select
+import selectors
 import signal
 import subprocess
 import sys
@@ -30,9 +32,13 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import codex_account_router as router  # noqa: E402
+import codex_quota  # noqa: E402
 
 _FEATURE_PLUGINS_RE = re.compile(r"^features\.plugins\s*=")
 _FEATURE_REMOTE_PLUGIN_RE = re.compile(r"^features\.remote_plugin\s*=")
+_MAX_ATTEMPTS = 3
+_MAX_PREAMBLE = 128 * 1024
+ThreadCapture = Tuple[str, str, Optional[str], Optional[str], Path]
 
 
 def inject_anti_plugin_leak_flags(
@@ -100,6 +106,7 @@ def resolve_routing_target(
     accounts_root: Optional[Path] = None,
     cwd: Optional[str] = None,
     reserve: bool = True,
+    excluded_aliases: Optional[set[str]] = None,
 ) -> Tuple[str, Optional[str], Optional[str], Optional[str], Optional[str], router.ParsedCodexArgv]:
     """Resolve target account strictly fail-closed in routed mode."""
     parsed = router.parse_codex_argv(argv)
@@ -121,6 +128,11 @@ def resolve_routing_target(
         raise router.RoutingError(
             f"No usable isolated Codex accounts found under '{root}' (fail-closed; set CODEX_ROUTER_DISABLED=1 for explicit default-home execution)"
         )
+
+    # These transports admit work per request. No credentials or reservation on
+    # the lifetime of the wrapper, and keep the original desktop history/settings.
+    if parsed.kind in ("app_server", "mcp_server"):
+        return parsed.kind, None, None, None, None, parsed
 
     effective_cwd = parsed.effective_cwd or cwd or os.getcwd()
     job_size = os.environ.get("CODEX_ROUTER_JOB_SIZE", "").strip() or parsed.job_size
@@ -162,7 +174,13 @@ def resolve_routing_target(
         )
 
     # 2. Fresh exec / interactive job: workspace-scoped authorization + strict Tier-1 admission + reservation
-    loop_ctx = router.read_active_loop_context(accounts_root=root, cwd=effective_cwd) or {}
+    # Socket listeners have no JSONL stream to inspect. Select at launch, with
+    # no idle reservation or automatic credit redemption for starting a service.
+    if parsed.kind == "service":
+        reserve = False
+        loop_ctx = {}
+    else:
+        loop_ctx = router.read_active_loop_context(accounts_root=root, cwd=effective_cwd) or {}
     pinned_from_ctx = (
         str(loop_ctx.get("pinned_alias") or "").strip()
         if str(loop_ctx.get("routing_mode") or "").strip() == "pinned"
@@ -200,11 +218,13 @@ def resolve_routing_target(
             job_size=job_size,
             force_alias=force_alias,
             use_cache=True,
-            backup_policy=backup_policy if backup_policy.enabled else None,
+            backup_policy=backup_policy if backup_policy.enabled and not excluded_aliases else None,
             expected_demand_windows=expected_demand,
             reserve=reserve,
             workspace_cwd=ws_for_auth,
             expected_auth_epoch=int(auth_epoch) if auth_epoch is not None else None,
+            require_free=parsed.kind == "service" or bool(excluded_aliases),
+            excluded_aliases=excluded_aliases,
         )
     except Exception as exc:
         raise router.RoutingError(f"Routed account selection failed (fail-closed): {exc}") from exc
@@ -218,7 +238,7 @@ def resolve_routing_target(
     if best is None:
         if res_id:
             router.release_reservation(root, res_id)
-        override = router.get_manual_override(root) if not force_alias else None
+        override = router.get_manual_override(root)
         if override and override.get("mode") == "strict":
             raise router.RoutingError(
                 f"Strict manual override pinned to '{override.get('alias')}' ({override.get('email')}), "
@@ -244,14 +264,132 @@ def resolve_routing_target(
     return "routed", best.snapshot.alias, best.snapshot.codex_home, best.snapshot.email, res_id, parsed
 
 
-def run_supervised_codex(
+class _ExecAttempt:
+    """Buffer only pre-work events. MCP must never see a discarded thread or failed turn."""
+
+    def __init__(self, capture: Optional[ThreadCapture], json_mode: bool) -> None:
+        self.capture = capture
+        self.json_mode = json_mode
+        self.tid: Optional[str] = None
+        self.quota = False
+        self.reset: Optional[float] = None
+        self.terminal_failure = False
+        self.replayable = True
+        self.pending: list[tuple[bool, bytes]] = []
+        self.size = 0
+
+    def publish(self) -> None:
+        self.replayable = False
+        if self.capture and self.tid:
+            alias, home, email, workspace, root = self.capture
+            self.capture = None
+            try:
+                router.remember_thread_account(
+                    self.tid, alias=alias, codex_home=home, email=email, accounts_root=root, workspace=workspace,
+                )
+            except (ValueError, router.RoutingError) as exc:
+                print(f"[codex-router][WARN] thread capture warning: {exc}", file=sys.stderr)
+        for stderr, line in self.pending:
+            stream = (sys.stderr if stderr else sys.stdout).buffer
+            stream.write(line)
+            stream.flush()
+        self.pending.clear()
+
+    def observe(self, stderr: bool, line: bytes) -> None:
+        self.pending.append((stderr, line))
+        self.size += len(line)
+        error = None
+        before_work = not line.strip()
+        if stderr:
+            diagnostic = line.decode("utf-8", errors="replace").strip()
+            # Plain CLI stderr can echo a prompt or a tool's output. Only
+            # classify standalone diagnostics before any other output.
+            if self.replayable:
+                error = diagnostic
+            before_work |= diagnostic.lower() == "reading prompt from stdin..."
+            if self.json_mode and re.match(r"^(?:\S+\s+)?WARN(?:ING)?[:\s]", diagnostic):
+                before_work = True
+        elif self.json_mode and len(line) <= _MAX_PREAMBLE:
+            try:
+                obj = json.loads(line)
+            except (ValueError, RecursionError):
+                obj = None
+            if isinstance(obj, dict):
+                kind = obj.get("type")
+                if kind == "thread.started" and obj.get("thread_id") and not self.tid:
+                    self.tid = str(obj["thread_id"])
+                    before_work = True
+                elif kind == "turn.started":
+                    before_work = True
+                elif kind in ("error", "turn.failed"):
+                    error = obj
+                    self.terminal_failure = kind == "turn.failed"
+        if error is not None and codex_quota.is_quota_exhausted(error):
+            self.quota = True
+            self.reset = codex_quota.reset_at(error) or self.reset
+            before_work = True
+        # Any item (including a tool start), plain output, unknown event or
+        # large preamble commits the attempt. Never infer safety from exit code.
+        if not before_work or not self.replayable or self.size > _MAX_PREAMBLE:
+            self.publish()
+
+    def pump(self, proc: subprocess.Popen[bytes], input_bytes: Optional[bytes]) -> None:
+        """Drain both streams while feeding stdin, including prompts larger than a pipe."""
+        assert proc.stdout is not None and proc.stderr is not None
+        pending = {proc.stdout: bytearray(), proc.stderr: bytearray()}
+        with selectors.DefaultSelector() as poll:
+            for stream in pending:
+                poll.register(stream, selectors.EVENT_READ)
+            if proc.stdin is not None:
+                data = memoryview(input_bytes or b"")
+                poll.register(proc.stdin, selectors.EVENT_WRITE)
+            while poll.get_map():
+                ready = poll.select(timeout=0.5)
+                if not ready and proc.poll() is not None:
+                    # A detached grandchild may have inherited a pipe.
+                    for stream, buf in pending.items():
+                        if buf:
+                            self.observe(stream is proc.stderr, bytes(buf))
+                        stream.close()
+                    if proc.stdin is not None:
+                        proc.stdin.close()
+                    break
+                for key, _ in ready:
+                    stream = key.fileobj
+                    if stream is proc.stdin:
+                        try:
+                            data = data[os.write(key.fd, data[:4096]):]
+                            if data:
+                                continue
+                        except BrokenPipeError:
+                            pass
+                    else:
+                        buf = pending[stream]
+                        block = os.read(key.fd, 65536)
+                        buf.extend(block)
+                        while buf:
+                            end = buf.find(b"\n") + 1
+                            if not end and block and len(buf) < _MAX_PREAMBLE:
+                                break
+                            end = end or len(buf)
+                            self.observe(stream is proc.stderr, bytes(buf[:end]))
+                            del buf[:end]
+                        if block:
+                            continue
+                    poll.unregister(stream)
+                    stream.close()
+
+
+def _run_once(
     cmd: List[str],
     *,
     env: Dict[str, str],
-    capture_thread_for: Optional[Tuple[str, str, Optional[str], Optional[str], Path]] = None,
+    capture_thread_for: Optional[ThreadCapture] = None,
     cwd: Optional[str] = None,
     input_bytes: Optional[bytes] = None,
     term_grace_sec: Optional[float] = None,
+    app_server_root: Optional[Path] = None,
+    attempt: Optional[_ExecAttempt] = None,
 ) -> Tuple[int, Optional[str]]:
     """Run real Codex in its own process group with pre-spawn handlers & bounded SIGKILL escalation (R1-12)."""
     grace = (
@@ -315,9 +453,9 @@ def run_supervised_codex(
 
         proc = subprocess.Popen(
             cmd,
-            stdin=subprocess.PIPE if input_bytes is not None else sys.stdin,
-            stdout=subprocess.PIPE if capture else sys.stdout,
-            stderr=sys.stderr,
+            stdin=subprocess.PIPE if input_bytes is not None or app_server_root is not None else sys.stdin,
+            stdout=subprocess.PIPE if capture or app_server_root is not None or attempt else sys.stdout,
+            stderr=subprocess.PIPE if attempt else sys.stderr,
             env=env,
             cwd=cwd,
             start_new_session=True,
@@ -327,7 +465,18 @@ def run_supervised_codex(
         if received_signal:
             _terminate_tree(proc, received_signal[-1])
 
-        if input_bytes is not None and proc.stdin is not None:
+        if app_server_root is not None:
+            from codex_app_server_router import relay_stdio
+
+            relay_stdio(proc, app_server_root)
+            try:
+                proc.wait(timeout=max(1.0, grace))
+            except subprocess.TimeoutExpired:
+                _terminate_tree(proc, signal.SIGTERM)
+
+        if attempt:
+            attempt.pump(proc, input_bytes)
+        elif input_bytes is not None and proc.stdin is not None:
             try:
                 proc.stdin.write(input_bytes)
             except BrokenPipeError:
@@ -338,7 +487,7 @@ def run_supervised_codex(
                 except OSError:
                     pass
 
-        if capture and proc.stdout is not None:
+        if capture and proc.stdout is not None and not attempt:
             out_buf = sys.stdout.buffer
             alias, codex_home, email, ws, root = capture_thread_for  # type: ignore[misc]
             for raw_line in iter(proc.stdout.readline, b""):
@@ -367,7 +516,7 @@ def run_supervised_codex(
         rc = proc.wait()
         if rc < 0:
             rc = 128 + abs(rc)
-        elif received_signal and rc == 0:
+        elif received_signal:
             rc = 128 + received_signal[-1]
         return rc, captured_tid
     finally:
@@ -393,6 +542,90 @@ def run_supervised_codex(
                 pass
 
 
+def run_supervised_codex(
+    cmd: List[str],
+    *,
+    env: Dict[str, str],
+    capture_thread_for: Optional[ThreadCapture] = None,
+    cwd: Optional[str] = None,
+    input_bytes: Optional[bytes] = None,
+    term_grace_sec: Optional[float] = None,
+    app_server_root: Optional[Path] = None,
+    retry_for: Optional[Tuple[Path, str]] = None,
+) -> Tuple[int, Optional[str]]:
+    """Retry only a fresh local execution rejected before its first observable work."""
+    args = cmd[1:]
+    parsed = router.parse_codex_argv(args)
+    if capture_thread_for and not retry_for:
+        retry_for = (capture_thread_for[4], capture_thread_for[0])
+    # A resumed thread belongs to its original home. No native cross-home
+    # continuation exists here, and a fresh prompt would lose its context.
+    if (not retry_for or app_server_root is not None or parsed.kind != "exec_new"
+            or parsed.subcommand not in ("exec", "review") or "--worktree" in args
+            or "--remote" in args or any(a.startswith("--remote=") for a in args)):
+        return _run_once(
+            cmd, env=env, capture_thread_for=capture_thread_for, cwd=cwd,
+            input_bytes=input_bytes, term_grace_sec=term_grace_sec, app_server_root=app_server_root,
+        )
+
+    can_repeat = True
+    if input_bytes is None:
+        # Preserve piped prompt bytes exactly, in memory only. A terminal
+        # prompt cannot be read twice, even when no work was reported.
+        if sys.stdin.isatty():
+            can_repeat = "-" not in args
+        elif "-" in args or select.select([sys.stdin], [], [], 0)[0]:
+            input_bytes = sys.stdin.buffer.read()
+        else:
+            # A caller with a positional prompt may leave stdin open.
+            # Preserve inherited stdin and never replay a possible late write.
+            can_repeat = False
+    options = args[:args.index("--")] if "--" in args else args
+    root, alias = retry_for
+    excluded: set[str] = set()
+    retry_reservation = None
+    try:
+        while True:
+            attempt = _ExecAttempt(capture_thread_for, "--json" in options)
+            rc, _ = _run_once(
+                cmd, env=env, cwd=cwd, input_bytes=input_bytes,
+                term_grace_sec=term_grace_sec, attempt=attempt,
+            )
+            if not (attempt.quota and 0 <= rc < 128 and (rc != 0 or attempt.terminal_failure)):
+                attempt.publish()
+                return rc, attempt.tid
+
+            router.mark_quota_exhausted(root, alias, reset_at=attempt.reset)
+            excluded.add(alias)
+            if not can_repeat or not attempt.replayable or len(excluded) >= _MAX_ATTEMPTS:
+                attempt.publish()
+                return rc or 1, attempt.tid
+
+            if retry_reservation:
+                router.release_reservation(root, retry_reservation)
+                retry_reservation = None
+            try:
+                mode, alt, home, email, retry_reservation, _ = resolve_routing_target(
+                    args, accounts_root=root, cwd=cwd, reserve=True, excluded_aliases=excluded,
+                )
+            except router.RoutingError:
+                mode = "unavailable"
+            if mode != "routed" or not alt or not home or alt in excluded:
+                attempt.publish()
+                return rc or 1, attempt.tid
+            print(f"[codex-router] account usage exhausted before work; retrying on {alt}", file=sys.stderr)
+            alias = alt
+            env = dict(env, CODEX_HOME=home)
+            if capture_thread_for:
+                capture_thread_for = (alt, home, email, capture_thread_for[3], root)
+    finally:
+        # The initial reservation and cache entry belong to the caller.
+        if retry_reservation:
+            router.release_reservation(root, retry_reservation)
+        for used in (excluded | {alias}) - {retry_for[1]}:
+            router.invalidate_cache(root, used)
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     args = sys.argv[1:] if argv is None else list(argv)
     real_codex = router.resolve_real_codex_bin()
@@ -409,6 +642,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
 
     env = os.environ.copy()
+    if action == "mcp_server":
+        # Recent Codex builds no longer ship mcp-server. Use the same per-call
+        # bridge as Gemini, including its thread map for codex-reply.
+        import codex_wsl_bridge as bridge
+
+        return bridge.run_bridge(env=bridge.build_upstream_env(base_env=env, accounts_root=root))
+
     if action == "routed":
         assert codex_home is not None
         env["CODEX_HOME"] = codex_home
@@ -426,6 +666,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             [real_codex, *final_args],
             env=env,
             capture_thread_for=capture_spec,
+            **({"retry_for": (root, alias)} if action == "routed" and parsed.kind == "exec_new" and alias else {}),
+            **({"app_server_root": root} if action == "app_server" else {}),
         )
         return rc
     finally:

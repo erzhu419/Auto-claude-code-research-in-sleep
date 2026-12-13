@@ -1,0 +1,6 @@
+[Unit]
+Description=Check the enabled Codex pool for expiring vouchers
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.aris/relay-dir/codex_account_router.py rescue-expiring --timer-tick

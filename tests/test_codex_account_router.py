@@ -1215,7 +1215,7 @@ att.write_text(f"# Round {{r}} audit\\n", encoding="utf-8")
 sha = hashlib.sha256(att.read_bytes()).hexdigest()
 payload = {{
     "verdict": "needs_targeted_fix",
-    "open_issues": [{{"id": f"D-{{r}}", "severity": "P0", "summary": f"open item from round {{r}}"}}],
+    "open_issues": [{{"id": f"D-{{r}}", "severity": "P1", "summary": f"open item from round {{r}}"}}],
     "resolved_ids": [f"D-{{r - 1}}"] if r > 1 else [],
     "disagreement": "aligned",
     "goal_achieved": False,

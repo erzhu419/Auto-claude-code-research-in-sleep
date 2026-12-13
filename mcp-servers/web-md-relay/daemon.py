@@ -32,12 +32,16 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import urllib.parse
 import uuid
 import zipfile
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+import review_publish
 
 HOST = os.environ.get("WEB_MD_RELAY_HOST", "127.0.0.1")
 PORT = int(os.environ.get("WEB_MD_RELAY_PORT", "18765"))
@@ -52,7 +56,8 @@ DEFAULT_PROFILE_COOLDOWN_SEC = 3 * 3600.0
 GEMINI_REFUSAL_COOLDOWN_SEC = float(
     os.environ.get("WEB_MD_RELAY_GEMINI_REFUSAL_COOLDOWN_SEC", str(24 * 3600.0))
 )
-DEFAULT_TIMEOUT_SEC = 2400.0  # 40 minutes default for GPT-6.2 Astra Pro / Gemini Deep Think runs
+DEFAULT_TIMEOUT_SEC = 2400.0  # 40 minutes default for web reviews
+CHATGPT_WEB_MODEL = "6.3 Astra Pro"
 JOBS_DIR = STATE_DIR / "jobs"
 LOG_FILE = STATE_DIR / "daemon.log"
 
@@ -360,11 +365,49 @@ def build_project_alias(project_name: str, site: str, task_type: str | None = No
     return f"{clean}-{suffix}"
 
 
+def _web_model_label(label: str) -> str:
+    """Use the same toolbar spelling rules as chrome-extension/chatgpt_model.js."""
+    text = unicodedata.normalize("NFKC", label).lower().strip()
+    text = re.sub(r"^(?:chat)?gpt[\s_-]*", "", text)
+    text = re.sub(r"(?<![.\d])(\d+)[_-](\d+)(?!\d)", r"\1.\2", text)
+    return re.sub(r"[-_()\s]+", " ", text).strip()
+
+
+def normalize_chatgpt_web_model(label: str | None, *, explicit: bool = False) -> str:
+    """Migrate requested Pro labels; never rewrite an observed model or a Codex CLI ID."""
+    text = str(label or "").strip()
+    key = _web_model_label(text)
+    if (not key or key == "astra pro" or (not explicit and key == "6 pro")
+            or re.search(r"(?<![.\d])6\.[23] (?:astra )?pro\b", key)):
+        return CHATGPT_WEB_MODEL
+    return text
+
+
+def _matches_web_model(result: dict[str, Any], expected: str | None) -> bool:
+    """Require actual version, family and tier even if an older extension says they match."""
+    if not result.get("model_matches", True):
+        return False
+    if expected != CHATGPT_WEB_MODEL:
+        return True
+    selection = result.get("model_selection") or result.get("result") or {}
+    if (not isinstance(selection, dict) or not selection.get("ok", True)
+            or not selection.get("model_matches", True)):
+        return False
+    labels = [_web_model_label(str(s)) for s in (result.get("model_label"), selection.get("afterModel")) if s]
+    expected_version = expected.split()[0]
+    return bool(labels) and all(
+        re.match(r"^\d+\.\d+ astra pro\b", label)
+        and set(re.findall(r"\d+(?:\.\d+)*", label)) == {expected_version}
+        and not re.search(r"\b(sol|luna|terra|instant|mini|auto|low|medium|high|standard|light)\b|低|中|(?<!最)高", label)
+        for label in labels
+    )
+
+
 def default_model_and_effort_for_site(site: str) -> tuple[str, str]:
     """Default top-tier model & max reasoning effort per web site."""
     if site == "gemini":
         return ("Neon", "max")
-    return ("6.2 Astra Pro", "max")
+    return (CHATGPT_WEB_MODEL, "max")
 
 
 def is_specific_conversation_url(url: str | None) -> bool:
@@ -395,7 +438,10 @@ def assess_model_downgrade(
 
     Returns (suspected, severity, reason) where severity in {'confirmed', 'suspected_fast_reply', None}.
     """
-    if downgrade_notice and str(downgrade_notice).strip():
+    notice = str(downgrade_notice or "").strip()
+    # Older extensions can include thread-length notices in the quota field.
+    thread_limit = re.search(r"(?:对话|会话|聊天)(?:的)?(?:长度|上下文)|(?:maximum length|context length).{0,32}conversation", notice, re.I)
+    if notice and (not thread_limit or re.search(r"quota|usage limit|rate limit|降级|模型额度|切换.{0,10}模型", notice, re.I)):
         return (
             True,
             "confirmed",
@@ -420,8 +466,10 @@ def assess_model_downgrade(
             "confirmed",
             f"turn_model_slug '{slug}' does not match expected '{exp}' (silent model downgrade)",
         )
-    if slug and expects_astra and not re.search(r"astra", slug, re.I):
-        if re.search(r"(?:^|[-_\s])(sol|luna|terra|instant|mini|gpt-?5\b|gpt-?6(?![.\-_]2))", slug, re.I):
+    if slug and expects_astra:
+        version = re.search(r"(?<![.\d])(\d+)[.\-_](\d+)(?!\d)", slug)
+        if ((version and exp_ver and ".".join(version.groups()) != exp_ver)
+                or re.search(r"(?:^|[-_\s])(sol|luna|terra|instant|mini|gpt-?5\b|gpt-?6(?![.\-_]\d))", slug, re.I)):
             return (
                 True,
                 "confirmed",
@@ -429,6 +477,10 @@ def assess_model_downgrade(
             )
 
     actual = (actual_model_label or "").strip()
+    if actual and exp == CHATGPT_WEB_MODEL:
+        if not _matches_web_model({"model_label": actual}, exp):
+            return True, "confirmed", f"active model_label '{actual}' drifted away from expected '{exp}'"
+        actual = exp
     if actual and not re.search(r"\bpro\b", actual, re.I):
         return (
             True,
@@ -454,7 +506,7 @@ def assess_model_downgrade(
                 True,
                 "suspected_fast_reply",
                 f"expected '{exp}' but model only thought for {int(thinking_sec)}s (< {int(min_pro_thinking_sec)}s); "
-                "possible silent quota downgrade to cheaper model — verify reply depth or switch ChatGPT account and retry",
+                "verify this reply independently. Timing alone does not establish an account limit",
             )
         substantive = had_attachments or (prompt_chars >= 200)
         if thinking_sec is None and substantive and float(elapsed_sec) < float(min_pro_elapsed_sec):
@@ -463,7 +515,7 @@ def assess_model_downgrade(
                 "suspected_fast_reply",
                 f"expected '{exp}' on substantive review but completed in only {float(elapsed_sec):.1f}s "
                 f"(< {float(min_pro_elapsed_sec):.0f}s) without Pro thinking time; "
-                "possible silent quota downgrade — consider switching ChatGPT account and retrying",
+                "verify this reply independently. Timing alone does not establish an account limit",
             )
 
     return False, None, None
@@ -575,7 +627,7 @@ def classify_gemini_refusal(
     - ``"token_limit_likely"``: canned text-AI / capability / hard-time fallback (e.g.
       *'我只是一个文本 AI，在这方面没法帮到你。'* or *'I'm having a hard time fulfilling your request.'*)
       or a blanket refusal triggered on an oversized payload (>= 64 KB). Typically indicates Gemini
-      hit its context/token limit; route directly to ChatGPT (6.2 Astra Pro) without 24h-banning the profile.
+      hit its context/token limit; route directly to ChatGPT (6.3 Astra Pro) without 24h-banning the profile.
     - ``"account_blanket_refusal"``: account-level blanket refusal on a small/normal prompt; cool the
       Gemini profile for 24h and fail over to an alternate Gemini profile (or ChatGPT if none remain).
     """
@@ -914,6 +966,7 @@ class RelayJob:
     site: str | None = None
     client_id: str | None = None
     expected_model: str | None = None
+    select_effort: str | None = None
     model_label: str | None = None
     turn_model_slug: str | None = None
     thinking_sec: int | None = None
@@ -951,12 +1004,17 @@ class RelayJob:
     suggested_new_thread_url: str | None = None
     response_chars: int = 0
     response_preview: str = ""
+    response_sha256: str | None = None
     downloaded_attachments: list[dict[str, Any]] = field(default_factory=list)
     meta_path: str | None = None
     finished_at: float | None = None
     _event: asyncio.Event = field(default_factory=asyncio.Event, repr=False, compare=False)
+    _retry_selection: bool = field(default=False, repr=False, compare=False)
+    _retried_selection: bool = field(default=False, repr=False, compare=False)
     _payload_attachments: list[dict[str, Any]] = field(default_factory=list, repr=False, compare=False)
     _payload_bytes: int = field(default=0, repr=False, compare=False)
+    _review_root: Path | None = field(default=None, repr=False, compare=False)
+    _review_pin: tuple[str, str, str] | None = field(default=None, repr=False, compare=False)
     _pre_send_is_fresh: bool = field(default=False, repr=False, compare=False)
     _explicit_expected_model: bool = field(default=False, repr=False, compare=False)
     _failover_attempted: bool = field(default=False, repr=False, compare=False)
@@ -985,6 +1043,7 @@ class RelayJob:
             "thread_url": self.thread_url,
             "client_id": self.client_id,
             "expected_model": self.expected_model,
+            "select_effort": self.select_effort,
             "model_label": self.model_label,
             "turn_model_slug": self.turn_model_slug,
             "thinking_sec": self.thinking_sec,
@@ -1038,6 +1097,7 @@ class RelayJob:
             "current_chars": self.current_chars,
             "response_chars": self.response_chars,
             "response_preview": self.response_preview,
+            "response_sha256": self.response_sha256,
             "error": self.error,
             "error_code": self.error_code,
             "thread_limit_reached": self.thread_limit_reached,
@@ -1071,7 +1131,7 @@ class RelayHub:
         self.profile_cooldowns: dict[str, dict[str, Any]] = self._load_profile_cooldowns()
         self.jobs: dict[str, RelayJob] = {}
         self._load_persisted_jobs()
-        self._tab_locks: dict[str, asyncio.Lock] = {}
+        self._dispatches: dict[str, tuple[RelayJob, asyncio.Event]] = {}
         self._pending_rpc: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._job_tasks: dict[str, asyncio.Task[None]] = {}
         self._job_clients: dict[str, str] = {}
@@ -1116,6 +1176,7 @@ class RelayHub:
                     return {
                         k: v for k, v in data.items()
                         if isinstance(v, dict) and float(v.get("expires_at") or 0.0) > now
+                        and not (v.get("site") == "chatgpt" and v.get("severity") == "suspected_fast_reply")
                     }
             except (OSError, ValueError):
                 pass
@@ -1145,6 +1206,8 @@ class RelayHub:
         duration_sec: float = DEFAULT_PROFILE_COOLDOWN_SEC,
     ) -> None:
         if not client_id or not site:
+            return
+        if site.lower() == "chatgpt" and severity == "suspected_fast_reply":
             return
         now = time.time()
         self.profile_cooldowns[self._cooldown_key(client_id, site)] = {
@@ -1337,10 +1400,7 @@ class RelayHub:
                 )
             pool = site_pool
 
-        if len(pool) == 1:
-            return pool[0]
-
-        # 1. Explicit client_id or saved binding client_id (unless excluded)
+        # Chrome tab IDs are scoped to a profile, even on fresh home tabs.
         want_cid = client_id or tgt.get("client_id")
         if not want_cid and tgt.get("alias"):
             b = self.bindings.get(str(tgt["alias"]))
@@ -1349,25 +1409,25 @@ class RelayHub:
         if want_cid in excl:
             want_cid = None
 
-        # 2. Exact open tab_id match across eligible profiles (highest truth!)
+        preferred = next((c for c in pool if c.client_id == want_cid), None)
+        if client_id and not preferred:
+            raise RuntimeError("Requested Chrome profile is disconnected or excluded")
+        if client_id and preferred:
+            return preferred
+        want_url = self._norm_thread_url(tgt.get("thread_url"))
+        # Mirror resolveTargetTab in the extension. A saved tab may have navigated away.
+        if is_specific_conversation_url(want_url):
+            for c in sorted(pool, key=lambda c: c is not preferred):
+                if any(self._norm_thread_url(t.get("url")) == want_url for t in c.tabs):
+                    return c
+        if preferred:
+            return preferred
         want_tab_id = tgt.get("tab_id")
-        if want_tab_id is not None:
+        if want_tab_id is not None and not is_specific_conversation_url(want_url):
+            if want_cid:
+                raise RuntimeError("Chrome profile owning the bound tab is disconnected")
             for c in pool:
                 if any(t.get("tab_id") == want_tab_id for t in c.tabs):
-                    return c
-
-        # 3. Exact conversation thread_url match across eligible profiles
-        want_url = (tgt.get("thread_url") or "").split("?")[0].split("#")[0].rstrip("/")
-        if want_url and is_specific_conversation_url(want_url):
-            for c in pool:
-                for t in c.tabs:
-                    tu = (t.get("url") or "").split("?")[0].split("#")[0].rstrip("/")
-                    if tu == want_url or tu.startswith(want_url + "/"):
-                        return c
-
-        if want_cid:
-            for c in pool:
-                if c.client_id == want_cid:
                     return c
 
         # 4. Site affinity (prefer healthy non-cooled profiles AND least in-flight jobs for load-balanced concurrency!)
@@ -1412,21 +1472,48 @@ class RelayHub:
         p = JOBS_DIR / f"{job.job_id}.json"
         atomic_write_text(p, json.dumps(job.to_public(), ensure_ascii=False, indent=2) + "\n")
 
+    def mark_interrupted_jobs(self) -> None:
+        """Repair the durable queue only after acquiring the daemon's listening socket."""
+        for path in JOBS_DIR.glob("*.json"):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if (not isinstance(data, dict) or data.get("job_id") != path.stem
+                        or data.get("state") in {"done", "error", "cancelled", None}):
+                    continue
+                # A crashed send may have reached the browser. Keep its identity
+                # and delivery evidence for reconciliation rather than retrying.
+                recovered = self.jobs.get(path.stem)
+                self._mark_interrupted(data, recovered.finished_at if recovered else None)
+                atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+            except (OSError, ValueError):
+                continue
+
+    @staticmethod
+    def _mark_interrupted(data: dict[str, Any], finished_at: float | None = None) -> None:
+        now = finished_at or time.time()
+        data.update(state="error", done=True, updated_at=now, finished_at=now,
+                    error="daemon restarted while job was in flight",
+                    error_code="daemon_restarted", phase_detail="Reconcile delivery before retrying")
+
     def _load_persisted_jobs(self) -> None:
         if not JOBS_DIR.is_dir():
             return
-        for p in sorted(JOBS_DIR.glob("*.json"))[-100:]:
+        # Job IDs are random, so filename order is not a history window.
+        recent = []
+        for path in JOBS_DIR.glob("*.json"):
+            try:
+                recent.append((path.stat().st_mtime_ns, path))
+            except OSError:
+                continue
+        for _, p in sorted(recent)[-100:]:
             try:
                 d = json.loads(p.read_text(encoding="utf-8"))
-                state = d.get("state", "error")
-                if state not in {"done", "error", "cancelled"}:
-                    state = "error"
-                    d["error"] = "daemon restarted while job was in flight"
-                    d["finished_at"] = time.time()
+                if d.get("state", "error") not in {"done", "error", "cancelled"}:
+                    self._mark_interrupted(d)
                 job = RelayJob(
                     job_id=d["job_id"],
                     kind=d.get("kind", "send"),
-                    state=state,
+                    state=d.get("state", "error"),
                     created_at=d.get("created_at", time.time()),
                     updated_at=d.get("updated_at", time.time()),
                     target=d.get("target") or {},
@@ -1440,10 +1527,19 @@ class RelayHub:
                     thread_url=d.get("thread_url"),
                     site=d.get("site"),
                     client_id=d.get("client_id"),
+                    expected_model=d.get("expected_model"),
+                    select_effort=d.get("select_effort"),
                     model_label=d.get("model_label"),
+                    turn_model_slug=d.get("turn_model_slug"),
+                    thinking_sec=d.get("thinking_sec"),
+                    downgrade_notice=d.get("downgrade_notice"),
+                    model_downgrade_suspected=bool(d.get("model_downgrade_suspected", False)),
+                    model_downgrade_severity=d.get("model_downgrade_severity"),
+                    model_downgrade_reason=d.get("model_downgrade_reason"),
                     refusal_suspected=bool(d.get("refusal_suspected", False)),
                     refusal_kind=d.get("refusal_kind"),
                     refusal_reason=d.get("refusal_reason"),
+                    tab_hidden_at_submit=d.get("tab_hidden_at_submit"),
                     stream_stalled=bool(d.get("stream_stalled", False)),
                     stream_stall_reason=d.get("stream_stall_reason"),
                     auto_failover=bool(d.get("auto_failover", True)),
@@ -1470,10 +1566,19 @@ class RelayHub:
                     suggested_new_thread_url=d.get("suggested_new_thread_url"),
                     response_chars=d.get("response_chars", 0),
                     response_preview=d.get("response_preview", ""),
+                    response_sha256=d.get("response_sha256"),
                     download_attachments=bool(d.get("download_attachments", False)),
                     attachments_dir=d.get("attachments_dir"),
                     all_turns=bool(d.get("all_turns", False)),
+                    last_n_turns=d.get("last_n_turns"),
                     turn_index=d.get("turn_index"),
+                    reload=bool(d.get("reload", False)),
+                    scroll_to_bottom=bool(d.get("scroll_to_bottom", True)),
+                    turns_count=d.get("turns_count"),
+                    user_turns_count=d.get("user_turns_count"),
+                    assistant_turns_count=d.get("assistant_turns_count"),
+                    scroll_debug=d.get("scroll_debug"),
+                    reloaded=bool(d.get("reloaded", False)),
                     downloaded_attachments=d.get("downloaded_attachments") or [],
                     meta_path=d.get("meta_path"),
                     finished_at=d.get("finished_at"),
@@ -1482,6 +1587,39 @@ class RelayHub:
                 self.jobs[job.job_id] = job
             except Exception:
                 continue
+        self._repair_home_activity()
+
+    def _repair_home_activity(self) -> None:
+        """Ignore legacy prefix matches only when the persisted finish time proves one."""
+        completed = [j for j in self.jobs.values() if j.state == "done"
+                     and isinstance(j.finished_at, (float, int)) and isinstance(j.target, dict)]
+        for alias, binding in self.bindings.items():
+            if not isinstance(binding, dict):
+                continue
+            url = self._norm_thread_url(binding.get("thread_url"))
+            stamp = binding.get("last_used_at")
+            if not stamp or not url or is_specific_conversation_url(url):
+                continue
+            evidence = [j for j in completed if j.finished_at == stamp]
+            if len(evidence) != 1:
+                continue
+            job = evidence[0]
+            actual = self._norm_thread_url(job.thread_url or job.target.get("thread_url"))
+            if (not is_specific_conversation_url(actual) or not actual.startswith(url + "/")
+                    or alias in self._job_binding_aliases(job)):
+                continue
+            # Do not rewrite history files at startup. Restore the last known
+            # legitimate completion if available, otherwise show the bind time.
+            previous = max(
+                (j for j in completed if j.finished_at < stamp and alias in self._job_binding_aliases(j)),
+                key=lambda j: j.finished_at,
+                default=None,
+            )
+            if previous:
+                binding.update(last_used_at=previous.finished_at, last_job_kind=previous.kind)
+            else:
+                binding.pop("last_used_at", None)
+                binding.pop("last_job_kind", None)
 
     def _notify_job(self, job: RelayJob) -> None:
         job.updated_at = time.time()
@@ -1492,11 +1630,9 @@ class RelayHub:
             job._event = asyncio.Event()
 
     def _lock_key(self, target: dict[str, Any]) -> str:
-        # Lock by exact conversation/tab identity so different workflows run 100% in parallel,
-        # while two requests targeting the SAME conversation/tab serialize safely!
-        raw_url = (target.get("thread_url") or "").split("?")[0].split("#")[0].rstrip("/")
-        if raw_url and is_specific_conversation_url(raw_url):
-            return f"url:{raw_url.lower()}"
+        url = self._norm_thread_url(target.get("thread_url"))
+        if is_specific_conversation_url(url):
+            return f"url:{url}"
         if target.get("tab_id") is not None:
             cid = target.get("client_id") or ""
             return f"tab:{cid}:{target['tab_id']}"
@@ -1504,10 +1640,60 @@ class RelayHub:
             return f"alias:{target['alias']}"
         return f"site:{target.get('site', 'chatgpt')}"
 
-    def _get_lock(self, key: str) -> asyncio.Lock:
-        if key not in self._tab_locks:
-            self._tab_locks[key] = asyncio.Lock()
-        return self._tab_locks[key]
+    def _dispatch_keys(self, job: RelayJob) -> set[str]:
+        # Keep the originally requested conversation as well as any live
+        # identity learned when a fresh tab becomes a permanent conversation.
+        target = job.target
+        keys = {self._lock_key(target)}
+        if target.get("alias"):
+            keys.add(f"alias:{target['alias']}")
+        url = self._norm_thread_url(job.thread_url or target.get("thread_url"))
+        if is_specific_conversation_url(url):
+            keys.add(f"url:{url}")
+        cid = job.client_id or target.get("client_id")
+        tid = job.tab_id if job.tab_id is not None else target.get("tab_id")
+        if tid is None:
+            return keys
+        # An unscoped tab request uses the same first open match as _pick_client.
+        live = next((t for t in self.tabs if t.get("tab_id") == tid
+                     and (not cid or t.get("client_id") == cid)), {})
+        tab = self._tab_key(cid or live.get("client_id"), tid)
+        live_url = self._norm_thread_url(live.get("url"))
+        if not is_specific_conversation_url(url) and is_specific_conversation_url(live_url):
+            keys.add(f"url:{live_url}")
+        if tab and (not is_specific_conversation_url(url) or not live_url or url == live_url):
+            keys.add(f"tab:{tab[0]}:{tab[1]}")
+        return keys
+
+    @asynccontextmanager
+    async def _claim_target(self, job: RelayJob):
+        # Compare live identities on every admission. Checking and registering
+        # contain no await, so a waiter cannot race a second claimant.
+        while True:
+            keys = self._dispatch_keys(job)
+            blocker = next((released for other, released in self._dispatches.values()
+                            if keys & self._dispatch_keys(other)), None)
+            if blocker is None:
+                break
+            await blocker.wait()
+            # A follow-up queued on a new tab can outlive its first send.
+            # Pin the resulting URL before competing with direct URL requests.
+            target = job.target
+            binding = self.bindings.get(target.get("alias")) or {}
+            tab = self._tab_key(target.get("client_id"), target.get("tab_id"))
+            if (tab and tab == self._tab_key(binding.get("client_id"), binding.get("tab_id"))
+                    and not target.get("open_new_tab")
+                    and not is_specific_conversation_url(target.get("thread_url"))
+                    and is_specific_conversation_url(binding.get("thread_url"))):
+                job.thread_url = target["thread_url"] = binding["thread_url"]
+                job._pre_send_is_fresh = False
+        released = asyncio.Event()
+        self._dispatches[job.job_id] = (job, released)
+        try:
+            yield
+        finally:
+            self._dispatches.pop(job.job_id, None)
+            released.set()
 
     async def register_extension(self, ws: WebSocketConnection, hello: dict[str, Any]) -> ExtClient:
         tabs = hello.get("tabs") if isinstance(hello.get("tabs"), list) else []
@@ -1521,6 +1707,7 @@ class RelayHub:
         now = time.time()
         info = {
             "version": hello.get("version", "unknown"),
+            "astra_pro_guard": hello.get("astra_pro_guard") is True,
             "userAgent": hello.get("userAgent", ""),
             "client_id": cid,
         }
@@ -1618,6 +1805,14 @@ class RelayHub:
     def _norm_thread_url(url: str | None) -> str:
         return str(url or "").split("?")[0].split("#")[0].rstrip("/").lower()
 
+    @staticmethod
+    def _tab_key(client_id: str | None, tab_id: int | str | None) -> tuple[str, int] | None:
+        if not isinstance(client_id, str) or not client_id.strip():
+            return None
+        if not re.fullmatch(r"[0-9]{1,10}", str(tab_id)):
+            return None
+        return client_id, int(tab_id)
+
     def _find_matching_binding_aliases(
         self,
         *,
@@ -1630,33 +1825,33 @@ class RelayHub:
         if alias and alias in self.bindings:
             matched.append(alias)
         u_norm = self._norm_thread_url(thread_url)
-        u_specific = bool(u_norm and is_specific_conversation_url(u_norm))
+        tab = self._tab_key(client_id, tab_id)
         for k, b in self.bindings.items():
             if k in matched or not isinstance(b, dict):
                 continue
             b_norm = self._norm_thread_url(b.get("thread_url"))
-            if u_specific and b_norm and (b_norm == u_norm or u_norm.startswith(b_norm + "/") or b_norm.startswith(u_norm + "/")):
-                matched.append(k)
+            # Home/project URLs are shared navigation roots. Conversely a
+            # concrete binding survives a tab navigating to a different chat.
+            if u_norm and is_specific_conversation_url(b_norm):
+                if b_norm == u_norm:
+                    matched.append(k)
                 continue
-            if (
-                tab_id is not None
-                and b.get("tab_id") is not None
-                and int(b["tab_id"]) == int(tab_id)
-                and (not client_id or not b.get("client_id") or b.get("client_id") == client_id)
-            ):
+            if tab and tab == self._tab_key(b.get("client_id"), b.get("tab_id")):
                 matched.append(k)
         return matched
 
-    def _touch_binding_activity(self, job: RelayJob, ts: float | None = None) -> None:
-        stamp = float(ts if ts is not None else time.time())
-        aliases = self._find_matching_binding_aliases(
+    def _job_binding_aliases(self, job: RelayJob) -> list[str]:
+        return self._find_matching_binding_aliases(
             alias=job.target.get("alias"),
             thread_url=job.thread_url or job.target.get("thread_url"),
             client_id=job.client_id or job.target.get("client_id"),
             tab_id=job.tab_id if job.tab_id is not None else job.target.get("tab_id"),
         )
+
+    def _touch_binding_activity(self, job: RelayJob, ts: float | None = None) -> None:
+        stamp = float(ts if ts is not None else time.time())
         changed = False
-        for a in aliases:
+        for a in self._job_binding_aliases(job):
             b = self.bindings.get(a)
             if not isinstance(b, dict):
                 continue
@@ -1697,6 +1892,10 @@ class RelayHub:
         def_model, def_effort = default_model_and_effort_for_site(site)
         req_model = model if model is not None else def_model
         req_effort = effort if effort is not None else def_effort
+        if site == "chatgpt":
+            req_model = normalize_chatgpt_web_model(req_model, explicit=model is not None)
+            if req_model == CHATGPT_WEB_MODEL:
+                req_effort, force_bind = "max", False
         target_url = open_url or ("https://gemini.google.com/app" if site == "gemini" else "https://chatgpt.com/")
 
         client = self._pick_client(
@@ -1724,7 +1923,7 @@ class RelayHub:
 
         waiting_human = res.get("waiting_human")
         actual_model = res.get("model_label")
-        model_matches = bool(res.get("model_matches", True))
+        model_matches = _matches_web_model(res, req_model)
         if not waiting_human:
             self._record_profile_model(
                 client.client_id,
@@ -1735,7 +1934,7 @@ class RelayHub:
             )
 
         # When client_id is not explicitly pinned and the first chosen Chrome profile does not have
-        # the requested top-tier model (e.g. one ChatGPT account lacks '6.2 Astra Pro' while another has it),
+        # the requested top-tier model (e.g. one ChatGPT account lacks '6.3 Astra Pro' while another has it),
         # automatically probe alternate healthy profiles for the same site and clean up unused blank tabs.
         if (
             not client_id
@@ -1775,7 +1974,7 @@ class RelayHub:
                 except Exception:
                     continue
                 if alt_res.get("ok") and not alt_res.get("waiting_human"):
-                    alt_matches = bool(alt_res.get("model_matches", True))
+                    alt_matches = _matches_web_model(alt_res, req_model)
                     self._record_profile_model(
                         alt_client.client_id,
                         site,
@@ -1855,19 +2054,17 @@ class RelayHub:
                 f"unknown alias {alias!r}; pass open_url or site, or bind the alias first"
             )
         target_site = site or (old.get("site") if old else None)
-        if not target_site and open_url:
-            low = open_url.lower()
-            if "chatgpt.com" in low or "chat.openai.com" in low:
-                target_site = "chatgpt"
-            elif "gemini.google.com" in low:
-                target_site = "gemini"
+        if not target_site:
+            low = (open_url or (old or {}).get("thread_url") or "").lower()
+            target_site = "gemini" if "gemini.google.com" in low else "chatgpt"
 
         old_cid = old.get("client_id") if old else None
         excl = [str(x).strip() for x in (exclude_client_ids or []) if x]
         if switch_profile and old_cid and old_cid not in excl:
             excl.append(old_cid)
             low_reason = reason.lower()
-            if any(k in low_reason for k in ("downgrade", "quota", "limit", "failover", "refus", "degrad", "block")):
+            # A requested switch or a full thread does not imply quota exhaustion.
+            if target_site == "gemini" and any(k in low_reason for k in ("downgrade", "quota", "limit", "failover", "refus", "degrad", "block")):
                 cd_sec = (
                     GEMINI_REFUSAL_COOLDOWN_SEC
                     if ((target_site or "").lower() == "gemini" and any(k in low_reason for k in ("refus", "block")))
@@ -1885,6 +2082,10 @@ class RelayHub:
 
         exp_model = expected_model if expected_model is not None else (old.get("model_label") if old else None)
         eff = select_effort or ("max" if (exp_model and re.search(r"\bpro\b|neon", exp_model, re.I)) else None)
+        if target_site == "chatgpt":
+            exp_model = normalize_chatgpt_web_model(exp_model, explicit=expected_model is not None)
+            if exp_model == CHATGPT_WEB_MODEL:
+                eff, force_bind = "max", False
 
         if switch_profile or client_id or excl:
             client = self._pick_client(
@@ -1920,7 +2121,7 @@ class RelayHub:
 
         waiting_human = res.get("waiting_human")
         actual_model = res.get("model_label")
-        model_matches = bool(res.get("model_matches", True))
+        model_matches = _matches_web_model(res, exp_model)
         if not waiting_human:
             self._record_profile_model(
                 client.client_id,
@@ -1930,7 +2131,7 @@ class RelayHub:
                 model_matches=model_matches,
             )
 
-        # If rollover requested a top-tier model (e.g. '6.2 Astra Pro') absent on the old profile,
+        # If rollover requested a top-tier model (e.g. '6.3 Astra Pro') absent on the old profile,
         # automatically probe alternate healthy profiles on clean site home URL (never leaking private
         # ChatGPT /g/g-p-... Project URLs across accounts) and close unused blank tabs.
         if (
@@ -1974,7 +2175,7 @@ class RelayHub:
                 except Exception:
                     continue
                 if alt_res.get("ok") and not alt_res.get("waiting_human"):
-                    alt_matches = bool(alt_res.get("model_matches", True))
+                    alt_matches = _matches_web_model(alt_res, exp_model)
                     self._record_profile_model(
                         alt_client.client_id,
                         alt_site,
@@ -2047,7 +2248,7 @@ class RelayHub:
                 waiting_human
                 or f"Opened background tab {res.get('tab_id')} at {res.get('url') or target_url}, "
                 f"but detected model {actual_model!r} != expected {exp_model!r}. "
-                f"Switch model in Chrome, then rebind alias {alias!r} (or call rollover with force_bind=true)."
+                f"Switch model in Chrome, then rebind alias {alias!r}."
             ),
             "tab": res,
         }
@@ -2162,7 +2363,7 @@ class RelayHub:
             job.model_downgrade_suspected = suspected
             job.model_downgrade_severity = sev
             job.model_downgrade_reason = reason
-            if suspected:
+            if suspected and sev == "confirmed":
                 self.mark_profile_cooldown(
                     active_cid,
                     eff_site,
@@ -2191,7 +2392,7 @@ class RelayHub:
                 if job.tab_hidden_at_submit is True and refusal_reason:
                     refusal_reason = (
                         f"{refusal_reason} (tab was hidden/occluded at submit — bring the Gemini tab "
-                        f"visible on screen and retry, or fail over to ChatGPT 6.2 Astra Pro)"
+                        f"visible on screen and retry, or fail over to ChatGPT 6.3 Astra Pro)"
                     )
                 job.refusal_suspected = True
                 job.refusal_kind = refusal_kind
@@ -2200,7 +2401,7 @@ class RelayHub:
                     is_fresh_turn1 = job._pre_send_is_fresh or job.assistant_turns_count == 1
                     if refusal_kind in {"token_limit_likely", "hidden_tab_refusal"}:
                         # Likely Gemini token/context ceiling OR hidden-tab anti-automation refusal:
-                        # Do NOT 24h-ban the healthy Gemini profile — route directly to ChatGPT (6.2 Astra Pro)
+                        # Do NOT 24h-ban the healthy Gemini profile — route directly to ChatGPT (6.3 Astra Pro)
                         # on fresh Turn 1, or warn clearly on Turn 2+ to bring the Gemini tab visible!
                         gpt_alts = self.find_alternate_profiles(
                             "chatgpt",
@@ -2234,7 +2435,7 @@ class RelayHub:
                             )
                             job.phase_detail = (
                                 f"{reason_tag} on {active_cid} ({refusal_reason}); "
-                                f"auto-routing directly to ChatGPT (6.2 Astra Pro) on {gpt_alts[0]}"
+                                f"auto-routing directly to ChatGPT (6.3 Astra Pro) on {gpt_alts[0]}"
                             )
                             self._notify_job(job)
                             return
@@ -2273,7 +2474,7 @@ class RelayHub:
                                 self._notify_job(job)
                                 return
                         else:
-                            # No healthy alternate Gemini profile remains -> fall back directly to ChatGPT (6.2 Astra Pro)
+                            # No healthy alternate Gemini profile remains -> fall back directly to ChatGPT (6.3 Astra Pro)
                             gpt_alts = self.find_alternate_profiles(
                                 "chatgpt",
                                 exclude_client_ids=None,
@@ -2297,7 +2498,7 @@ class RelayHub:
                                 job.state = "dispatching"
                                 job.phase_detail = (
                                     f"Gemini blanket refusal on {active_cid} with no healthy Gemini backup; "
-                                    f"auto-routing directly to ChatGPT (6.2 Astra Pro) on {gpt_alts[0]}"
+                                    f"auto-routing directly to ChatGPT (6.3 Astra Pro) on {gpt_alts[0]}"
                                 )
                                 self._notify_job(job)
                                 return
@@ -2307,6 +2508,11 @@ class RelayHub:
             if ((job.model_downgrade_suspected or job.refusal_suspected) and job.expected_model)
             else job.model_label
         )
+        if (job.kind == "send" and job.expected_model == CHATGPT_WEB_MODEL
+                and not _matches_web_model({"model_label": job.model_label}, CHATGPT_WEB_MODEL)):
+            # A failed preflight can report a non-Pro toolbar. Keep the
+            # binding's previous requirement so the next send still checks it.
+            preserve_model = None
         if msg.get("thread_url"):
             incoming_url = str(msg["thread_url"])
             job.thread_url = incoming_url
@@ -2316,12 +2522,13 @@ class RelayHub:
             alias = job.target.get("alias")
             if alias and alias in self.bindings and not job.refusal_suspected:
                 old_url = str(self.bindings[alias].get("thread_url") or "")
-                old_norm = old_url.split("?")[0].split("#")[0].rstrip("/").lower()
-                new_norm = incoming_url.split("?")[0].split("#")[0].rstrip("/").lower()
+                old_norm = self._norm_thread_url(old_url)
+                new_norm = self._norm_thread_url(incoming_url)
                 old_is_perm = is_specific_conversation_url(old_norm) and "/c/local-chatgpt" not in old_norm
-                same_conv = old_norm and (new_norm == old_norm or new_norm.startswith(old_norm + "/"))
-                is_completed = ev == "completed"
-                if is_completed or (not old_is_perm) or same_conv:
+                # A completion may report a canonical conversation URL, but a
+                # temporary navigation back to home must not retire a valid one.
+                completed_conversation = ev == "completed" and is_specific_conversation_url(new_norm)
+                if completed_conversation or not old_is_perm or old_norm == new_norm:
                     self._upsert_binding(
                         alias,
                         site=msg.get("site") or job.site,
@@ -2381,8 +2588,9 @@ class RelayHub:
             if in_backup_pass:
                 # Merge newly downloaded backup files while ALWAYS preserving the original full primary reply!
                 merged_downloads: list[dict[str, Any]] = []
+                new_downloads: list[dict[str, Any]] = []
                 seen_dl_sigs: set[tuple[str, int]] = set()
-                for item in [*job._saved_primary_downloads, *raw_downloaded]:
+                for idx, item in enumerate([*job._saved_primary_downloads, *raw_downloaded]):
                     if not isinstance(item, dict):
                         continue
                     sig = (_normalize_attachment_basename(item.get("filename")), int(item.get("fileSize") or 0))
@@ -2390,6 +2598,8 @@ class RelayHub:
                         continue
                     seen_dl_sigs.add(sig)
                     merged_downloads.append(item)
+                    if idx >= len(job._saved_primary_downloads):
+                        new_downloads.append(item)
                 merged_debug = [
                     *job._saved_primary_download_debug,
                     {"backup_link_pass": True},
@@ -2426,8 +2636,9 @@ class RelayHub:
                         job,
                         save_md,
                         job._saved_primary_thoughts,
-                        merged_downloads,
+                        new_downloads,
                         merged_debug,
+                        preserve_attachments=True,
                     )
                     job.state = "done"
                     job.response_chars = len(final_markdown)
@@ -2481,9 +2692,28 @@ class RelayHub:
             )
             if can_auto_backup:
                 missing_names = ", ".join(x.get("filename") or "attachment" for x in broken_downloads[:6])
-                job._saved_primary_markdown = markdown
+                # The follow-up can fail at publication, transport, or browser
+                # dispatch. Persist the first answer before any of those awaits.
+                try:
+                    primary = self._write_output_files(
+                        job, markdown, msg.get("thoughts"), raw_downloaded, raw_dl_debug,
+                    )
+                except Exception as exc:
+                    job.state = "error"
+                    job.error = f"failed writing primary output_md: {exc}"
+                    job.finished_at = time.time()
+                    self._notify_job(job)
+                    return
+                job.response_chars = len(primary)
+                job.response_preview = primary[:400]
+                job._saved_primary_markdown = primary
                 job._saved_primary_thoughts = msg.get("thoughts")
-                job._saved_primary_downloads = raw_downloaded
+                # Keep the original download evidence for link checks only.
+                # The bytes and any extracted files are already on disk.
+                job._saved_primary_downloads = [
+                    {k: v for k, v in item.items() if k != "contentBase64"}
+                    for item in raw_downloaded if isinstance(item, dict)
+                ]
                 job._saved_primary_download_debug = raw_dl_debug
                 job._saved_primary_meta = {
                     "model_label": job.model_label,
@@ -2534,7 +2764,7 @@ class RelayHub:
                         )
                         job.phase_detail = (
                             f"saved markdown output — WARNING: Gemini likely hit token limit / text-AI refusal: "
-                            f"{job.refusal_reason} — route directly to ChatGPT (6.2 Astra Pro){alt_hint}"
+                            f"{job.refusal_reason} — route directly to ChatGPT (6.3 Astra Pro){alt_hint}"
                         )
                     else:
                         alt_hint = (
@@ -2570,7 +2800,7 @@ class RelayHub:
                     job.phase_detail = (
                         f"saved markdown output (auto-routed from {job.failover_from_site} "
                         f"on {job.failover_from_client_id} to {job.site} "
-                        f"({job.model_label or job.expected_model or '6.2 Astra Pro'}) on {job.client_id})"
+                        f"({job.model_label or job.expected_model or '6.3 Astra Pro'}) on {job.client_id})"
                     )
                 elif job.auto_failover_used and job.failover_from_client_id:
                     job.phase_detail = (
@@ -2579,8 +2809,8 @@ class RelayHub:
                     )
                 elif job.in_place_model_upgraded:
                     job.phase_detail = (
-                        f"saved markdown output (upgraded legacy 6 Pro thread in-place to "
-                        f"{job.model_label or '6.2 Astra Pro'})"
+                        f"saved markdown output (upgraded legacy ChatGPT thread in-place to "
+                        f"{job.model_label or '6.3 Astra Pro'})"
                     )
                 else:
                     job.phase_detail = "saved markdown output"
@@ -2595,6 +2825,17 @@ class RelayHub:
         elif ev == "failed":
             err_code = str(msg.get("error_code") or "") or None
             err_text = str(msg.get("error") or "unknown extension error")
+            # background.js sends this specific rejection before staging any files.
+            # A late failure from submit_turn has a tab ID or "sending" state.
+            if (not in_backup_pass and job.kind == "send" and job.state == "dispatching"
+                    and job.expected_model == CHATGPT_WEB_MODEL and not job._retried_selection
+                    and err_code == "model_mismatch" and not msg.get("model_label")
+                    and msg.get("tab_id") is None and err_text.endswith("active unknown. Nothing sent.")
+                    and job.target.get("alias") and expected_cid):
+                job._retry_selection = True
+                job.phase_detail = "No submission. Verifying the active model again in the same tab"
+                self._notify_job(job)
+                return
             if in_backup_pass:
                 self._finalize_primary_after_backup_failure(job, err_text)
                 return
@@ -2662,7 +2903,7 @@ class RelayHub:
                         job.state = "dispatching"
                         job.phase_detail = (
                             f"Gemini bootstrap refusal on {active_cid} with no healthy Gemini backup; "
-                            f"auto-routing directly to ChatGPT (6.2 Astra Pro) on {gpt_alts[0]}"
+                            f"auto-routing directly to ChatGPT (6.3 Astra Pro) on {gpt_alts[0]}"
                         )
                         self._notify_job(job)
                         return
@@ -2690,19 +2931,20 @@ class RelayHub:
             job.thinking_sec = pmeta["thinking_sec"]
         save_md = job._saved_primary_markdown or ""
         miss_names = ", ".join(x.get("filename") or "attachment" for x in job.failed_downloads[:6]) or "attachment"
+        job.attachment_download_failed = True
+        job.backup_link_requested = True
         try:
             final_markdown = self._write_output_files(
                 job,
                 save_md,
                 job._saved_primary_thoughts,
-                job._saved_primary_downloads,
+                [],
                 [*job._saved_primary_download_debug, {"backup_link_error": err_note}],
+                preserve_attachments=True,
             )
             job.state = "done"
             job.error = None
             job.error_code = None
-            job.attachment_download_failed = True
-            job.backup_link_requested = True
             job.response_chars = len(final_markdown)
             job.response_preview = final_markdown[:400]
             job.phase_detail = (
@@ -3070,12 +3312,16 @@ class RelayHub:
         thoughts: str | None,
         downloaded_files: list[dict[str, Any]] | None = None,
         download_debug: list[dict[str, Any]] | None = None,
+        *,
+        preserve_attachments: bool = False,
     ) -> str:
         out_path = normalize_local_path(job.output_md)
         placeholder_map: dict[str, Path] = {}
         collected = self._collect_downloaded_attachments(
             job, out_path, downloaded_files or [], placeholder_map=placeholder_map
         )
+        if preserve_attachments:
+            collected = [*job.downloaded_attachments, *collected]
         rewritten_md = markdown
         for placeholder, saved_path in placeholder_map.items():
             if placeholder in rewritten_md:
@@ -3104,6 +3350,9 @@ class RelayHub:
         else:
             body = rewritten_md + "\n"
         atomic_write_text(out_path, body)
+        # Hash the exact UTF-8 bytes written by atomic_write_text, including
+        # frontmatter, rewritten attachment links and the terminal newline.
+        job.response_sha256 = hashlib.sha256(body.encode("utf-8")).hexdigest()
 
         meta_path = out_path.with_suffix(out_path.suffix + ".meta.json")
         meta = {
@@ -3114,6 +3363,7 @@ class RelayHub:
             "thread_url": job.thread_url,
             "client_id": job.client_id,
             "expected_model": job.expected_model,
+            "select_effort": job.select_effort,
             "model_label": job.model_label,
             "turn_model_slug": job.turn_model_slug,
             "thinking_sec": job.thinking_sec,
@@ -3124,6 +3374,7 @@ class RelayHub:
             "refusal_suspected": job.refusal_suspected,
             "refusal_kind": job.refusal_kind,
             "refusal_reason": job.refusal_reason,
+            "tab_hidden_at_submit": job.tab_hidden_at_submit,
             "stream_stalled": job.stream_stalled,
             "stream_stall_reason": job.stream_stall_reason,
             "auto_failover_used": job.auto_failover_used,
@@ -3145,6 +3396,7 @@ class RelayHub:
             "downloaded_attachments": collected,
             "output_md": str(out_path),
             "response_chars": len(rewritten_md),
+            "response_sha256": job.response_sha256,
             "duration_sec": round(time.time() - job.created_at, 1),
             "captured_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         }
@@ -3210,10 +3462,14 @@ class RelayHub:
                 raise ValueError(
                     f"unknown tab alias {alias!r}; available aliases: {sorted(self.bindings.keys())}"
                 )
+            if target.get("client_id") and b.get("client_id") and target["client_id"] != b["client_id"]:
+                raise ValueError("Requested profile conflicts with the bound alias. Use a dedicated alias.")
             if not target.get("site"):
                 target["site"] = b.get("site")
             if target.get("tab_id") is None:
                 target["tab_id"] = b.get("tab_id")
+            if not target.get("client_id") and b.get("client_id"):
+                target["client_id"] = b["client_id"]
             if not target.get("thread_url"):
                 target["thread_url"] = b.get("thread_url")
         if target.get("thread_url") and not target.get("site"):
@@ -3239,6 +3495,7 @@ class RelayHub:
                 "alias": req.get("alias"),
                 "site": req.get("site"),
                 "tab_id": req.get("tab_id"),
+                "client_id": req.get("client_id"),
                 "thread_url": req.get("thread_url"),
                 "open_new_tab": bool(req.get("open_new_tab", False)),
             }
@@ -3257,6 +3514,7 @@ class RelayHub:
         prompt = str(req.get("prompt") or "")
         repo_context: dict[str, Any] | None = None
         repo_context_injected = False
+        review_root = None
         if kind == "send":
             attachments = load_attachments(
                 md_files,
@@ -3276,12 +3534,20 @@ class RelayHub:
                 candidate_repo_paths.append(resolved_out)
             if req.get("cwd"):
                 candidate_repo_paths.append(str(req["cwd"]))
-            prompt, repo_context, repo_context_injected = maybe_prepend_repo_context(
-                prompt,
-                candidate_paths=candidate_repo_paths,
-                has_attachments=bool(attachments),
-                enabled=bool(req.get("include_repo_context", True)),
+            review_root = review_publish.review_root(
+                requested=req.get("codex_review") is True,
+                codex_client=req.get("codex_client") is True,
+                project=normalize_local_path(req["repo_dir"]) if req.get("repo_dir") else None,
+                files=[Path(resolved_out), *(normalize_local_path(p) for p in md_files)],
+                alias=target.get("alias"),
             )
+            if review_root is None:
+                prompt, repo_context, repo_context_injected = maybe_prepend_repo_context(
+                    prompt,
+                    candidate_paths=candidate_repo_paths,
+                    has_attachments=bool(attachments),
+                    enabled=bool(req.get("include_repo_context", True)),
+                )
             if mode == "inline" and attachments:
                 prompt = build_inline_bundle(prompt, attachments)
                 attachments = []
@@ -3303,12 +3569,29 @@ class RelayHub:
         alias_name = target.get("alias")
         if alias_name and alias_name in self.bindings:
             bound_model = self.bindings[alias_name].get("model_label")
-        expected_model = (str(req.get("expected_model")).strip() if req.get("expected_model") else None) or (
-            str(bound_model).strip() if bound_model else None
-        )
+        requested_model = str(req.get("expected_model") or req.get("model") or "").strip()
+        expected_model = requested_model or (str(bound_model).strip() if bound_model else None)
+        if kind == "send" and target.get("site") != "gemini" and expected_model:
+            # Retain generic '6 Pro' here: the optional same-thread upgrade
+            # below is distinct from a required Astra review.
+            expected_model = normalize_chatgpt_web_model(expected_model, explicit=True)
+        if review_root is not None and target.get("site") != "gemini":
+            expected_model = CHATGPT_WEB_MODEL
 
         payload_bytes = len(prompt.encode("utf-8")) + sum(int(a.get("sizeBytes") or 0) for a in attachments)
         job_id = uuid.uuid4().hex[:16]
+        pin = None
+        if "review_id" in req:
+            job_id = req["review_id"]
+            if (not review_root or target.get("site") != "chatgpt" or not target.get("alias")
+                    or not isinstance(job_id, str) or not re.fullmatch(r"[a-f0-9]{16}", job_id)):
+                raise ValueError("Pinned review requires a valid review ID and a ChatGPT binding")
+            if job_id in self.jobs or (JOBS_DIR / f"{job_id}.json").exists():
+                raise ValueError("Review already reserved. Recover by job ID.")
+            pin = (str(req.get("expected_repo", "")).lower(), str(req.get("expected_branch", "")),
+                   str(req.get("expected_commit", "")))
+            if not all(pin) or not re.fullmatch(r"[a-f0-9]{40}", pin[2]):
+                raise ValueError("Missing review repository, branch or commit")
         now = time.time()
         job = RelayJob(
             job_id=job_id,
@@ -3335,14 +3618,17 @@ class RelayHub:
             tab_id=target.get("tab_id"),
             thread_url=target.get("thread_url"),
             expected_model=expected_model,
+            select_effort=("max" if expected_model == CHATGPT_WEB_MODEL
+                           else req.get("select_effort") or req.get("effort")),
             auto_failover=bool(req.get("auto_failover", True)),
             auto_retry_broken_downloads=bool(req.get("auto_retry_broken_downloads", True)),
             repo_context=repo_context,
             repo_context_injected=repo_context_injected,
             _payload_attachments=attachments,
             _payload_bytes=payload_bytes,
+            _review_root=review_root, _review_pin=pin,
             _pre_send_is_fresh=(kind == "send") and (not is_specific_conversation_url(target.get("thread_url"))),
-            _explicit_expected_model=bool(req.get("expected_model")),
+            _explicit_expected_model=bool(requested_model),
         )
         self.jobs[job_id] = job
         self._persist_job(job)
@@ -3370,6 +3656,8 @@ class RelayHub:
         target_url = "https://gemini.google.com/app" if eff_target_site == "gemini" else "https://chatgpt.com/"
         def_model, def_effort = default_model_and_effort_for_site(eff_target_site)
         exp_model = def_model if cross_site else (job.expected_model or def_model)
+        if eff_target_site == "chatgpt":
+            exp_model = normalize_chatgpt_web_model(exp_model, explicit=job._explicit_expected_model)
         eff = def_effort if cross_site else (
             "max" if (exp_model and re.search(r"\bpro\b|neon", exp_model, re.I)) else def_effort
         )
@@ -3392,7 +3680,7 @@ class RelayHub:
             return None
 
         if not res.get("waiting_human"):
-            first_matches = bool(res.get("model_matches", True))
+            first_matches = _matches_web_model(res, exp_model)
             self._record_profile_model(
                 new_client.client_id,
                 eff_target_site,
@@ -3431,7 +3719,7 @@ class RelayHub:
                     except Exception:
                         continue
                     if alt_res.get("ok") and not alt_res.get("waiting_human"):
-                        alt_ok = bool(alt_res.get("model_matches", True))
+                        alt_ok = _matches_web_model(alt_res, exp_model)
                         self._record_profile_model(
                             alt_c.client_id,
                             eff_target_site,
@@ -3454,6 +3742,8 @@ class RelayHub:
                         except Exception:
                             pass
 
+        if exp_model == CHATGPT_WEB_MODEL and (res.get("waiting_human") or not _matches_web_model(res, exp_model)):
+            return None
         new_tab_id = res.get("tab_id")
         new_url = res.get("url") or target_url
         new_model = res.get("model_label") or exp_model
@@ -3462,10 +3752,11 @@ class RelayHub:
         job.target["tab_id"] = new_tab_id
         job.target["thread_url"] = new_url
         job.target["client_id"] = new_client.client_id
+        job.expected_model = exp_model
+        job.select_effort = eff
         if cross_site:
             # Never hijack a Gemini alias binding to point to ChatGPT!
             job.target.pop("alias", None)
-            job.expected_model = exp_model
             job.failover_from_site = orig_site
             job.fallback_site = eff_target_site
         job.site = job.target["site"]
@@ -3491,48 +3782,29 @@ class RelayHub:
             await self.broadcast_bindings()
         return new_client
 
-    @staticmethod
-    def _ext_version_tuple(client: ExtClient | None) -> tuple[int, ...]:
-        raw = str((client.info if client else {}).get("version") or "").strip()
-        parts: list[int] = []
-        for tok in raw.split(".")[:4]:
-            m = re.match(r"(\d+)", tok)
-            if not m:
-                break
-            parts.append(int(m.group(1)))
-        return tuple(parts)
-
     async def _maybe_inplace_upgrade_chatgpt_legacy_pro(
         self,
         job: RelayJob,
         client: ExtClient,
     ) -> bool:
-        """Auto-upgrade a legacy ChatGPT '6 Pro' thread in-place to '6.2 Astra Pro' (max) on the SAME
-        account before sending (zero context loss!).
-
-        Safety guards:
-        - Only runs on ChatGPT send jobs when caller did NOT explicitly pin `expected_model`.
-        - Only triggers when bound/expected model is legacy '6 Pro' (leaves intentional non-Pro models like
-          '6.2 极高' or '6 Luna 最高' untouched).
-        - Requires extension >= 1.3.18 (first version with Astra matching).
-        - Skips immediately (0ms overhead) if this Chrome profile is already cached as lacking '6.2 Astra Pro'.
-        - If the account lacks '6.2 Astra Pro', caches that fact and restores '6 Pro' if model ever drifted.
-        """
-        if job.kind != "send" or (job.site or "").lower() != "chatgpt":
-            return False
-        if job._explicit_expected_model:
-            return False
-        if self._ext_version_tuple(client) < (1, 3, 18):
+        """Migrate old aliases on their original profile, retaining the existing conversation."""
+        if job.kind != "send" or job.site != "chatgpt" or job.target.get("open_new_tab"):
             return False
 
         alias = job.target.get("alias")
         bound_model = (self.bindings.get(alias) or {}).get("model_label") if alias else None
-        cur_model = str(job.expected_model or bound_model or "").strip()
-        if not cur_model or not re.fullmatch(r"(?:gpt[-\s]*)?6\s+pro", cur_model, re.I):
+        cur_model = str(bound_model or job.expected_model or "").strip()
+        required = job.expected_model == CHATGPT_WEB_MODEL
+        if not required and (job._explicit_expected_model or not client.info.get("astra_pro_guard")):
+            return False
+        if (not cur_model or normalize_chatgpt_web_model(cur_model) != CHATGPT_WEB_MODEL
+                or _matches_web_model({"model_label": cur_model}, CHATGPT_WEB_MODEL)):
             return False
 
-        target_model = "6.2 Astra Pro"
-        if self._profile_model_affinity(client.client_id, "chatgpt", target_model) == 0:
+        target_model = CHATGPT_WEB_MODEL
+        # A cached selector failure ranks fresh threads. Always check the
+        # actual model in a bound conversation before deciding it is unavailable.
+        if not required and self._profile_model_affinity(client.client_id, "chatgpt", target_model) == 0:
             return False
 
         rpc_params: dict[str, Any] = {
@@ -3556,27 +3828,27 @@ class RelayHub:
         try:
             res = await self.rpc_extension("select_model", rpc_params, timeout=15.0, client=client)
         except Exception:
-            return False
-        if not res.get("ok"):
+            if required:
+                raise
             return False
 
         sel = res.get("result") if isinstance(res.get("result"), dict) else res
         after_model = str(sel.get("afterModel") or res.get("model_label") or "").strip()
-        if res.get("tab_id") is not None:
-            job.target = dict(job.target)
-            job.target["tab_id"] = int(res["tab_id"])
-            job.tab_id = int(res["tab_id"])
-
-        upgraded = bool(re.search(r"(?<![.\d])6\.2(?![.\d]).*\bastra\b.*\bpro\b", after_model, re.I))
+        upgraded = bool(res.get("ok")) and _matches_web_model(res, target_model)
         self._record_profile_model(
             client.client_id,
             "chatgpt",
             actual_model=after_model or None,
             requested_model=target_model,
-            model_matches=upgraded,
+            model_matches=upgraded if after_model else None,
         )
         if upgraded:
+            if res.get("tab_id") is not None:
+                job.target = dict(job.target)
+                job.target["tab_id"] = int(res["tab_id"])
+                job.tab_id = int(res["tab_id"])
             job.expected_model = target_model
+            job.select_effort = "max"
             job.model_label = after_model
             job.in_place_model_upgraded = True
             if alias and alias in self.bindings:
@@ -3588,7 +3860,10 @@ class RelayHub:
                 await self.broadcast_bindings()
             return True
 
-        # Safety: if this account lacks 6.2 Astra Pro and dropdown somehow drifted off Pro, restore 6 Pro
+        if required or (after_model and normalize_chatgpt_web_model(after_model, explicit=True) == target_model):
+            raise RuntimeError(f"Cannot verify {target_model} on this thread (detected {after_model!r}). "
+                               "No prompt sent. Select a compatible profile or roll over.")
+        # A non-Astra caller's implicit generic Pro preference is best effort.
         if after_model and not re.search(r"\bpro\b", after_model, re.I):
             try:
                 restore_params = dict(rpc_params)
@@ -3600,9 +3875,8 @@ class RelayHub:
         return False
 
     async def _run_job(self, job: RelayJob) -> None:
-        lock = self._get_lock(self._lock_key(job.target))
         try:
-            async with lock:
+            async with self._claim_target(job):
                 if job.state == "cancelled":
                     return
                 try:
@@ -3657,7 +3931,7 @@ class RelayHub:
                             job.state = "dispatching"
                             job.phase_detail = (
                                 f"Target Gemini profile {old_cid} is in cooldown with no healthy Gemini backup; "
-                                f"pre-routing fresh thread directly to ChatGPT (6.2 Astra Pro) on {gpt_alts[0]}"
+                                f"pre-routing fresh thread directly to ChatGPT (6.3 Astra Pro) on {gpt_alts[0]}"
                             )
                             self._notify_job(job)
                             switched_client = await self._auto_failover_open_tab(
@@ -3670,11 +3944,35 @@ class RelayHub:
                             if switched_client is not None:
                                 chosen_client = switched_client
 
-                # Same-account zero-context-loss in-place upgrade: legacy ChatGPT '6 Pro' -> '6.2 Astra Pro' (max)
-                await self._maybe_inplace_upgrade_chatgpt_legacy_pro(job, chosen_client)
-
                 for _attempt in range(3):
                     is_backup_pass = job._backup_link_attempted and job._saved_primary_markdown is not None
+                    if job.kind == "send" and job.expected_model == CHATGPT_WEB_MODEL:
+                        if chosen_client.info.get("astra_pro_guard") is not True:
+                            raise RuntimeError(
+                                f"{CHATGPT_WEB_MODEL} requires the updated Web MD Relay extension "
+                                "with astra_pro_guard. Reload the extension in this Chrome profile."
+                            )
+                        job.select_effort = "max"
+                    if not is_backup_pass:
+                        await self._maybe_inplace_upgrade_chatgpt_legacy_pro(job, chosen_client)
+                    # Inside the per-thread lock, after model checks. Queued reviews
+                    # and short follow-ups must not reuse an earlier push receipt.
+                    wire_prompt = job._backup_link_prompt if is_backup_pass else job.prompt
+                    if job._review_root is not None:
+                        job.state = "dispatching"
+                        job.phase_detail = "Pushing review commit and verifying GitHub branch"
+                        self._notify_job(job)
+                        kwargs = {"pin": job._review_pin} if job._review_pin else {}
+                        context = await asyncio.to_thread(review_publish.publish, job._review_root, **kwargs)
+                        if job.state == "cancelled":
+                            return
+                        if not job._review_pin:
+                            # An automatic follow-up is part of this review.
+                            # Never publish a later HEAD on its behalf.
+                            job._review_pin = (context["repo_url"].lower(), context["branch"], context["commit"])
+                        job.repo_context = context
+                        job.repo_context_injected = True
+                        wire_prompt = review_publish.with_header(wire_prompt, context)
                     self._job_clients[job.job_id] = chosen_client.client_id
                     job.client_id = chosen_client.client_id
                     job.state = "dispatching"
@@ -3685,7 +3983,7 @@ class RelayHub:
                         )
                     elif job.auto_failover_used and job.failover_from_site and job.failover_from_site != job.site:
                         job.phase_detail = (
-                            f"dispatching to {job.site} ({job.expected_model or '6.2 Astra Pro'}) on {chosen_client.client_id} "
+                            f"dispatching to {job.site} ({job.expected_model or '6.3 Astra Pro'}) on {chosen_client.client_id} "
                             f"(auto-routed from {job.failover_from_site} on {job.failover_from_client_id})"
                         )
                     elif job.auto_failover_used and job.failover_from_client_id:
@@ -3725,7 +4023,9 @@ class RelayHub:
                         "job_id": job.job_id,
                         "kind": job.kind,
                         "target": job.target,
-                        "prompt": job._backup_link_prompt if is_backup_pass else job.prompt,
+                        "expected_model": job.expected_model,
+                        "select_effort": job.select_effort,
+                        "prompt": wire_prompt,
                         "mode": "inline" if is_backup_pass else job.mode,
                         "attachments": wire_atts,
                         "uploaded_filenames": [Path(p).name for p in job.attachment_paths],
@@ -3745,6 +4045,23 @@ class RelayHub:
                     retry_dispatch = False
                     deadline = time.time() + eff_timeout + 30.0
                     while job.state not in {"done", "error", "cancelled"}:
+                        if job._retry_selection:
+                            job._retry_selection = False
+                            job._retried_selection = True
+                            await asyncio.sleep(0.6)
+                            if job.state != "dispatching":
+                                continue
+                            checked = await self.rpc_extension(
+                                "select_model", {**job.target, "model": CHATGPT_WEB_MODEL, "effort": "max"},
+                                timeout=15.0, client=chosen_client)
+                            if job.state != "dispatching":
+                                continue
+                            if not checked.get("ok") or not _matches_web_model(checked, CHATGPT_WEB_MODEL):
+                                job.error_code = "model_mismatch"
+                                raise RuntimeError(f"Could not verify {CHATGPT_WEB_MODEL} on recheck. Nothing sent.")
+                            # Same payload, job ID, client and alias, still under the thread lock.
+                            await chosen_client.ws.send_json(payload)
+                            continue
                         if job._backup_link_pending:
                             job._backup_link_pending = False
                             job._backup_link_attempted = True
@@ -3853,6 +4170,10 @@ class RelayHub:
                 job.finished_at = time.time()
                 self._notify_job(job)
         except Exception as exc:
+            if (job._backup_link_attempted and job._saved_primary_markdown is not None
+                    and job.state not in {"done", "error", "cancelled"}):
+                self._finalize_primary_after_backup_failure(job, str(exc))
+                return
             job.state = "error"
             job.error = f"daemon error: {exc}"
             job.finished_at = time.time()
@@ -3910,10 +4231,9 @@ class RelayHub:
             title = str(t.get("title") or "").strip()
             if not title:
                 continue
-            cid = str(t.get("client_id") or "")
-            tid = t.get("tab_id")
-            if cid and tid is not None:
-                tab_title_by_key[(cid, int(tid))] = title
+            tab = self._tab_key(t.get("client_id"), t.get("tab_id"))
+            if tab:
+                tab_title_by_key[tab] = title
             nu = self._norm_thread_url(t.get("url"))
             if nu and is_specific_conversation_url(nu):
                 tab_title_by_url[nu] = title
@@ -3926,12 +4246,12 @@ class RelayHub:
             title = ""
             j_cid = str(j.client_id or j.target.get("client_id") or "")
             j_tid = j.tab_id if j.tab_id is not None else j.target.get("tab_id")
-            if j_cid and j_tid is not None:
-                title = tab_title_by_key.get((j_cid, int(j_tid)), "")
-            if not title:
-                nu = self._norm_thread_url(j.thread_url or j.target.get("thread_url"))
-                if nu:
-                    title = tab_title_by_url.get(nu, "")
+            tab = self._tab_key(j_cid, j_tid)
+            nu = self._norm_thread_url(j.thread_url or j.target.get("thread_url"))
+            if is_specific_conversation_url(nu):
+                title = tab_title_by_url.get(nu, "")
+            elif tab:
+                title = tab_title_by_key.get(tab, "")
             if not title:
                 al = j.target.get("alias")
                 if al and al in self.bindings:
@@ -3956,12 +4276,7 @@ class RelayHub:
             ts = float(j.finished_at or j.updated_at or j.created_at or 0.0)
             if ts <= 0:
                 continue
-            for a in self._find_matching_binding_aliases(
-                alias=j.target.get("alias"),
-                thread_url=j.thread_url or j.target.get("thread_url"),
-                client_id=j.client_id or j.target.get("client_id"),
-                tab_id=j.tab_id if j.tab_id is not None else j.target.get("tab_id"),
-            ):
+            for a in self._job_binding_aliases(j):
                 rec = binding_activity.get(a)
                 if rec is None:
                     continue
@@ -3986,6 +4301,8 @@ class RelayHub:
             "connected_profiles": [
                 {
                     "client_id": c.client_id,
+                    "astra_pro_guard": c.info.get("astra_pro_guard") is True,
+                    "version": c.info.get("version"),
                     "tabs_count": len(c.tabs),
                     "sites": sorted({str(t.get("site")) for t in c.tabs if t.get("site")}),
                     "last_seen_sec_ago": round(time.time() - c.last_seen, 1),
@@ -4062,6 +4379,7 @@ class RelayServer:
     async def serve_forever(self) -> None:
         await self.start()
         ensure_state_dir()
+        self.hub.mark_interrupted_jobs()
         PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
         try:
             await self._stop_event.wait()
@@ -4288,16 +4606,23 @@ class RelayServer:
             matched_client_id = body.get("client_id")
             # Look up metadata from open tabs if tab_id or thread_url given
             tabs = await self.hub.refresh_tabs()
-            for t in tabs:
-                if (tab_id is not None and t.get("tab_id") == tab_id) or (
-                    thread_url and t.get("url") and t["url"].startswith(thread_url)
-                ):
-                    tab_id = t.get("tab_id")
-                    thread_url = thread_url or t.get("url")
-                    site = site or t.get("site")
-                    title = title or t.get("title", "")
-                    matched_client_id = matched_client_id or t.get("client_id")
-                    break
+            matches = [t for t in tabs
+                       if (not matched_client_id or matched_client_id == t.get("client_id"))
+                       and (not site or site == t.get("site"))
+                       and (tab_id is None or t.get("tab_id") == tab_id)
+                       and (not thread_url or self.hub._norm_thread_url(t.get("url")) == self.hub._norm_thread_url(thread_url))]
+            if tab_id is None and not thread_url:
+                matches = []
+            if len(matches) > 1 or (not matches and (tab_id is not None or not is_specific_conversation_url(thread_url))):
+                await write_http_response(writer, 400, "Bad Request", {"error": "Supply a unique matching tab_id and client_id or exact conversation URL"})
+                return
+            if matches:
+                t = matches[0]
+                tab_id = t.get("tab_id")
+                thread_url = thread_url or t.get("url")
+                site = site or t.get("site")
+                title = title or t.get("title", "")
+                matched_client_id = matched_client_id or t.get("client_id")
             if not thread_url and tab_id is None:
                 await write_http_response(writer, 400, "Bad Request", {"error": "tab_id or thread_url is required"})
                 return
@@ -4347,6 +4672,7 @@ class RelayServer:
                 target = self.hub.resolve_target(
                     {
                         "alias": body.get("alias"),
+                        "client_id": body.get("client_id"),
                         "site": body.get("site"),
                         "tab_id": body.get("tab_id"),
                         "thread_url": body.get("thread_url"),
@@ -4354,7 +4680,13 @@ class RelayServer:
                 )
                 target["model"] = body.get("model")
                 target["effort"] = body.get("effort")
+                if target.get("site") != "gemini" and target["model"]:
+                    target["model"] = normalize_chatgpt_web_model(target["model"], explicit=True)
+                    if target["model"] == CHATGPT_WEB_MODEL:
+                        target["effort"] = "max"
                 res = await self.hub.rpc_extension("select_model", target, timeout=25.0)
+                if target["model"] == CHATGPT_WEB_MODEL and not _matches_web_model(res, target["model"]):
+                    res = {**res, "ok": False, "error": res.get("error") or f"Could not verify {CHATGPT_WEB_MODEL}"}
                 await write_http_response(writer, 200, "OK", res)
             except Exception as exc:
                 await write_http_response(writer, 400, "Bad Request", {"error": str(exc)})
@@ -4390,6 +4722,7 @@ class RelayServer:
                 target = self.hub.resolve_target(
                     {
                         "alias": body.get("alias"),
+                        "client_id": body.get("client_id"),
                         "site": body.get("site"),
                         "tab_id": body.get("tab_id"),
                         "thread_url": body.get("thread_url"),
@@ -4401,8 +4734,13 @@ class RelayServer:
                 await write_http_response(writer, 400, "Bad Request", {"error": str(exc)})
             return
 
-        if method == "POST" and path in ("/api/send", "/api/read_last"):
-            kind = "send" if path == "/api/send" else "read_last"
+        if method == "POST" and path in ("/api/send", "/api/codex-review", "/api/pinned-review", "/api/read_last"):
+            kind = "read_last" if path == "/api/read_last" else "send"
+            if path == "/api/pinned-review" and not body.get("review_id"):
+                await write_http_response(writer, 400, "Bad Request", {"error": "Missing review_id"})
+                return
+            if path in ("/api/codex-review", "/api/pinned-review"):
+                body["codex_review"] = True
             try:
                 job = await self.hub.submit_job(body, kind=kind)
                 wait_sec = float(body.get("wait_seconds", 0.0) or 0.0)

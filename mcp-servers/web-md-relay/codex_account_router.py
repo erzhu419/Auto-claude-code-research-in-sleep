@@ -53,6 +53,9 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tupl
 ACCOUNTS_ROOT_DEFAULT = Path.home() / ".codex-accounts"
 POOL_WILDCARD_KEY = "*"
 CACHE_TTL_DEFAULT_SEC = 60.0
+# A usage-limit response can precede an updated quota snapshot. Give the
+# provider time to converge without treating a transient limit as a week-long ban.
+QUOTA_EXHAUSTED_TTL_SEC = 300.0
 RESERVATION_TTL_DEFAULT_SEC = 7200.0
 CREDITS_GUARD_USED_PCT = 97.0
 MANUAL_REDEEM_MIN_USED_PCT = 50.0
@@ -109,9 +112,9 @@ EXEC_VALUE_OPTS = {
 }
 PASSTHROUGH_SUBCOMMANDS = {
     "help", "login", "logout", "doctor", "features", "completion",
-    "app-server", "mcp", "plugin", "update", "sandbox", "debug",
+    "app", "mcp", "plugin", "update", "sandbox",
     "apply", "archive", "delete", "unarchive", "queue",
-    "agents", "cloud", "exec-server", "remote-control",
+    "agents", "exec-server",
     "migrate-rollouts", "migrate-nfs-db",
 }
 THREAD_BOUND_SUBCOMMANDS = {"resume", "fork"}
@@ -393,7 +396,7 @@ class ScoredAccount:
 
 @dataclasses.dataclass
 class ParsedCodexArgv:
-    kind: str  # passthrough | exec_new | resume | fork | interactive | unknown_subcmd
+    kind: str  # passthrough | exec_new | resume | fork | interactive | app_server | mcp_server | service | unknown_subcmd
     thread_id: Optional[str] = None
     is_last: bool = False
     is_ephemeral: bool = False
@@ -535,6 +538,46 @@ def _parse_thread_bound_tail(
     )
 
 
+def _classify_server_command(subcmd: str, tail: Sequence[str]) -> str:
+    """Separate stdio hosts, other listeners and one-shot requests from management calls."""
+    words: List[str] = []
+    listen = "stdio://"
+    tokens = iter(tail)
+    for tok in tokens:
+        if tok == "--":
+            break
+        if tok in ("-h", "--help", "-V", "--version"):
+            return "passthrough"
+        opt, eq, val = tok.partition("=")
+        if opt == "--listen":
+            listen = val if eq else next(tokens, "")
+        elif opt in GLOBAL_VALUE_OPTS or opt == "--code-mode-host" or opt.startswith("--ws-"):
+            if not eq:
+                next(tokens, None)
+        elif not tok.startswith("-") and len(words) < 2:
+            words.append(tok)
+
+    action = words[0] if words else ""
+    nested = words[1] if len(words) > 1 else ""
+    if action == "help":
+        return "passthrough"
+    if subcmd == "app-server":
+        if action == "daemon":
+            return "service" if nested in ("start", "run", "restart") else "passthrough"
+        if action.startswith("generate-"):
+            return "passthrough"
+        return "app_server" if listen == "stdio://" else "service"
+    if subcmd == "mcp-server":
+        return "mcp_server"
+    if subcmd == "remote-control":
+        return "service" if action in ("", "start") else "passthrough"
+    if subcmd == "debug" and action == "app-server" and nested.startswith("send-message"):
+        return "exec_new"
+    if subcmd == "cloud" and action == "exec":
+        return "exec_new"
+    return "passthrough"
+
+
 def parse_codex_argv(argv: Sequence[str]) -> ParsedCodexArgv:
     """Parse Codex CLI argv cleanly (R1-08): handles global flags, exec help/resume/fork, unknown cmds."""
     args = list(argv)
@@ -572,7 +615,9 @@ def parse_codex_argv(argv: Sequence[str]) -> ParsedCodexArgv:
         i += 1
         break
 
-    if subcmd is None:
+    # A quoted sentence or non-ASCII prompt cannot be a Codex subcommand.
+    # For ambiguous single-word ASCII prompts, `codex -- prompt` remains explicit.
+    if subcmd is None or not subcmd.isascii() or any(c.isspace() for c in subcmd):
         return ParsedCodexArgv(
             kind="interactive",
             effective_cwd=effective_cwd,
@@ -583,6 +628,15 @@ def parse_codex_argv(argv: Sequence[str]) -> ParsedCodexArgv:
     if subcmd in PASSTHROUGH_SUBCOMMANDS:
         return ParsedCodexArgv(kind="passthrough", subcommand=subcmd)
 
+    if subcmd in ("app-server", "mcp-server", "remote-control", "cloud", "debug"):
+        return ParsedCodexArgv(
+            kind=_classify_server_command(subcmd, args[i:]),
+            effective_cwd=effective_cwd,
+            reasoning_effort=effort,
+            job_size=effort_to_job_size(effort),
+            subcommand=subcmd,
+        )
+
     if subcmd in THREAD_BOUND_SUBCOMMANDS:
         return _parse_thread_bound_tail(
             args, i, kind=subcmd, effective_cwd=effective_cwd, effort=effort
@@ -590,6 +644,11 @@ def parse_codex_argv(argv: Sequence[str]) -> ParsedCodexArgv:
 
     if subcmd in ("exec", "e", "review"):
         if subcmd == "review":
+            for tok in args[i:]:
+                if tok == "--":
+                    break
+                if tok in ("-h", "--help"):
+                    return ParsedCodexArgv(kind="passthrough", subcommand="review")
             return ParsedCodexArgv(
                 kind="exec_new",
                 effective_cwd=effective_cwd,
@@ -1042,6 +1101,82 @@ def load_cache(accounts_root: Path) -> Dict[str, AccountSnapshot]:
     return out
 
 
+def _quota_holds_unlocked(root: Path, now: float) -> Dict[str, Dict[str, Any]]:
+    """Return valid, unexpired holds. All readers and writers hold pool.lock."""
+    raw = _read_json(get_state_dir(root) / "quota_exhausted.json", {})
+    if not isinstance(raw, dict):
+        return {}
+    holds = {}
+    for alias, entry in raw.items():
+        until = entry.get("until") if isinstance(entry, dict) else None
+        if (isinstance(until, (int, float)) and not isinstance(until, bool)
+                and now < until <= now + QUOTA_EXHAUSTED_TTL_SEC):
+            holds[alias] = entry
+    return holds
+
+
+def _profile_quota_id(home: Path) -> Optional[str]:
+    """Check only the profile's account ID when a quota snapshot may be stale."""
+    doc = _read_json(home / "auth.json", {})
+    tokens = doc.get("tokens") if isinstance(doc, dict) else None
+    identity = tokens.get("account_id") if isinstance(tokens, dict) else None
+    return identity.strip() if isinstance(identity, str) and identity.strip() else None
+
+
+def mark_quota_exhausted(root: Path, alias: str, *, reset_at: Optional[float] = None) -> None:
+    """Briefly suppress a definitively limited profile across workers and cache refreshes.
+
+    reset_at is Unix time in seconds. A known imminent reset shortens the hold.
+    A missing or malformed reset cannot cause an indefinite hold.
+    """
+    if (not isinstance(alias, str) or not alias.strip() or "\0" in alias
+            or alias != Path(alias).name or alias == ".."):
+        raise ValueError("Expected one isolated account alias")
+    with pool_lock(root):
+        now = time.time()
+        until = now + QUOTA_EXHAUSTED_TTL_SEC
+        if (isinstance(reset_at, (int, float)) and not isinstance(reset_at, bool)
+                and 0 < reset_at < until):
+            if reset_at <= now:
+                return
+            until = reset_at
+        holds = _quota_holds_unlocked(root, now)
+        # Preserve identity across cache invalidation or profile removal.
+        cached = load_cache(root).get(alias)
+        identity = cached.account_id if cached else None
+        if not isinstance(identity, str) or not identity.strip():
+            identity = _profile_quota_id(root / alias) or holds.get(alias, {}).get("account_id")
+        holds[alias] = {"until": until, "account_id": identity}
+        _atomic_write_json(get_state_dir(root) / "quota_exhausted.json", holds)
+
+
+def _excluded_quota_aliases_unlocked(
+    root: Path, snaps: Sequence[AccountSnapshot], excluded: set[str]
+) -> set[str]:
+    holds = _quota_holds_unlocked(root, time.time())
+    blocked = excluded.union(holds)
+    if not blocked:
+        return set()
+
+    # One account can have multiple isolated aliases. Compare both observed
+    # and current IDs so an out-of-date cache cannot hide a duplicate.
+    identities: Dict[str, set[str]] = {}
+    for alias, rec in holds.items():
+        identity = rec.get("account_id")
+        if isinstance(identity, str) and identity.strip():
+            identities.setdefault(alias, set()).add(identity.strip())
+    for snap in snaps:
+        if isinstance(snap.account_id, str) and snap.account_id.strip():
+            identities.setdefault(snap.alias, set()).add(snap.account_id.strip())
+    for alias, home in discover_accounts(root):
+        identity = _profile_quota_id(home)
+        if identity:
+            identities.setdefault(alias, set()).add(identity)
+    rejected_ids = {i for alias in blocked for i in identities.get(alias, ())}
+    blocked.update(alias for alias, ids in identities.items() if ids & rejected_ids)
+    return blocked
+
+
 def invalidate_cache(accounts_root: Path, alias: Optional[str] = None) -> None:
     with cache_lock(accounts_root):
         doc = _load_cache_doc_unlocked(accounts_root)
@@ -1269,6 +1404,8 @@ def _create_reservation_unlocked(
     pid: Optional[int] = None,
     ttl_sec: float = RESERVATION_TTL_DEFAULT_SEC,
     now: Optional[float] = None,
+    isolated: bool = False,
+    kind: Optional[str] = None,
 ) -> str:
     t_now = time.time() if now is None else float(now)
     p = _reservations_path(accounts_root)
@@ -1284,7 +1421,15 @@ def _create_reservation_unlocked(
         "created_at": t_now,
         "ttl_sec": float(ttl_sec),
     }
+    if kind in {"desktop_turn", "desktop_child"}:
+        kept[rid]["kind"] = kind
+    if isolated:
+        kept[rid]["isolated"] = True
     _atomic_write_json(p, kept)
+    if isolated:
+        # Account-specific desktop workers count against quota, but must never
+        # choose a new sticky account for the rest of the pool.
+        return rid
     # Preserve sticky primary account if a concurrent spill-over lands on a helper account
     # while the current sticky account still has active in-flight reservations.
     cur_active = _read_active_account_unlocked(accounts_root)
@@ -1304,11 +1449,13 @@ def reserve_for_alias(
     *,
     alias: str,
     job_size: str = "medium",
+    isolated: bool = False,
+    kind: Optional[str] = None,
 ) -> str:
     """Create a quota reservation for an explicit alias (e.g. pinned resume/fork, R1-11)."""
     cost = JOB_SIZE_COSTS.get(job_size, JOB_SIZE_COSTS["medium"])
     with pool_lock(accounts_root):
-        return _create_reservation_unlocked(accounts_root, alias=alias, cost=cost)
+        return _create_reservation_unlocked(accounts_root, alias=alias, cost=cost, isolated=isolated, kind=kind)
 
 
 def release_reservation(accounts_root: Path, reservation_id: Optional[str]) -> bool:
@@ -1320,7 +1467,7 @@ def release_reservation(accounts_root: Path, reservation_id: Optional[str]) -> b
         if isinstance(raw, dict) and reservation_id in raw:
             rec = raw.pop(reservation_id)
             _atomic_write_json(p, raw)
-            if isinstance(rec, dict) and rec.get("alias"):
+            if isinstance(rec, dict) and rec.get("alias") and not rec.get("isolated"):
                 _touch_active_account_unlocked(
                     accounts_root,
                     str(rec["alias"]),
@@ -2115,6 +2262,11 @@ def _effective_recovery_hours(
     return p_hrs
 
 
+# Inside the configured rescue window a final tick must also work on an
+# idle account. The server may still decline a reset (nothingToReset).
+FINAL_RESCUE_MINUTES = 10.0
+
+
 def evaluate_backup_auto_redeem(
     snapshots: Sequence[AccountSnapshot],
     *,
@@ -2318,8 +2470,10 @@ def evaluate_backup_auto_redeem(
                 candidates_b.sort(key=lambda item: item[0])
                 return candidates_b[0][1], "triggered_imminent_voucher_rescue"
 
-    # ── Trigger C: LAST_CHANCE_VOUCHER_RESCUE (final <= 30m before voucher death, recovers >= 50% used free quota!)
+    # Trigger C. Keep the ordinary savings thresholds until the final window.
     if policy.last_chance_voucher_minutes > 0.0:
+        confirmed = {(tx.get("alias"), tx.get("voucher_id")) for tx in txs
+                     if tx.get("state") == "CONFIRMED"}
         lc_min_used = max(1.0, float(policy.last_chance_min_used_pct))
         lc_min_reset = max(0.0, float(policy.last_chance_min_natural_reset_hours))
         candidates_c: List[Tuple[Tuple[Any, ...], AutoRedeemDecision]] = []
@@ -2328,23 +2482,28 @@ def evaluate_backup_auto_redeem(
                 continue
             if allowed_set is not None and s.alias not in allowed_set and (s.email or "") not in allowed_set:
                 continue
-            if s.alias in cooled_aliases:
-                continue
             if s.primary_used_pct is None or not _is_finite_number(s.primary_used_pct):
                 continue
             used = float(s.primary_used_pct)
-            if used < lc_min_used:
+            if used < 0:
                 continue
             cand_reset_hrs = _valid_primary_reset_hours(s)
-            if cand_reset_hrs is None or cand_reset_hrs < lc_min_reset:
-                continue
-            avail = _auto_eligible_vouchers(s, t_now)
+            avail = [v for v in _auto_eligible_vouchers(s, t_now)
+                     if v.id and (s.alias, v.id) not in confirmed]
             if not avail:
                 continue
             v0 = avail[0]
             mins_to_exp = (float(v0.expires_at or 0.0) - t_now) / 60.0
             if not (0.0 < mins_to_exp <= policy.last_chance_voucher_minutes):
                 continue
+            final = mins_to_exp <= FINAL_RESCUE_MINUTES
+            if not final and (s.alias in cooled_aliases or used < lc_min_used
+                              or cand_reset_hrs is None or cand_reset_hrs < lc_min_reset):
+                continue
+            # 0 means no future reset time available. The credit itself must
+            # still have a finite, strictly future expiration.
+            cand_reset_hrs = cand_reset_hrs or 0.0
+            rule = "final deadline, no usage floor" if final else f"usage floor {lc_min_used:.0f}%"
             dec = AutoRedeemDecision(
                 trigger="LAST_CHANCE_VOUCHER_RESCUE",
                 alias=s.alias,
@@ -2355,7 +2514,7 @@ def evaluate_backup_auto_redeem(
                 min_all_reset_hours=min_known_reset,
                 expected_demand_windows=float(expected_demand_windows),
                 reason=(
-                    f"LAST_CHANCE rescue: {s.alias} is {used:.0f}% used (>= {lc_min_used:.0f}%) with voucher {v0.id} "
+                    f"LAST_CHANCE rescue: {s.alias} is {used:.0f}% used ({rule}) with voucher {v0.id} "
                     f"expiring in {mins_to_exp:.1f} min (<= {policy.last_chance_voucher_minutes:.0f}m; "
                     f"natural reset {cand_reset_hrs:.1f}h away) — redeeming to recover +{used:.0f}% free quota before expiry"
                 ),
@@ -2940,8 +3099,28 @@ def pick_with_backup_auto_redeem(
     expected_auth_epoch: Optional[int] = None,
     before_consume_hook: Optional[Callable[[], None]] = None,
     respect_manual_override: bool = True,
+    require_free: bool = False,
+    excluded_aliases: Optional[set[str]] = None,
+    desktop_pin: Optional[str] = None,
+    reservation_kind: Optional[str] = None,
 ) -> Tuple[Optional[ScoredAccount], List[ScoredAccount], Optional[Dict[str, Any]], Optional[str]]:
-    """Pick optimal account with serialized full-pool re-probe, bound auth, and strict reservations."""
+    """Select an account. Retries exclude rejected identities and never consume vouchers."""
+    if excluded_aliases is not None and (
+        not isinstance(excluded_aliases, (set, frozenset))
+        or any(not isinstance(a, str) or not a.strip() for a in excluded_aliases)
+    ):
+        raise ValueError("excluded_aliases must be a set of account aliases")
+    excluded = set(excluded_aliases or ())
+    if desktop_pin is not None:
+        if not desktop_pin or desktop_pin in excluded:
+            return None, [], None, None
+        force_alias = desktop_pin
+        require_free = True
+        respect_manual_override = False
+        backup_policy = None
+    if excluded:
+        backup_policy = None
+    strict_headroom = reserve or require_free or bool(excluded)
     root = accounts_root or get_accounts_root()
     snaps, snap_gens = _probe_all_with_generations(root, use_cache=use_cache)
     if not snaps:
@@ -2959,17 +3138,36 @@ def pick_with_backup_auto_redeem(
         if stale_aliases:
             snaps, snap_gens = _probe_all_with_generations(root, use_cache=False)
 
-        manual_override = (
-            get_manual_override(root)
-            if (respect_manual_override and not force_alias)
-            else None
-        )
+        manual_override = get_manual_override(root) if respect_manual_override else None
+        # Status reads should continue to show the actual quota for all profiles.
+        blocked = _excluded_quota_aliases_unlocked(root, snaps, excluded) if strict_headroom else set()
+        if desktop_pin is not None:
+            if desktop_pin in blocked:
+                return None, [], None, None
+            snaps = [s for s in snaps if s.alias == desktop_pin and s.account_id]
+            if not snaps:
+                return None, [], None, None
+        if (blocked and manual_override and manual_override.get("mode") == "strict"
+                and manual_override.get("alias") in blocked):
+            return None, [], None, None
+        # A workspace or inherited env pin predates the operator's tui-top choice.
+        # It can still restrict voucher permissions, never grant them to a new alias.
+        if manual_override and force_alias and force_alias not in (
+            manual_override.get("alias"), manual_override.get("email")
+        ):
+            backup_policy = None
 
         if backup_policy and backup_policy.enabled:
             def _eval_redeem(
                 cur_snaps: Sequence[AccountSnapshot],
                 cur_txs: Sequence[Dict[str, Any]],
             ) -> Tuple[Optional[AutoRedeemDecision], str]:
+                if blocked:
+                    # Retain the full pool for the recovery and demand checks.
+                    cur_snaps = [
+                        dataclasses.replace(s, reset_credits=[]) if s.alias in blocked else s
+                        for s in cur_snaps
+                    ]
                 if force_alias:
                     return evaluate_backup_auto_redeem(
                         cur_snaps,
@@ -3098,8 +3296,10 @@ def pick_with_backup_auto_redeem(
                                             )
                                         return True, "ok"
 
+                                    # Trigger C rechecks both time windows with
+                                    # the fresh snapshot under the same lock.
                                     eff_tx_min_used_pct = (
-                                        backup_policy.last_chance_min_used_pct
+                                        0.0
                                         if decision.trigger == "LAST_CHANCE_VOUCHER_RESCUE"
                                         else backup_policy.min_used_pct_for_redeem
                                     )
@@ -3139,6 +3339,13 @@ def pick_with_backup_auto_redeem(
 
         now = time.time()
         reserved_map = _active_reserved_by_alias_unlocked(root, now)
+        admission_alias = None if manual_override else force_alias
+        if blocked:
+            if admission_alias and (admission_alias in blocked or any(
+                s.alias in blocked and s.email == admission_alias for s in snaps
+            )):
+                admission_alias = None
+            snaps = [s for s in snaps if s.alias not in blocked]
         tail_limit_pct = (
             max(CREDITS_GUARD_USED_PCT, float(backup_policy.min_used_pct_for_redeem))
             if (backup_policy and backup_policy.enabled)
@@ -3148,16 +3355,19 @@ def pick_with_backup_auto_redeem(
             snaps,
             now=now,
             job_size=job_size,
-            force_alias=force_alias,
+            force_alias=admission_alias,
             reserved_by_alias=reserved_map,
-            strict_headroom=reserve,  # Enforce Tier-1 headroom strictly when admitting live reservations (R1-11)
+            strict_headroom=strict_headroom,
             voucher_tail_limit_pct=tail_limit_pct,
         )
-        if not force_alias and manual_override is not None:
+        if (blocked or desktop_pin is not None) and best and best.tier != 1:
+            # An inherited force_alias must not bypass free-headroom admission.
+            best = None
+        if manual_override is not None:
             best, ranked = _apply_manual_override_to_ranking(
                 ranked,
                 manual_override,
-                strict_headroom=reserve,
+                strict_headroom=strict_headroom,
             )
         # Quiet-Window Account Stickiness: never switch away from the currently active account mid-burst
         # (e.g. between two consecutive benchmark questions or while another Codex CLI task is in flight)
@@ -3170,8 +3380,8 @@ def pick_with_backup_auto_redeem(
         #   - transition="quiet-window": waits for a pool-wide quiet gap (0 in-flight + idle >= quiet_sec)
         #     or old-account exhaustion before shifting new calls onto the pinned account.
         allow_quiet_stickiness = (
-            reserve
-            and not force_alias
+            strict_headroom
+            and not admission_alias
             and best is not None
             and (
                 manual_override is None
@@ -3198,6 +3408,8 @@ def pick_with_backup_auto_redeem(
                 alias=best.snapshot.alias,
                 cost=job_cost,
                 now=now,
+                isolated=desktop_pin is not None,
+                kind=reservation_kind,
             )
 
     return best, ranked, auto_redeem_event, reservation_id
@@ -3211,6 +3423,7 @@ def rescue_expiring_vouchers(
     min_used_pct: Optional[float] = None,
     min_reset_hours: Optional[float] = None,
     force_probe: bool = False,
+    timer_tick: bool = False,
     now: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Zero-overhead proactive last-chance rescue for vouchers about to expire (Trigger C).
@@ -3218,8 +3431,8 @@ def rescue_expiring_vouchers(
     Checks local quota_cache.json first; if every discovered account's cached earliest voucher
     expires beyond `max(120, 2 * last_chance_minutes)` minutes (and cache is <= 60 min old),
     exits immediately with 0 network probes. Otherwise acquires pool_lock, probes fresh, and
-    atomically rescues any eligible account in its final death window (`<= 30m`, `>= 50%` used,
-    natural reset `>= 12h` away).
+    rescues eligible accounts. The final 10 minutes within the enabled window
+    require no minimum demand, usage or natural reset distance.
     """
     root = accounts_root or get_accounts_root()
     t_now = time.time() if now is None else float(now)
@@ -3262,6 +3475,7 @@ def rescue_expiring_vouchers(
             doc = _load_cache_doc_unlocked(root)
             entries = doc.get("entries") or {}
         cache_complete = True
+        oldest_age = 0.0
         earliest_exp_min: Optional[float] = None
         for alias in discovered:
             raw = entries.get(alias)
@@ -3269,6 +3483,7 @@ def rescue_expiring_vouchers(
                 cache_complete = False
                 break
             fetched_at = float(raw.get("fetched_at") or 0.0)
+            oldest_age = max(oldest_age, t_now - fetched_at)
             if t_now - fetched_at > 3600.0:
                 cache_complete = False
                 break
@@ -3285,6 +3500,11 @@ def rescue_expiring_vouchers(
                     mins = (float(exp) - t_now) / 60.0
                     if mins > 0.0:
                         earliest_exp_min = mins if earliest_exp_min is None else min(earliest_exp_min, mins)
+        # A calendar tick every minute gives multiple retries near expiry.
+        # Outside the deadline keep the previous ten-minute probe cadence.
+        if (timer_tick and oldest_age < 600 and int(t_now // 60) % 10 and earliest_exp_min is not None
+                and earliest_exp_min > FINAL_RESCUE_MINUTES):
+            lookahead_min = FINAL_RESCUE_MINUTES
         if cache_complete and (earliest_exp_min is None or earliest_exp_min > lookahead_min):
             return {
                 "ok": True,
@@ -3376,7 +3596,7 @@ def rescue_expiring_vouchers(
                 alias=decision.alias,
                 home=home,
                 credit_id=decision.voucher.id,
-                min_used_pct=policy.last_chance_min_used_pct,
+                min_used_pct=0.0,  # _recheck_lc enforces the fresh time-dependent floor
                 dry_run=False,
                 force=False,
                 source="auto",
@@ -3906,11 +4126,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     p_rescue = sub.add_parser(
         "rescue-expiring",
-        help="Proactively rescue vouchers in their final <=30m expiry window (>=50% used, natural reset >=12h); 0 probes when none imminent",
+        help="Rescue expiring vouchers. Final 10 minutes within the enabled window have no usage or reset-time floor.",
     )
     p_rescue.add_argument("--minutes", type=float, default=None, help="Last-chance expiry window in minutes (default 30)")
-    p_rescue.add_argument("--min-used-pct", type=float, default=None, help="Minimum usedPercent for last-chance rescue (default 50)")
-    p_rescue.add_argument("--min-reset-hours", type=float, default=None, help="Minimum natural reset distance in hours (default 12)")
+    p_rescue.add_argument("--min-used-pct", type=float, default=None, help="Usage floor before the final 10 minutes (default 50)")
+    p_rescue.add_argument("--min-reset-hours", type=float, default=None, help="Reset distance floor before the final 10 minutes (default 12h)")
+    p_rescue.add_argument("--timer-tick", action="store_true", help="Minute timer with compact, non-identifying journal output")
     p_rescue.add_argument("--dry-run", action="store_true")
     p_rescue.add_argument("--force-probe", action="store_true", help="Bypass local cache lookahead and force live probe")
 
@@ -3986,7 +4207,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             min_used_pct=args.min_used_pct,
             min_reset_hours=args.min_reset_hours,
             force_probe=bool(args.force_probe),
+            timer_tick=args.timer_tick,
         )
+        if args.timer_tick:
+            print(json.dumps(dict(ok=res["ok"], action=res["action"], probed_live=res["probed_live"],
+                                  outcomes=[v.get("redeem_result", {}).get("tx_state", "DRY_RUN")
+                                            for v in res["rescued"]])))
+            return 0 if res["ok"] else 1
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0 if res.get("ok") else 1
 

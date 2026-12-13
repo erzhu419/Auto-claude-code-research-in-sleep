@@ -712,7 +712,9 @@ def test_codex_wsl_bridge_rewrite_and_workflow_init(tmp_path: Path) -> None:
     assert cfg["web_alias"] == "demo-gpt6"
     assert cfg["web_aliases"]["diagnosis"] == "demo-gpt6"
     assert cfg["web_aliases"]["revise_paper"] == "demo-gemini"
-    assert cfg["model_routing"]["antigravity"]["code_and_experiments"] == "Carbon"
+    assert cfg["codex_model"] == "gpt-6.3-astra"
+    assert cfg["model_routing"]["antigravity"]["harness_and_triage"] == "Neon"
+    assert cfg["model_routing"]["antigravity"]["code_and_experiments"] == "Neon Harness + Codex gpt-6.3-astra (ultra)"
     assert cfg["model_routing"]["antigravity"]["analysis_writing_push"] == "Neon"
     assert cfg["web_url"] == "https://chatgpt.com/c/new2"
     assert cfg["web_thread_history"][0]["url"] == "https://chatgpt.com/c/old1"
@@ -848,13 +850,13 @@ def test_thread_limit_detection_and_rollover_flow(tmp_path: Path, monkeypatch: p
         assert done_job.suggested_new_thread_url == proj_url
 
         # 2. First rollover sees wrong model ("6.2 中" vs "6 Pro") -> refuses to overwrite alias
-        r1 = await hub.rollover_alias("hegel")
+        r1 = await hub.rollover_alias("hegel", expected_model="6 Pro")
         assert r1["rebound"] is False
         assert r1["needs_model_switch"] is True
         assert hub.bindings["hegel"]["thread_url"] == old_url
 
         # 3. Second rollover sees matching "6 Pro" -> rebinds alias and archives old_url
-        r2 = await hub.rollover_alias("hegel")
+        r2 = await hub.rollover_alias("hegel", expected_model="6 Pro")
         assert r2["rebound"] is True
         assert r2["needs_model_switch"] is False
         assert hub.bindings["hegel"]["tab_id"] == 203
@@ -883,11 +885,11 @@ def test_loop_controller_code_and_paper_modes(tmp_path: Path, capsys: pytest.Cap
                 "--loop-type",
                 "code",
                 "--code-model",
-                "Carbon",
+                "gpt-6.3-astra",
                 "--analysis-model",
                 "Neon",
                 "--codex-model",
-                "gpt-6.2-sol",
+                "gpt-6.3-astra",
                 "--codex-effort",
                 "ultra",
                 "--web-alias",
@@ -911,6 +913,7 @@ def test_loop_controller_code_and_paper_modes(tmp_path: Path, capsys: pytest.Cap
     p1_text = Path(r1_out["prompt_injection_md"]).read_text(encoding="utf-8")
     assert "Private grader missed return coefficient check" in p1_text
     assert "Codex Audit Enabled**: `True`" in p1_text
+    assert "Use research-apply to record new decisions." not in p1_text
 
     # Round 1 resolves INIT-1 but discovers a new P0 -> loop MUST continue
     assert (
@@ -1381,7 +1384,7 @@ def test_cross_profile_downgrade_failover_cooldown_and_project_url_safety(
             model_label="6 Pro", client_id="prof-gmail",
         )
 
-        # Simulate a fast downgraded completion on prof-gmail
+        # Confirmed downgrade on prof-gmail. Timing on its own is job-local.
         out_md = tmp_path / "downgraded.md"
         job = daemon.RelayJob(
             job_id="fo1", kind="send", state="generating",
@@ -1397,7 +1400,7 @@ def test_cross_profile_downgrade_failover_cooldown_and_project_url_safety(
             {
                 "type": "job_event", "job_id": "fo1", "event": "completed",
                 "site": "chatgpt", "tab_id": 10, "model_label": "6 Pro",
-                "thinking_sec": 85, "markdown": "Quick shallow answer.",
+                "thinking_sec": 85, "markdown": "Quick shallow answer.", "downgrade_notice": "Usage limit reached",
             },
             client=hub.ext_clients["prof-gmail"],
         )
@@ -2095,7 +2098,7 @@ def test_gemini_native_attach_and_inline_guard_extension_contract() -> None:
     content_js = (ext_dir / "content.js").read_text(encoding="utf-8")
     bg_js = (ext_dir / "background.js").read_text(encoding="utf-8")
 
-    assert manifest["version"] == "1.3.21"
+    assert manifest["version"] == "1.3.22"
 
     # 0. v1.3.11: Strict scoped Stop-button detection (never matches chat-history resource-card buttons)
     #    + bounded pre-send waiting loop with silent reload & early waiting_human escalation
@@ -2412,20 +2415,28 @@ def test_pre_experiment_audit_gate_blocks_bypass_and_allows_audited_commits(
     assert "Plan Review ≠ Post-Build Code Review" in skill_md
     assert "check-pre-experiment" in skill_md
     assert "STRICTLY `< 150` changed code lines" in skill_md
-    assert "gpt-6.2-astra" in skill_md and "ultra" in skill_md and "Neon Harness" in skill_md
+    assert "gpt-6.3-astra" in skill_md and "ultra" in skill_md and "Neon Harness" in skill_md
 
 
 def test_p0_anti_stuck_escalation_to_neon_harnessed_codex_astra_ultra(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Verify persistent, same-class, cyclic, and whack-a-mole P0s trigger Codex gpt-6.2-astra ultra after 2 Carbon failures."""
+    """Verify default Neon Harness + Codex gpt-6.3-astra @ ultra P0 guard, plus legacy cyclic & same-class triggers."""
     import loop_controller
 
-    # 1. Persistent P0 ID across 2 Carbon fix attempts (R1 open -> R2 still open -> R3 triggers!)
+    # 1. Default Neon Harness + Codex gpt-6.3-astra @ ultra coding loop:
+    #    R1 open P0 -> R2 (1st Astra repair fails) triggers tightened codex_astra_ultra warning -> R3 resolves!
     proj = tmp_path / "stuck_p0_proj"
     proj.mkdir()
     assert loop_controller.main(["configure", str(proj), "--loop-type", "code"]) == 0
-    capsys.readouterr()
+    cfg_out = json.loads(capsys.readouterr().out)
+    impl_step = cfg_out["state"]["steps"]["implement_and_run"]
+    assert impl_step["channel"] == "codex"
+    assert impl_step["harness"] == "Neon"
+    assert impl_step["model"] == "gpt-6.3-astra"
+    assert impl_step["effort"] == "ultra"
+    assert impl_step["sandbox"] == "workspace-write"
+    assert cfg_out["state"]["steps"]["codex_audit"]["model"] == "gpt-6.3-astra"
 
     # Round 1: discover P0-01
     assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "r1", "--skip-codex-probe"]) == 0
@@ -2437,8 +2448,10 @@ def test_p0_anti_stuck_escalation_to_neon_harnessed_codex_astra_ultra(
     ]) == 0
     r1_out = json.loads(capsys.readouterr().out)
     assert r1_out["p0_escalation"]["triggered"] is False
+    assert r1_out["p0_escalation"]["primary_coder"] == "neon_harness_codex_astra_ultra"
+    assert r1_out["p0_escalation"]["recommended_model"] == "gpt-6.3-astra"
 
-    # Round 2: after 1st Carbon attempt, P0-01 STILL open -> 1 failed cycle (< 2), not yet triggered
+    # Round 2: after 1st Neon Harness + gpt-6.3-astra @ ultra attempt, P0-01 STILL open -> tightened Stage-1 warning (1/2)!
     assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "r2", "--skip-codex-probe"]) == 0
     capsys.readouterr()
     assert loop_controller.main([
@@ -2446,33 +2459,25 @@ def test_p0_anti_stuck_escalation_to_neon_harnessed_codex_astra_ultra(
         "--verdict", "needs_targeted_fix", "--p0-count", "1", "--p1-count", "0",
     ]) == 0
     r2_out = json.loads(capsys.readouterr().out)
-    assert r2_out["p0_escalation"]["triggered"] is False
-
-    # Round 3: after 2nd Carbon attempt, P0-01 STILL open -> 2 failed cycles >= 2 -> TRIGGERED!
-    assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "r3", "--skip-codex-probe"]) == 0
-    capsys.readouterr()
-    assert loop_controller.main([
-        "record-round", str(proj), "--loop-type", "code",
-        "--verdict", "needs_targeted_fix", "--p0-count", "1", "--p1-count", "0",
-    ]) == 0
-    r3_out = json.loads(capsys.readouterr().out)
-    esc = r3_out["p0_escalation"]
+    esc = r2_out["p0_escalation"]
     assert esc["triggered"] is True
+    assert esc["stage"] == "codex_astra_ultra"
+    assert esc["astra_failed_cycles"] == 1
     assert "persistent_p0_id" in esc["triggers"]
     assert "consecutive_p0_round_streak" in esc["triggers"]
-    assert esc["recommended_model"] == "gpt-6.2-astra"
+    assert esc["recommended_model"] == "gpt-6.3-astra"
     assert esc["recommended_effort"] == "ultra"
     assert esc["recommended_sandbox"] == "workspace-write"
     assert esc["harness_owner"] == "Neon"
-    assert "--model gpt-6.2-astra --effort ultra" in esc["command"]
+    assert "--model gpt-6.3-astra --effort ultra" in esc["command"]
 
-    # Opening Round 4 MUST inject the mandatory Neon-harness -> Codex astra ultra banner
-    assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "r4_astra", "--skip-codex-probe"]) == 0
-    nr4 = json.loads(capsys.readouterr().out)
-    ptxt4 = Path(nr4["prompt_injection_md"]).read_text(encoding="utf-8")
-    assert "MANDATORY P0 ANTI-STUCK ESCALATION" in ptxt4
-    assert "gpt-6.2-astra" in ptxt4 and "ultra" in ptxt4
-    assert "Neon STILL owns the full plan" in ptxt4
+    # Opening Round 3 MUST inject the mandatory Neon-harness -> Codex gpt-6.3-astra ultra banner
+    assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "r3_astra", "--skip-codex-probe"]) == 0
+    nr3 = json.loads(capsys.readouterr().out)
+    ptxt3 = Path(nr3["prompt_injection_md"]).read_text(encoding="utf-8")
+    assert "MANDATORY P0 ANTI-STUCK ESCALATION" in ptxt3
+    assert "gpt-6.3-astra" in ptxt3 and "ultra" in ptxt3
+    assert "Neon STILL owns the full plan" in ptxt3
 
     # Resolving P0-01 resets escalation cleanly to False
     assert loop_controller.main([
@@ -2480,8 +2485,8 @@ def test_p0_anti_stuck_escalation_to_neon_harnessed_codex_astra_ultra(
         "--verdict", "milestone_passed", "--p0-count", "0", "--p1-count", "0",
         "--resolved-id", "P0-01",
     ]) == 0
-    r4_out = json.loads(capsys.readouterr().out)
-    assert r4_out["p0_escalation"]["triggered"] is False
+    r3_out = json.loads(capsys.readouterr().out)
+    assert r3_out["p0_escalation"]["triggered"] is False
 
     # 2. Cyclic reopen (same bug class re-breaks after resolution) -> triggers reopened_or_cyclic_p0!
     st_cyclic = {
@@ -2500,7 +2505,7 @@ def test_p0_anti_stuck_escalation_to_neon_harnessed_codex_astra_ultra(
     esc_cyc = loop_controller.evaluate_p0_escalation(st_cyclic)
     assert esc_cyc["triggered"] is True
     assert "reopened_or_cyclic_p0" in esc_cyc["triggers"]
-    assert esc_cyc["recommended_model"] == "gpt-6.2-astra"
+    assert esc_cyc["recommended_model"] == "gpt-6.3-astra"
 
     # 3. Same-class P0 cluster across 3 distinct rounds with different IDs (Chinese summaries)
     st_same_cls = {
@@ -2531,14 +2536,15 @@ def test_p0_anti_stuck_escalation_to_neon_harnessed_codex_astra_ultra(
 def test_p0_stage2_astra_circuit_breaker_and_strategic_fork(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Verify Stage 1 stays locked on Astra (never flips back to Carbon mid-P0) and Stage 2 trips strategic_fork pause after 2 failed Astra cycles."""
+    """Verify both default Neon Harness + gpt-6.3-astra @ ultra 2-cycle circuit breaker AND legacy Carbon -> Astra 3-stage compatibility."""
     import loop_controller
 
-    # 1. Full 3-stage CLI flow with explicit --fixer tags & remind_after_rounds=0 (proving Stage 2 causes the pause)
+    # 1. Legacy --code-model Carbon 3-stage CLI flow (Carbon x2 -> gpt-6.3-astra @ ultra x2 -> architectural_escalation)
     proj = tmp_path / "stage2_explicit_proj"
     proj.mkdir()
     assert loop_controller.main([
         "configure", str(proj), "--loop-type", "code",
+        "--code-model", "Carbon",
         "--remind-after-rounds", "0", "--max-rounds", "10",
     ]) == 0
     capsys.readouterr()
@@ -2592,7 +2598,7 @@ def test_p0_stage2_astra_circuit_breaker_and_strategic_fork(
     ]) == 0
     r4 = json.loads(capsys.readouterr().out)
     assert r4["p0_escalation"]["stage"] == "codex_astra_ultra"
-    assert r4["p0_escalation"]["recommended_model"] == "gpt-6.2-astra"
+    assert r4["p0_escalation"]["recommended_model"] == "gpt-6.3-astra"
     assert r4["p0_escalation"]["recommended_effort"] == "ultra"
     assert r4["p0_escalation"]["astra_failed_cycles"] == 1
     assert r4["p0_escalation"]["trigger_strategic_fork"] is False
@@ -2622,7 +2628,7 @@ def test_p0_stage2_astra_circuit_breaker_and_strategic_fork(
     assert esc5["trigger_strategic_fork"] is True
     assert "astra_p0_cap_exceeded" in esc5["triggers"]
     assert esc5["recommended_fixer"] == "chatgpt_web_6pro_or_human"
-    assert esc5["recommended_model"] == "6.2 Astra Pro"
+    assert esc5["recommended_model"] == "6.3 Astra Pro"
     assert esc5["command"] is None
     assert r5["status"] == "paused"
     assert r5["should_continue"] is False
@@ -2635,7 +2641,7 @@ def test_p0_stage2_astra_circuit_breaker_and_strategic_fork(
     assert st5["p0_escalation"]["stage"] == "architectural_escalation"
     assert st5["p0_escalation"]["trigger_strategic_fork"] is True
 
-    # Manual next-round (after human/6 Pro consultation) emits MANDATORY ARCHITECTURAL ESCALATION banner; resolving P0 resets cleanly to normal
+    # Manual next-round (after human/6.3 Astra Pro consultation) emits MANDATORY ARCHITECTURAL ESCALATION banner; resolving P0 resets cleanly to normal
     assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "r6_consult", "--skip-codex-probe"]) == 0
     nr6 = json.loads(capsys.readouterr().out)
     ptxt6 = Path(nr6["prompt_injection_md"]).read_text(encoding="utf-8")
@@ -2654,7 +2660,7 @@ def test_p0_stage2_astra_circuit_breaker_and_strategic_fork(
     assert r6["p0_escalation"]["trigger_strategic_fork"] is False
     assert r6["status"] == "active"
 
-    # 2. Automatic progression WITHOUT --fixer flag (pure round progression R1->R5)
+    # 2. Automatic progression under NEW DEFAULT Neon Harness + Codex gpt-6.3-astra @ ultra (WITHOUT --fixer flag: R1->R3)
     proj_auto = tmp_path / "stage2_auto_proj"
     proj_auto.mkdir()
     assert loop_controller.main([
@@ -2663,7 +2669,7 @@ def test_p0_stage2_astra_circuit_breaker_and_strategic_fork(
     ]) == 0
     capsys.readouterr()
     stages_seen: list[tuple[int, str, int, str]] = []
-    for rnum in range(1, 6):
+    for rnum in range(1, 4):
         assert loop_controller.main(["next-round", str(proj_auto), "--loop-type", "code", "--slug", f"a{rnum}", "--skip-codex-probe"]) == 0
         capsys.readouterr()
         rec_argv = [
@@ -2677,11 +2683,14 @@ def test_p0_stage2_astra_circuit_breaker_and_strategic_fork(
         stages_seen.append((rnum, out["p0_escalation"]["stage"], out["p0_escalation"]["astra_failed_cycles"], out["status"]))
     assert stages_seen == [
         (1, "normal", 0, "active"),
-        (2, "normal", 0, "active"),
-        (3, "codex_astra_ultra", 0, "active"),
-        (4, "codex_astra_ultra", 1, "active"),
-        (5, "architectural_escalation", 2, "paused"),
+        (2, "codex_astra_ultra", 1, "active"),
+        (3, "architectural_escalation", 2, "paused"),
     ]
+    assert loop_controller.main(["next-round", str(proj_auto), "--loop-type", "code", "--slug", "a4_consult", "--skip-codex-probe"]) == 0
+    na4 = json.loads(capsys.readouterr().out)
+    ptxt_a4 = Path(na4["prompt_injection_md"]).read_text(encoding="utf-8")
+    assert "MANDATORY ARCHITECTURAL ESCALATION" in ptxt_a4
+    assert "STOP looping Codex `gpt-6.3-astra` (`ultra`)!" in ptxt_a4
 
     # 3. Proactive --fixer codex_astra_ultra x 2 on R1 & R2 trips Stage 2 immediately on R2
     proj_proactive = tmp_path / "stage2_proactive_proj"
@@ -3517,6 +3526,7 @@ def test_gemini_token_limit_refusal_auto_routes_to_chatgpt(
                 "type": "hello",
                 "version": "1.3.15",
                 "profile_id": "prof-chatgpt-pro",
+                "astra_pro_guard": True,
                 "tabs": [
                     {"tab_id": 501, "site": "chatgpt", "url": "https://chatgpt.com/", "title": "ChatGPT"},
                 ],
@@ -3572,8 +3582,8 @@ def test_gemini_token_limit_refusal_auto_routes_to_chatgpt(
                             "site": "chatgpt",
                             "url": "https://chatgpt.com/",
                             "title": "ChatGPT",
-                            "model_label": "6.2 Astra Pro",
-                            "expected_model": "6.2 Astra Pro",
+                            "model_label": "6.3 Astra Pro",
+                            "expected_model": "6.3 Astra Pro",
                             "model_matches": True,
                             "composer_ready": True,
                             "waiting_human": None,
@@ -3592,10 +3602,10 @@ def test_gemini_token_limit_refusal_auto_routes_to_chatgpt(
                             "tab_id": tid,
                             "thread_url": f"https://chatgpt.com/c/routed_{tid}",
                             "title": "ChatGPT Pro Review",
-                            "model_label": "6.2 Astra Pro",
+                            "model_label": "6.3 Astra Pro",
                             "thinking_sec": 240,
                             "assistant_turns_count": 1,
-                            "markdown": "## ChatGPT 6.2 Astra Pro Review\n\nFull manuscript critique delivered cleanly.",
+                            "markdown": "## ChatGPT 6.3 Astra Pro Review\n\nFull manuscript critique delivered cleanly.",
                         }),
                     )
 
@@ -3603,7 +3613,7 @@ def test_gemini_token_limit_refusal_auto_routes_to_chatgpt(
         t_gpt = asyncio.create_task(mock_chatgpt())
 
         # Case A: Fresh Turn-1 Gemini send hits "我只是一个文本 AI，在这方面没法帮到你。"
-        # -> auto-routes straight to ChatGPT 6.2 Astra Pro WITHOUT 24h-banning Gemini or hijacking Gemini alias!
+        # -> auto-routes straight to ChatGPT 6.3 Astra Pro WITHOUT 24h-banning Gemini or hijacking Gemini alias!
         out_a = tmp_path / "case_a_routed.md"
         j_a = await hub.submit_job(
             {
@@ -3623,16 +3633,16 @@ def test_gemini_token_limit_refusal_auto_routes_to_chatgpt(
         assert d_a.fallback_site == "chatgpt"
         assert d_a.refusal_suspected is False
         assert "auto-routed from gemini" in d_a.phase_detail
-        assert "ChatGPT 6.2 Astra Pro Review" in out_a.read_text(encoding="utf-8")
+        assert "ChatGPT 6.3 Astra Pro Review" in out_a.read_text(encoding="utf-8")
         # Gemini profile was NOT put into 24h cooldown!
         assert hub.get_profile_cooldown("prof-gemini-only", "gemini") is None
         # Gemini alias binding was NOT overwritten to ChatGPT!
         assert hub.bindings["paper-fresh-gemini"]["site"] == "gemini"
         assert hub.bindings["paper-fresh-gemini"]["client_id"] == "prof-gemini-only"
-        # open_new_thread requested ChatGPT 6.2 Astra Pro + max effort (NOT "Neon"!)
+        # open_new_thread requested ChatGPT 6.3 Astra Pro + max effort (NOT "Neon"!)
         assert len(gpt_open_calls) == 1
         assert gpt_open_calls[0]["site"] == "chatgpt"
-        assert gpt_open_calls[0]["select_model"] == "6.2 Astra Pro"
+        assert gpt_open_calls[0]["select_model"] == "6.3 Astra Pro"
         assert gpt_open_calls[0]["select_effort"] == "max"
         meta_a = json.loads(out_a.with_suffix(".md.meta.json").read_text(encoding="utf-8"))
         assert meta_a["failover_from_site"] == "gemini"
@@ -3659,7 +3669,7 @@ def test_gemini_token_limit_refusal_auto_routes_to_chatgpt(
         assert d_b.fallback_site == "chatgpt"
         assert d_b.failover_recommended is True
         assert d_b.alternate_profiles == ["prof-chatgpt-pro"]
-        assert "route directly to ChatGPT (6.2 Astra Pro)" in d_b.phase_detail
+        assert "route directly to ChatGPT (6.3 Astra Pro)" in d_b.phase_detail
         assert hub.get_profile_cooldown("prof-gemini-only", "gemini") is None
 
         # Case C: Account-level blanket refusal when NO alternate Gemini exists -> cools Gemini AND auto-routes to ChatGPT 6 Pro!
@@ -4384,8 +4394,8 @@ def test_zero_p0_three_referee_gate_blocks_until_all_p0_resolved(tmp_path: Path)
     b2 = next((proj / "workflow" / "04_revise").glob("batch_002_*"))
     inj_text = (b2 / "00_round_prompt_injection.md").read_text(encoding="utf-8")
     assert "FIX ALL OPEN P0s FIRST BEFORE 3-REFEREE PANEL" in inj_text
-    assert "gpt-6.2-astra" in inj_text
-    assert g1["recommended_fixer"] == "neon_prose_direct_or_carbon_x2_then_astra_for_scripts"
+    assert "gpt-6.3-astra" in inj_text
+    assert g1["recommended_fixer"] == "neon_prose_direct_or_neon_harness_codex_astra_ultra_for_scripts"
     assert "FIX_P0_FIRST" in g1["next_action"]
 
     # 2. Resolve P0-1 -> P0=0 (P1-1 remains open in ledger), BUT add unresolved % [VERIFY] in main.tex -> STILL blocks!
@@ -4440,35 +4450,35 @@ def test_zero_p0_three_referee_gate_blocks_until_all_p0_resolved(tmp_path: Path)
         assert "三审" in txt
 
 
-def test_chatgpt_62_astra_pro_default_and_gemini_raf_promo_v1318(
+def test_chatgpt_astra_pro_default_and_gemini_raf_promo_v1318(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify ChatGPT Web defaults to '6.2 Astra Pro' (with downgrade guard & alternate profile probe)
+    """Verify ChatGPT Web defaults to '6.3 Astra Pro' (with downgrade guard & alternate profile probe)
     and v1.3.18 Gemini hidden-tab rAF pump + promo modal dismissal contracts."""
     import loop_controller
 
     # 1. Default model & effort per site
-    assert daemon.default_model_and_effort_for_site("chatgpt") == ("6.2 Astra Pro", "max")
+    assert daemon.default_model_and_effort_for_site("chatgpt") == ("6.3 Astra Pro", "max")
     assert daemon.default_model_and_effort_for_site("gemini") == ("Neon", "max")
-    assert loop_controller.CODE_LOOP_DEFAULTS["steps"]["web_audit"]["expected_model"] == "6.2 Astra Pro"
-    assert loop_controller.PAPER_LOOP_DEFAULTS["steps"]["kill_argument_web"]["expected_model"] == "6.2 Astra Pro"
+    assert loop_controller.CODE_LOOP_DEFAULTS["steps"]["web_audit"]["expected_model"] == "6.3 Astra Pro"
+    assert loop_controller.PAPER_LOOP_DEFAULTS["steps"]["kill_argument_web"]["expected_model"] == "6.3 Astra Pro"
 
-    # 2. assess_model_downgrade guards '6.2 Astra Pro' accurately while keeping '6 Pro' backward compatible
+    # 2. assess_model_downgrade guards '6.3 Astra Pro' accurately while keeping '6 Pro' backward compatible
     ok_astra = daemon.assess_model_downgrade(
         site="chatgpt",
-        expected_model="6.2 Astra Pro",
-        actual_model_label="6.2 Astra Pro",
-        turn_model_slug="gpt-6-2-astra-pro",
+        expected_model="6.3 Astra Pro",
+        actual_model_label="6.3 Astra Pro",
+        turn_model_slug="gpt-6-3-astra-pro",
         downgrade_notice=None,
         elapsed_sec=420.0,
         thinking_sec=360,
     )
     assert ok_astra == (False, None, None)
 
-    # Drift from '6.2 Astra Pro' -> '6 Pro' or '6.2 Sol Pro' or '6.2 极高' MUST be flagged
+    # Drift from '6.3 Astra Pro' -> '6 Pro' or '6.2 Sol Pro' or '6.2 极高' MUST be flagged
     drift_6pro = daemon.assess_model_downgrade(
         site="chatgpt",
-        expected_model="6.2 Astra Pro",
+        expected_model="6.3 Astra Pro",
         actual_model_label="6 Pro",
         turn_model_slug=None,
         downgrade_notice=None,
@@ -4479,7 +4489,7 @@ def test_chatgpt_62_astra_pro_default_and_gemini_raf_promo_v1318(
 
     drift_sol = daemon.assess_model_downgrade(
         site="chatgpt",
-        expected_model="6.2 Astra Pro",
+        expected_model="6.3 Astra Pro",
         actual_model_label="6.2 Sol Pro",
         turn_model_slug=None,
         downgrade_notice=None,
@@ -4490,8 +4500,8 @@ def test_chatgpt_62_astra_pro_default_and_gemini_raf_promo_v1318(
 
     drift_slug = daemon.assess_model_downgrade(
         site="chatgpt",
-        expected_model="6.2 Astra Pro",
-        actual_model_label="6.2 Astra Pro",
+        expected_model="6.3 Astra Pro",
+        actual_model_label="6.3 Astra Pro",
         turn_model_slug="gpt-6-pro",
         downgrade_notice=None,
         elapsed_sec=420.0,
@@ -4511,7 +4521,7 @@ def test_chatgpt_62_astra_pro_default_and_gemini_raf_promo_v1318(
     )
     assert ok_6pro == (False, None, None)
 
-    # 3. create_and_bind_thread auto-probes alternate ChatGPT profile when first lacks '6.2 Astra Pro'
+    # 3. create_and_bind_thread auto-probes alternate ChatGPT profile when first lacks '6.3 Astra Pro'
     #    and closes the unused blank tab on the non-matching profile
     monkeypatch.setattr(daemon, "STATE_DIR", tmp_path / "state")
     monkeypatch.setattr(daemon, "JOBS_DIR", tmp_path / "state" / "jobs")
@@ -4545,7 +4555,7 @@ def test_chatgpt_62_astra_pro_default_and_gemini_raf_promo_v1318(
         )
         assert (await ws_recv_server_text(r_old))["type"] == "hello_ack"
 
-        # Profile B has fewer tabs but supports '6.2 Astra Pro'
+        # Profile B has fewer tabs but supports '6.3 Astra Pro'
         await ws_send_masked_text(
             w_new,
             json.dumps({
@@ -4579,7 +4589,7 @@ def test_chatgpt_62_astra_pro_default_and_gemini_raf_promo_v1318(
                             "url": "https://chatgpt.com/",
                             "title": "ChatGPT",
                             "model_label": "6 Pro",
-                            "expected_model": "6.2 Astra Pro",
+                            "expected_model": "6.3 Astra Pro",
                             "model_matches": False,
                             "composer_ready": True,
                             "waiting_human": None,
@@ -4599,7 +4609,7 @@ def test_chatgpt_62_astra_pro_default_and_gemini_raf_promo_v1318(
                 except Exception:
                     break
                 if msg.get("type") == "rpc" and msg.get("action") == "open_new_thread":
-                    assert msg["params"]["select_model"] == "6.2 Astra Pro"
+                    assert msg["params"]["select_model"] == "6.3 Astra Pro"
                     assert msg["params"]["select_effort"] == "max"
                     await ws_send_masked_text(
                         w_new,
@@ -4611,8 +4621,8 @@ def test_chatgpt_62_astra_pro_default_and_gemini_raf_promo_v1318(
                             "site": "chatgpt",
                             "url": "https://chatgpt.com/",
                             "title": "ChatGPT",
-                            "model_label": "6.2 Astra Pro",
-                            "expected_model": "6.2 Astra Pro",
+                            "model_label": "6.3 Astra Pro",
+                            "expected_model": "6.3 Astra Pro",
                             "model_matches": True,
                             "composer_ready": True,
                             "waiting_human": None,
@@ -4626,8 +4636,8 @@ def test_chatgpt_62_astra_pro_default_and_gemini_raf_promo_v1318(
         assert res["bound"] is True
         assert res["client_id"] == "prof-chatgpt-astra"
         assert res["tab_id"] == 299
-        assert res["requested_model"] == "6.2 Astra Pro"
-        assert res["actual_model"] == "6.2 Astra Pro"
+        assert res["requested_model"] == "6.3 Astra Pro"
+        assert res["actual_model"] == "6.3 Astra Pro"
         assert closed_tabs == [199]
 
         t1.cancel()
@@ -4645,7 +4655,7 @@ def test_chatgpt_62_astra_pro_default_and_gemini_raf_promo_v1318(
     content_js = (ext_dir / "content.js").read_text(encoding="utf-8")
     bg_js = (ext_dir / "background.js").read_text(encoding="utf-8")
 
-    assert manifest["version"] == "1.3.21"
+    assert manifest["version"] == "1.3.22"
     main_world_scripts = [
         cs for cs in manifest["content_scripts"]
         if cs.get("world") == "MAIN" and cs.get("run_at") == "document_start"
@@ -4689,7 +4699,7 @@ def test_chatgpt_62_astra_pro_default_and_gemini_raf_promo_v1318(
     assert "busy-active" in popup_html and "busy-pill" in popup_html and "busyCountPill" in popup_html
     assert "bindingActivity" in bg_js and "popup_focus_tab" in bg_js and "/api/status" in bg_js
     assert "busy-active" in popup_js and "formatLastActivity" in popup_js and "unbound_busy" in popup_js
-    # Skills & docs default to 6.2 Astra Pro
+    # Skills & docs default to 6.3 Astra Pro
     for rel in (
         "skills/gpt-web-review/SKILL.md",
         "skills/paper-writing-relay/SKILL.md",
@@ -4698,12 +4708,12 @@ def test_chatgpt_62_astra_pro_default_and_gemini_raf_promo_v1318(
         "skills/paper-writing-relay/references/venue-tiers-and-formats.md",
         "RELAY_KIT_GUIDE_CN.md",
     ):
-        assert "6.2 Astra Pro" in (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert "6.3 Astra Pro" in (REPO_ROOT / rel).read_text(encoding="utf-8")
 
     # 5. workflow_init default & legacy '6 Pro' upgrade notice in loop_controller.check-three-referee
     import workflow_init
 
-    assert workflow_init.DEFAULT_MODEL_ROUTING["web_reviewers"]["diagnosis_and_strategy"]["expected_model"] == "6.2 Astra Pro"
+    assert workflow_init.DEFAULT_MODEL_ROUTING["web_reviewers"]["diagnosis_and_strategy"]["expected_model"] == "6.3 Astra Pro"
     legacy_proj = tmp_path / "legacy_6pro_proj"
     legacy_proj.mkdir()
     assert (
@@ -4721,10 +4731,16 @@ def test_chatgpt_62_astra_pro_default_and_gemini_raf_promo_v1318(
         )
         == 0
     )
+    # A fresh configure already migrates the old label. Simulate a saved
+    # pre-upgrade ledger separately so the upgrade notice is still exercised.
+    legacy = loop_controller.load_state(legacy_proj, "code")
+    assert legacy["steps"]["web_audit"]["expected_model"] == "6.3 Astra Pro"
+    legacy["steps"]["web_audit"]["expected_model"] = "6.2 Astra Pro"
+    loop_controller.save_state(legacy_proj, legacy)
     gate = loop_controller.evaluate_three_referee_gate(legacy_proj, loop_type="code")
     assert gate["allowed"] is True
-    assert gate["recommended_chatgpt_web_model"] == "6.2 Astra Pro"
-    assert gate["web_model_upgrade_notice"] and "6.2 Astra Pro" in gate["web_model_upgrade_notice"]
+    assert gate["recommended_chatgpt_web_model"] == "6.3 Astra Pro"
+    assert gate["web_model_upgrade_notice"] and "6.3 Astra Pro" in gate["web_model_upgrade_notice"]
     assert "rollover demo-old-gpt" in gate["web_model_upgrade_notice"]
 
 
@@ -4824,7 +4840,7 @@ def test_gemini_hidden_tab_refusal_preserves_profile_health(
 def test_rollover_auto_probes_astra_profile_and_caches_model_affinity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """When only one Chrome profile has '6.2 Astra Pro', rollover auto-switches to it (without leaking
+    """When only one Chrome profile has '6.3 Astra Pro', rollover auto-switches to it (without leaking
     Account A's private Project URL) and subsequent new-thread calls route straight to it on try #1."""
     monkeypatch.setattr(daemon, "STATE_DIR", tmp_path / "state")
     monkeypatch.setattr(daemon, "JOBS_DIR", tmp_path / "state" / "jobs")
@@ -4870,7 +4886,7 @@ def test_rollover_auto_probes_astra_profile_and_caches_model_affinity(
         )
         assert (await ws_recv_server_text(r_old))["type"] == "hello_ack"
 
-        # Profile B has fewer tabs but HAS '6.2 Astra Pro'
+        # Profile B has fewer tabs but HAS '6.3 Astra Pro'
         await ws_send_masked_text(
             w_new,
             json.dumps({
@@ -4907,7 +4923,7 @@ def test_rollover_auto_probes_astra_profile_and_caches_model_affinity(
                             "url": msg["params"]["url"],
                             "title": "ChatGPT",
                             "model_label": "6.2 极高",
-                            "expected_model": "6.2 Astra Pro",
+                            "expected_model": "6.3 Astra Pro",
                             "model_matches": False,
                             "composer_ready": True,
                             "waiting_human": None,
@@ -4940,8 +4956,8 @@ def test_rollover_auto_probes_astra_profile_and_caches_model_affinity(
                             "site": "chatgpt",
                             "url": msg["params"]["url"],
                             "title": "ChatGPT",
-                            "model_label": "6.2 Astra Pro",
-                            "expected_model": "6.2 Astra Pro",
+                            "model_label": "6.3 Astra Pro",
+                            "expected_model": "6.3 Astra Pro",
                             "model_matches": True,
                             "composer_ready": True,
                             "waiting_human": None,
@@ -4953,11 +4969,11 @@ def test_rollover_auto_probes_astra_profile_and_caches_model_affinity(
 
         # 1. rollover WITHOUT --switch-profile auto-probes prof-astra-member on clean https://chatgpt.com/
         #    (never leaking private /g/g-p-private123/project across accounts!) and closes tab 199 on prof-6pro-only
-        r = await hub.rollover_alias("legacy-proj-gpt", expected_model="6.2 Astra Pro")
+        r = await hub.rollover_alias("legacy-proj-gpt", expected_model="6.3 Astra Pro")
         assert r["rebound"] is True
         assert r["switched_profile"] is True
         assert r["client_id"] == "prof-astra-member"
-        assert r["actual_model"] == "6.2 Astra Pro"
+        assert r["actual_model"] == "6.3 Astra Pro"
         assert old_closes == [199]
         assert new_urls == ["https://chatgpt.com/"]
 
@@ -4967,7 +4983,7 @@ def test_rollover_auto_probes_astra_profile_and_caches_model_affinity(
         nt = await hub.create_and_bind_thread(site="chatgpt", alias="second-astra-gpt")
         assert nt["bound"] is True
         assert nt["client_id"] == "prof-astra-member"
-        assert nt["actual_model"] == "6.2 Astra Pro"
+        assert nt["actual_model"] == "6.3 Astra Pro"
         assert len(old_opens) == before_old_opens
 
         # 3. Gemini -> ChatGPT alternate lookup also prioritizes prof-astra-member over prof-6pro-only!
@@ -5043,6 +5059,7 @@ def test_same_account_inplace_upgrade_legacy_6pro_to_62_astra_pro(
                 "type": "hello",
                 "version": "1.3.20",
                 "profile_id": "prof-member",
+                "astra_pro_guard": True,
                 "tabs": [
                     {"tab_id": 101, "site": "chatgpt", "url": url_member, "title": "Member Legacy 6 Pro"},
                     {"tab_id": 102, "site": "chatgpt", "url": url_nonpro, "title": "Member 6.2 Extra High"},
@@ -5057,6 +5074,7 @@ def test_same_account_inplace_upgrade_legacy_6pro_to_62_astra_pro(
                 "type": "hello",
                 "version": "1.3.20",
                 "profile_id": "prof-other",
+                "astra_pro_guard": True,
                 "tabs": [
                     {"tab_id": 201, "site": "chatgpt", "url": url_other, "title": "Other Account 6 Pro"},
                 ],
@@ -5079,8 +5097,8 @@ def test_same_account_inplace_upgrade_legacy_6pro_to_62_astra_pro(
                     member_selects.append(p)
                     tid = int(p.get("tab_id") or 101)
                     before = cur_models.get(tid, "6 Pro")
-                    if p.get("model") == "6.2 Astra Pro":
-                        cur_models[tid] = "6.2 Astra Pro"
+                    if p.get("model") == "6.3 Astra Pro":
+                        cur_models[tid] = "6.3 Astra Pro"
                     await ws_send_masked_text(
                         w_m,
                         json.dumps({
@@ -5108,7 +5126,7 @@ def test_same_account_inplace_upgrade_legacy_6pro_to_62_astra_pro(
                             "tab_id": tid,
                             "site": "chatgpt",
                             "thread_url": msg["target"].get("thread_url"),
-                            "model_label": cur_models.get(tid, "6.2 Astra Pro"),
+                            "model_label": cur_models.get(tid, "6.3 Astra Pro"),
                             "thinking_sec": 300,
                         }),
                     )
@@ -5143,7 +5161,7 @@ def test_same_account_inplace_upgrade_legacy_6pro_to_62_astra_pro(
                             "type": "job_event",
                             "job_id": msg["job_id"],
                             "event": "completed",
-                            "markdown": "## Reply on 6 Pro\n\nAccount lacks 6.2 Astra Pro.",
+                            "markdown": "## Reply on 6 Pro\n\nAccount lacks 6.3 Astra Pro.",
                             "tab_id": 201,
                             "site": "chatgpt",
                             "thread_url": url_other,
@@ -5155,7 +5173,7 @@ def test_same_account_inplace_upgrade_legacy_6pro_to_62_astra_pro(
         tm = asyncio.create_task(mock_member())
         to = asyncio.create_task(mock_other())
 
-        # Case 1: Legacy 6 Pro binding on member account upgrades in-place to 6.2 Astra Pro (same URL, 0 context loss!)
+        # Case 1: Legacy 6 Pro binding on member account upgrades in-place to 6.3 Astra Pro (same URL, 0 context loss!)
         j1 = await hub.submit_job(
             {"alias": "member-legacy-gpt", "prompt": "round 2", "output_md": str(tmp_path / "m1.md")},
             kind="send",
@@ -5163,10 +5181,10 @@ def test_same_account_inplace_upgrade_legacy_6pro_to_62_astra_pro(
         d1 = await hub.wait_job(j1.job_id, wait_seconds=5)
         assert d1.state == "done"
         assert d1.in_place_model_upgraded is True
-        assert d1.expected_model == "6.2 Astra Pro"
-        assert d1.model_label == "6.2 Astra Pro"
+        assert d1.expected_model == "6.3 Astra Pro"
+        assert d1.model_label == "6.3 Astra Pro"
         assert d1.thread_url == url_member
-        assert hub.bindings["member-legacy-gpt"]["model_label"] == "6.2 Astra Pro"
+        assert hub.bindings["member-legacy-gpt"]["model_label"] == "6.3 Astra Pro"
         assert hub.bindings["member-legacy-gpt"]["thread_url"] == url_member
         assert len(member_selects) == 1
 
@@ -5190,7 +5208,7 @@ def test_same_account_inplace_upgrade_legacy_6pro_to_62_astra_pro(
         assert d2.in_place_model_upgraded is False
         assert len(member_selects) == 1
 
-        # Case 3: 6-Pro-only account attempts once, sees 6 Pro, caches missing 6.2 Astra Pro, skips on next send!
+        # Case 3: 6-Pro-only account attempts once, sees 6 Pro, caches missing 6.3 Astra Pro, skips on next send!
         j3a = await hub.submit_job(
             {"alias": "other-legacy-gpt", "prompt": "turn 2", "output_md": str(tmp_path / "o1.md")},
             kind="send",
@@ -5257,7 +5275,7 @@ def test_status_snapshot_exposes_binding_activity_and_active_job_titles(
         tab_id=301,
         thread_url=bound_url,
         title="Alpha Review Thread",
-        model_label="6.2 Astra Pro",
+        model_label="6.3 Astra Pro",
         client_id="prof-a",
     )
 
@@ -5298,7 +5316,7 @@ def test_status_snapshot_exposes_binding_activity_and_active_job_titles(
             tab_id=301,
             thread_url=bound_url,
             client_id="prof-a",
-            model_label="6.2 Astra Pro",
+            model_label="6.3 Astra Pro",
             current_chars=1280,
         )
         j_adhoc = daemon.RelayJob(

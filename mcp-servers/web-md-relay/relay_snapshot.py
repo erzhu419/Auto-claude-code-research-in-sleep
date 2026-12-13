@@ -230,5 +230,7 @@ def capture(root: Path, st: dict) -> dict:
     ledger = {k: st.get(k) for k in ("rounds", "open_issues", "termination", "active_batch",
                                      "last_stop_reasons", "last_human_note", "perf_detour",
                                      "p0_escalation", "steps", "codex_plan", "codex_reassess")}
+    if "codex_pause_review" in st:
+        ledger["codex_pause_review"] = st["codex_pause_review"]
     report["digest"] = _digest([str(root), report, ledger])
     return report

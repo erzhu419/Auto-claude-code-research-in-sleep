@@ -293,9 +293,13 @@
     const txt = (btn.innerText || "").trim().replace(/\s+/g, " ");
     const lbl = (btn.getAttribute("aria-label") || "").trim();
     const quoted = lbl.match(/[“"]([^”"]+)[”"]/);
-    const ariaModel = quoted ? quoted[1].trim() : "";
+    let ariaModel = quoted ? quoted[1].trim() : "";
 
     if (site === "chatgpt") {
+      // Some switchers expose an unquoted accessible name and only show "Pro".
+      if (!ariaModel) {
+        ariaModel = lbl.match(/(?:^|当前(?:为|模型)[：:\s]*|current(?:ly)?(?: model)?(?: is)?[：:\s]+)((?:(?:chat)?gpt[-\s]*)?\d+\.\d+\s+astra\b.*)$/i)?.[1] || "";
+      }
       // On 2026 ChatGPT UI, the switcher button text can show only the effort pill (e.g. "中"/"高")
       // while aria-label holds the real model name (e.g. '选择 ChatGPT 模型，当前为 “6 Pro”').
       const isEffortOnly = /^(低|中|高|最高|极高|标准|light|medium|high|max|extended|standard)$/i.test(txt);
@@ -416,7 +420,7 @@
     return -1;
   }
 
-  function pickEffortControl(controls, targetEffort) {
+  function pickEffortControl(controls, targetEffort, wantPro = false) {
     const raw = String(targetEffort || "").trim().toLowerCase();
     if (!raw) return null;
     const wantMax = /^(max|highest|ultra|xhigh|heavy|extended|最高|极高|超强|最大)$/.test(raw);
@@ -426,6 +430,11 @@
     const slider = enabled.find((c) => c.role === "slider" || (c.el.tagName === "INPUT" && c.el.type === "range"));
     if (slider) {
       return { kind: "slider", control: slider };
+    }
+
+    if (wantPro && wantMax) {
+      const pro = enabled.find((c) => [c.text, c.ariaLabel].some((s) => /^pro$/i.test((s || "").trim())));
+      if (pro) return { kind: "click", control: pro };
     }
 
     // 2. Explicit keyword match by priority tier (test first line first, then full text/ariaLabel)
@@ -621,10 +630,13 @@
     const cgParsed = site === "chatgpt" ? parseChatGptTarget(targetModel, targetEffort) : null;
     const effectiveEffort = cgParsed ? cgParsed.effectiveEffort : targetEffort;
     const wantPro = Boolean(cgParsed && cgParsed.wantPro);
+    const astraTarget = site === "chatgpt" && ArisAstraPro.version(targetModel);
+    const pickEffort = (controls) => pickEffortControl(controls, effectiveEffort, wantPro);
 
     // 1. Select target model if specified and not already active
-    const alreadyOnTargetModel =
-      Boolean(targetModel && beforeModel) &&
+    const alreadyOnTargetModel = astraTarget
+      ? ArisAstraPro.matches(beforeModel, targetModel)
+      : Boolean(targetModel && beforeModel) &&
       matchScoreForText({ text: beforeModel, ariaLabel: "", el: null }, targetModel) >= 60 &&
       (!wantPro || /\bpro\b/i.test(beforeModel));
 
@@ -638,13 +650,13 @@
       }));
       const modelCandidates = controls.filter((c) => !c.disabled && !isUtilityModelMenuItem(c));
       let scored = modelCandidates
-        .map((c) => ({ c, score: matchScoreForText(c, targetModel) }))
+        .map((c) => ({ c, score: astraTarget ? ArisAstraPro.menuScore(c, targetModel) : matchScoreForText(c, targetModel) }))
         .filter((x) => x.score > 0)
         .sort((a, b) => b.score - a.score);
 
-      // ChatGPT 2026 UI lists base families (e.g. "GPT-6", "GPT-6.2") as menuitemradio while
+      // ChatGPT 2026 UI lists base families (e.g. "GPT-6", "GPT-6.3") as menuitemradio while
       // "Pro" is the maximum notch on the intensity slider. Fall back to exact base family match!
-      if (!scored.length && cgParsed && cgParsed.baseNeedle && cgParsed.baseNeedle !== targetModel) {
+      if (!astraTarget && !scored.length && cgParsed && cgParsed.baseNeedle && cgParsed.baseNeedle !== targetModel) {
         const radiosFirst = modelCandidates.filter((c) => c.role === "menuitemradio");
         const pool = radiosFirst.length ? radiosFirst : modelCandidates;
         scored = pool
@@ -661,14 +673,16 @@
       }
     }
 
-    // 2. Select target effort if specified (or implied by "6.2 Astra Pro" / "6 Pro" / "最高")
-    const alreadySatisfiesEffort =
-      alreadyOnTargetModel &&
-      (!effectiveEffort || (wantPro && /\bpro\b/i.test(beforeModel || "")));
-    if (effectiveEffort && !alreadySatisfiesEffort) {
+    // 2. Pro may be a dedicated model row or the highest notch of the selected family.
+    const current = astraTarget ? detectModelLabel(site) : beforeModel;
+    const alreadySatisfiesEffort = astraTarget
+      ? ArisAstraPro.matches(current, targetModel)
+      : alreadyOnTargetModel && (!effectiveEffort || (wantPro && /\bpro\b/i.test(beforeModel || "")));
+    const familySelected = !astraTarget || clickedModelText || ArisAstraPro.hasFamily(current, targetModel);
+    if (familySelected && effectiveEffort && !alreadySatisfiesEffort) {
       // First check if effort controls are already visible in the open overlay OR right inside composer area
       let controls = collectVisibleOverlayControls();
-      let picked = pickEffortControl(controls, effectiveEffort);
+      let picked = pickEffort(controls);
 
       if (!picked) {
         // Also check visible buttons/pills in the composer scope (e.g. a sibling thinking/effort toggle)
@@ -694,7 +708,7 @@
           effortTrigger.el.click();
           await sleep(450);
           controls = collectVisibleOverlayControls();
-          picked = pickEffortControl(controls, effectiveEffort);
+          picked = pickEffort(controls);
         }
       }
 
@@ -702,7 +716,7 @@
         // Re-open the model selector menu: Gemini ("思考等级") & ChatGPT ("强度" slider)
         // expose effort controls either inline or inside a submenu item inside the model menu.
         controls = await ensureMenuOpen();
-        picked = pickEffortControl(controls, effectiveEffort);
+        picked = pickEffort(controls);
 
         // Check for a dedicated effort submenu trigger inside the open menu (e.g. Gemini "思考等级")
         if (!picked) {
@@ -722,7 +736,7 @@
             const allNow = collectVisibleOverlayControls();
             const subControls = allNow.filter((c) => !parentEls.has(c.el));
             controls = subControls.length ? subControls : allNow;
-            picked = pickEffortControl(controls, effectiveEffort);
+            picked = pickEffort(controls);
           }
         }
 
@@ -732,7 +746,7 @@
             (c) =>
               !c.disabled &&
               !isUtilityModelMenuItem(c) &&
-              (matchScoreForText(c, targetModel) >= 60 ||
+              (astraTarget ? ArisAstraPro.menuScore(c, targetModel) > 0 : matchScoreForText(c, targetModel) >= 60 ||
                 (cgParsed && matchScoreForText(c, cgParsed.baseNeedle) >= 60))
           );
           if (activeRow) {
@@ -743,7 +757,7 @@
             const allNow = collectVisibleOverlayControls();
             const subControls = allNow.filter((c) => !parentEls.has(c.el));
             controls = subControls.length ? subControls : allNow;
-            picked = pickEffortControl(controls, effectiveEffort);
+            picked = pickEffort(controls);
           }
         }
       }
@@ -773,8 +787,11 @@
     }
 
     const afterModel = detectModelLabel(site);
+    const matches = !astraTarget || ArisAstraPro.matches(afterModel, targetModel);
     return {
-      ok: true,
+      ok: matches,
+      ...(astraTarget ? { model_matches: matches } : {}),
+      ...(!matches ? { error: "Cannot confirm " + targetModel + " in active model selector" } : {}),
       site,
       beforeModel,
       afterModel,
@@ -3109,7 +3126,7 @@
 
   let lastSendDiag = "";
 
-  async function clickSend(site, composer, hasAttachments = false, attachmentNames = []) {
+  async function clickSend(site, composer, hasAttachments = false, attachmentNames = [], canSend = () => true) {
     lastSendDiag = "";
     const beforeUrl = location.href;
     const beforeTurns = findAssistantTurnContainers(site).length;
@@ -3195,6 +3212,7 @@
         }
         const btn = findSendButton(site);
         if (btn && isButtonEnabled(btn) && !isUploadInProgress(site)) {
+          if (!canSend()) return false;
           await clickSendBtnOnce(btn, attempt);
           clickedBtn = true;
           break;
@@ -3221,6 +3239,7 @@
     }
     // Fallback: Enter & Ctrl+Enter key events directly on composer (does not steal OS focus)
     if (composer) {
+      if (!canSend()) return false;
       if (site === "gemini") {
         await syncComposerMainWorld(composer, true, true, false);
         if (await waitSubmissionStart(2500)) return true;
@@ -3272,7 +3291,7 @@
       const action = msg && msg.action;
 
       if (action === "ping") {
-        sendResponse({ ok: true, site, url: location.href, title: document.title });
+        sendResponse({ ok: true, site, url: location.href, title: document.title, astra_pro_guard: true });
         return;
       }
 
@@ -3985,6 +4004,23 @@
             return;
           }
 
+          // The active tab may change models during an attachment upload or
+          // while waiting for Send to enable. Check both button and Enter paths.
+          let mismatch = null;
+          const canSend = () => {
+            if (!ArisAstraPro.version(msg.expected_model)) return true;
+            const active = detectModelLabel(site);
+            if (site === "chatgpt" && ArisAstraPro.matches(active, msg.expected_model)) return true;
+            mismatch = {
+              ok: false, site, model_label: active, error_code: "model_mismatch",
+              error: "Requested " + msg.expected_model + ", active " + (active || "unknown") + ". Nothing sent.",
+            };
+            return false;
+          };
+          if (!canSend()) {
+            sendResponse(mismatch);
+            return;
+          }
           const baseline = snapshotBaseline(site);
           const attachments = msg.attachments || [];
           const mode = msg.mode || "auto";
@@ -4032,10 +4068,15 @@
             site,
             activeComposer,
             attachments.length > 0 && deliveryMode !== "inline_fallback",
-            attachments.map((a) => a.name)
+            attachments.map((a) => a.name),
+            canSend
           );
           if (msg.transferId) clearStagedTransfer(msg.transferId);
           if (!clicked) {
+            if (mismatch) {
+              sendResponse(mismatch);
+              return;
+            }
             const postGate = detectHumanGate(site);
             if (postGate) {
               sendResponse({ ok: false, waiting_human: postGate, error: postGate, site, url: location.href });

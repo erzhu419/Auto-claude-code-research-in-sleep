@@ -14,10 +14,42 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import client_lib  # noqa: E402
+import review_publish  # noqa: E402
 
 
 def _print(obj: object) -> None:
     print(json.dumps(obj, ensure_ascii=False, indent=2))
+
+
+def checked_tab_result(data: dict, binding_field: str | None = None) -> dict:
+    """Opening a Chrome tab may succeed while the requested binding fails."""
+    selector = data.get("result") if isinstance(data.get("result"), dict) else {}
+    detail = data.get("error") or selector.get("error") or data.get("waiting_human") or data.get("message")
+    if binding_field and data.get(binding_field) is not True:
+        alias = data.get("alias") or "requested alias"
+        action = "rebound" if binding_field == "rebound" else "bound"
+        if not detail and data.get("needs_model_switch"):
+            requested = data.get("requested_model") or data.get("expected_model") or "requested model"
+            actual = data.get("actual_model") or "unknown"
+            detail = f"Expected {requested}, detected {actual}."
+        message = f"{alias} was not {action}. Check the Chrome profile and tab before sending."
+        if detail:
+            message += f" {detail}"
+    elif (data.get("ok") is not True or selector.get("ok") is False
+          or selector.get("model_matches") is False or data.get("model_matches") is False):
+        message = detail or "Chrome did not confirm the requested tab operation."
+    else:
+        return data
+    return {**data, "ok": False, "error": message}
+
+
+def _print_tab_result(data: dict, binding_field: str | None = None) -> int:
+    result = checked_tab_result(data, binding_field)
+    _print(result)
+    if not result["ok"]:
+        print(result["error"], file=sys.stderr)
+        return 2 if result.get("waiting_human") else 1
+    return 0
 
 
 def cmd_start_daemon(_args: argparse.Namespace) -> int:
@@ -37,6 +69,12 @@ def cmd_stop_daemon(_args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_git_preflight(args: argparse.Namespace) -> int:
+    result = review_publish.preflight(Path(args.repo_dir))
+    _print(result)
+    return 0 if result["ok"] else 1
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     _print(
         client_lib.api_request(
@@ -54,24 +92,24 @@ def cmd_tabs(_args: argparse.Namespace) -> int:
 def cmd_bind(args: argparse.Namespace) -> int:
     payload = {
         "alias": args.alias,
+        "client_id": args.client_id,
         "tab_id": args.tab_id,
         "thread_url": args.thread_url,
         "site": args.site,
         "remove": args.remove,
     }
     payload = {k: v for k, v in payload.items() if v is not None and v is not False}
-    _print(client_lib.api_request("POST", "/api/bind", payload=payload))
-    return 0
+    return _print_tab_result(client_lib.api_request("POST", "/api/bind", payload=payload))
 
 
 def _wait_loop(job: dict, wait_all: bool, *, exit_on_human: bool = False) -> int:
     job_id = job["job_id"]
-    if not wait_all or job.get("done"):
-        _print(job)
-        return 0 if job.get("state") in {"done", "queued", "dispatching", "sending", "generating", "waiting_human"} else 1
     if exit_on_human and job.get("state") == "waiting_human":
         _print(job)
         return 2
+    if not wait_all or job.get("done"):
+        _print(job)
+        return 0 if job.get("state") in {"done", "queued", "dispatching", "sending", "generating", "waiting_human"} else 1
     last_state = None
     while not job.get("done"):
         st = job.get("state")
@@ -110,10 +148,13 @@ def cmd_send(args: argparse.Namespace) -> int:
         "md_files": [str(Path(f).expanduser().resolve()) for f in (args.md_file or [])],
         "prompt": prompt,
         "alias": args.alias,
+        "client_id": args.client_id,
         "thread_url": args.thread_url,
         "tab_id": args.tab_id,
         "site": args.site,
         "open_new_tab": args.open_new_tab,
+        "expected_model": args.expected_model,
+        "select_effort": args.select_effort,
         "mode": args.mode,
         "timeout_sec": args.timeout_sec,
         "stable_sec": args.stable_sec,
@@ -121,13 +162,19 @@ def cmd_send(args: argparse.Namespace) -> int:
         "download_attachments": args.download_attachments,
         "attachments_dir": str(Path(args.attachments_dir).expanduser().resolve()) if args.attachments_dir else None,
         "auto_failover": False if args.no_auto_failover else None,
+        "auto_retry_broken_downloads": False if args.no_auto_retry_broken_downloads else None,
         "include_repo_context": False if args.no_repo_context else None,
+        "codex_review": args.codex_review,
+        "codex_client": client_lib.is_codex_client(),
         "repo_dir": str(Path(args.repo_dir).expanduser().resolve()) if args.repo_dir else None,
         "cwd": str(Path.cwd()),
         "wait_seconds": 0 if args.wait else args.wait_seconds,
     }
     payload = {k: v for k, v in payload.items() if v is not None}
-    job = client_lib.api_request("POST", "/api/send", payload=payload, timeout=45.0)
+    # An old daemon must refuse a publication request instead of silently
+    # ignoring its new fields and dispatching without a verified push.
+    endpoint = "/api/codex-review" if args.codex_review else "/api/send"
+    job = client_lib.api_request("POST", endpoint, payload=payload, timeout=45.0)
     return _wait_loop(job, wait_all=args.wait, exit_on_human=bool(getattr(args, "exit_on_human", False)))
 
 
@@ -139,6 +186,7 @@ def cmd_read_last(args: argparse.Namespace) -> int:
     payload = {
         "output_md": str(Path(args.output_md).expanduser().resolve()),
         "alias": args.alias,
+        "client_id": args.client_id,
         "thread_url": args.thread_url,
         "tab_id": args.tab_id,
         "site": args.site,
@@ -172,13 +220,13 @@ def cmd_poll(args: argparse.Namespace) -> int:
 def cmd_probe(args: argparse.Namespace) -> int:
     payload = {
         "alias": args.alias,
+        "client_id": args.client_id,
         "thread_url": args.thread_url,
         "tab_id": args.tab_id,
         "site": args.site,
     }
     payload = {k: v for k, v in payload.items() if v is not None}
-    _print(client_lib.api_request("POST", "/api/probe", payload=payload, timeout=25.0))
-    return 0
+    return _print_tab_result(client_lib.api_request("POST", "/api/probe", payload=payload, timeout=25.0))
 
 
 def cmd_cancel(args: argparse.Namespace) -> int:
@@ -200,27 +248,31 @@ def cmd_new_thread(args: argparse.Namespace) -> int:
         "force_bind": args.force_bind,
     }
     payload = {k: v for k, v in payload.items() if v is not None and v is not False}
-    _print(client_lib.api_request("POST", "/api/new_thread", payload=payload, timeout=55.0))
-    return 0
+    if args.no_auto_bind:
+        payload["auto_bind"] = False
+    result = client_lib.api_request("POST", "/api/new_thread", payload=payload, timeout=55.0)
+    return _print_tab_result(result, None if args.no_auto_bind else "bound")
 
 
 def cmd_select_model(args: argparse.Namespace) -> int:
     payload = {
         "alias": args.alias,
+        "client_id": args.client_id,
+        "thread_url": args.thread_url,
         "tab_id": args.tab_id,
         "site": args.site,
         "model": args.model,
         "effort": args.effort,
     }
     payload = {k: v for k, v in payload.items() if v is not None}
-    _print(client_lib.api_request("POST", "/api/select_model", payload=payload, timeout=30.0))
-    return 0
+    return _print_tab_result(client_lib.api_request("POST", "/api/select_model", payload=payload, timeout=30.0))
 
 
 def cmd_rollover(args: argparse.Namespace) -> int:
     payload = {
         "alias": args.alias,
         "expected_model": args.expected_model,
+        "select_effort": args.select_effort,
         "open_url": args.open_url,
         "site": args.site,
         "client_id": args.client_id,
@@ -230,8 +282,8 @@ def cmd_rollover(args: argparse.Namespace) -> int:
         "reason": args.reason,
     }
     payload = {k: v for k, v in payload.items() if v is not None and v is not False}
-    _print(client_lib.api_request("POST", "/api/rollover", payload=payload, timeout=45.0))
-    return 0
+    result = client_lib.api_request("POST", "/api/rollover", payload=payload, timeout=45.0)
+    return _print_tab_result(result, "rebound")
 
 
 def cmd_cooldown(args: argparse.Namespace) -> int:
@@ -257,6 +309,10 @@ def main(argv: list[str] | None = None) -> int:
     sp = sub.add_parser("stop-daemon", help="Stop the local relay daemon")
     sp.set_defaults(func=cmd_stop_daemon)
 
+    sp = sub.add_parser("git-preflight", help="Check local Git worktree and review settings without writing or publishing")
+    sp.add_argument("--repo-dir", required=True)
+    sp.set_defaults(func=cmd_git_preflight)
+
     sp = sub.add_parser("status", help="Show daemon, extension, bindings, and job status")
     sp.add_argument("--no-refresh", action="store_true")
     sp.set_defaults(func=cmd_status)
@@ -266,6 +322,7 @@ def main(argv: list[str] | None = None) -> int:
 
     sp = sub.add_parser("bind", help="Bind or remove a project alias for a tab/URL")
     sp.add_argument("alias")
+    sp.add_argument("--client-id", help="Chrome profile owning the target tab")
     sp.add_argument("--tab-id", type=int)
     sp.add_argument("--thread-url")
     sp.add_argument("--site", choices=["chatgpt", "gemini"])
@@ -278,10 +335,13 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--prompt", "-p", default="", help="Prompt text")
     sp.add_argument("--prompt-file", help="Read prompt text from file")
     sp.add_argument("--alias", "-a", help="Bound tab alias")
+    sp.add_argument("--client-id", help="Chrome profile owning the target tab")
     sp.add_argument("--thread-url", help="Target conversation URL")
     sp.add_argument("--tab-id", type=int, help="Target Chrome tab_id")
     sp.add_argument("--site", choices=["chatgpt", "gemini"])
     sp.add_argument("--open-new-tab", action="store_true")
+    sp.add_argument("--expected-model", "--model", help="Web model to verify before sending (ChatGPT Astra Pro uses 6.3)")
+    sp.add_argument("--select-effort", "--effort", help="Requested web effort. Astra Pro requires max.")
     sp.add_argument("--mode", choices=["auto", "attach", "inline"], default="auto")
     sp.add_argument("--timeout-sec", type=float, default=2400)
     sp.add_argument("--stable-sec", type=float, default=6.0)
@@ -289,7 +349,9 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--download-attachments", action="store_true", help="Auto-download output files generated by web model")
     sp.add_argument("--attachments-dir", help="Target directory for downloaded attachments")
     sp.add_argument("--no-auto-failover", action="store_true", help="Disable automatic Turn-1 cross-profile failover on Gemini refusal")
-    sp.add_argument("--no-repo-context", action="store_true", help="Disable automatic Git repository URL/branch/commit header injection")
+    sp.add_argument("--no-auto-retry-broken-downloads", action="store_true", help="Do not send a backup-link follow-up")
+    sp.add_argument("--codex-review", action="store_true", help="Push and verify the authorized project branch before a Codex web review. Supply --repo-dir.")
+    sp.add_argument("--no-repo-context", action="store_true", help="Disable the optional context header outside Codex reviews")
     sp.add_argument("--repo-dir", help="Optional local Git repository directory for automatic repo context header discovery")
     sp.add_argument("--wait-seconds", type=float, default=0.0)
     sp.add_argument("--wait", "-w", action="store_true", help="Block until completion")
@@ -299,6 +361,7 @@ def main(argv: list[str] | None = None) -> int:
     sp = sub.add_parser("read-last", help="Extract the latest reply from an open tab to .md")
     sp.add_argument("--output-md", "-o", required=True)
     sp.add_argument("--alias", "-a")
+    sp.add_argument("--client-id", help="Chrome profile owning the target tab")
     sp.add_argument("--thread-url")
     sp.add_argument("--tab-id", type=int)
     sp.add_argument("--site", choices=["chatgpt", "gemini"])
@@ -322,6 +385,7 @@ def main(argv: list[str] | None = None) -> int:
 
     sp = sub.add_parser("probe", help="Inspect structural DOM selectors on a target tab")
     sp.add_argument("--alias", "-a")
+    sp.add_argument("--client-id", help="Chrome profile owning the target tab")
     sp.add_argument("--thread-url")
     sp.add_argument("--tab-id", type=int)
     sp.add_argument("--site", choices=["chatgpt", "gemini"])
@@ -336,16 +400,19 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--project", help="Project name or path (auto-builds <project>-<code|paper>-<gpt|gemini> alias)")
     sp.add_argument("--task-type", choices=["code", "paper"], help="Distinguish code vs paper task alias")
     sp.add_argument("--alias", help="Explicit alias override")
-    sp.add_argument("--model", help="Target model (defaults: Neon on Gemini, 6.2 Astra Pro on ChatGPT)")
+    sp.add_argument("--model", help="Target model (defaults: Neon on Gemini, 6.3 Astra Pro on ChatGPT)")
     sp.add_argument("--effort", help="Target effort (default: max)")
     sp.add_argument("--open-url", help="Optional explicit URL (e.g. ChatGPT Project /project URL)")
     sp.add_argument("--client-id", help="Optional target Chrome profile client_id")
     sp.add_argument("--exclude-client-id", action="append", help="Chrome profile client_id(s) to exclude (repeatable)")
+    sp.add_argument("--no-auto-bind", action="store_true", help="Open the tab without updating the alias")
     sp.add_argument("--force-bind", action="store_true")
     sp.set_defaults(func=cmd_new_thread)
 
     sp = sub.add_parser("select-model", help="Select model & effort inside an already-open tab")
     sp.add_argument("--alias", "-a")
+    sp.add_argument("--client-id", help="Chrome profile owning the target tab")
+    sp.add_argument("--thread-url", help="Target conversation URL")
     sp.add_argument("--tab-id", type=int)
     sp.add_argument("--site", choices=["chatgpt", "gemini"])
     sp.add_argument("--model")
@@ -354,7 +421,8 @@ def main(argv: list[str] | None = None) -> int:
 
     sp = sub.add_parser("rollover", help="Open a background new thread (same Project or switched Chrome profile) and rebind alias")
     sp.add_argument("alias")
-    sp.add_argument("--expected-model", help="Require matching model label (e.g. '6.2 Astra Pro') before auto-rebinding")
+    sp.add_argument("--expected-model", help="Require matching model label (e.g. '6.3 Astra Pro') before auto-rebinding")
+    sp.add_argument("--select-effort", "--effort", help="Requested web effort. Astra Pro requires max.")
     sp.add_argument("--open-url", help="Explicit new-chat URL (defaults to same ChatGPT Project or clean site home when switching profiles)")
     sp.add_argument("--site", choices=["chatgpt", "gemini"])
     sp.add_argument("--client-id", help="Optional explicit target Chrome profile client_id")

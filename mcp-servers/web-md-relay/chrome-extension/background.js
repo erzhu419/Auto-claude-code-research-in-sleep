@@ -6,6 +6,8 @@
  * (login / verification) or a long job finishes.
  */
 
+importScripts("chatgpt_model.js");
+
 const DEFAULT_PORT = 18765;
 const EXT_VERSION = (chrome.runtime.getManifest && chrome.runtime.getManifest().version) || "1.3.1";
 const SITE_HOME = {
@@ -690,7 +692,7 @@ async function ensureContentScript(tabId) {
   }
   await chrome.scripting.executeScript({
     target: { tabId },
-    files: ["md_extract.js", "content.js"],
+    files: ["chatgpt_model.js", "md_extract.js", "content.js"],
   });
   await sleep(250);
   const res = await chrome.tabs.sendMessage(tabId, { action: "ping" });
@@ -1018,6 +1020,7 @@ async function connectWS() {
       sendWS({
         type: "hello",
         version: EXT_VERSION,
+        astra_pro_guard: true,
         profile_id: profileId,
         userAgent: navigator.userAgent,
         tabs,
@@ -1441,6 +1444,31 @@ async function runRelayJob(msg) {
     }
     if (ctx.cancelled) return;
 
+    // Bound tabs can drift between jobs. Re-select before staging any files, then
+    // have the content script verify again immediately before sending the turn.
+    const expectedModel = msg.expected_model || null;
+    if (ArisAstraPro.version(expectedModel)) {
+      const ping = await chrome.tabs.sendMessage(tab.tab_id, { action: "ping" });
+      if (!ping?.astra_pro_guard || ping.site !== "chatgpt") {
+        emit({ event: "failed", error_code: "model_guard_unavailable",
+          error: "Cannot verify the requested ChatGPT model. Reload the ChatGPT tab before retrying." });
+        return;
+      }
+      let actual = lastCheckState?.model_label;
+      if (!modelLabelsMatch(actual, expectedModel)) {
+        const res = await chrome.tabs.sendMessage(tab.tab_id, {
+          action: "select_model", model: expectedModel, effort: msg.select_effort || "max",
+        });
+        actual = res?.afterModel;
+      }
+      if (!modelLabelsMatch(actual, expectedModel)) {
+        emit({ event: "failed", error_code: "model_mismatch", model_label: actual || null,
+          error: "Requested " + expectedModel + ", active " + (actual || "unknown") + ". Nothing sent." });
+        return;
+      }
+      if (ctx.cancelled) return;
+    }
+
     // Chrome suspends requestAnimationFrame on hidden tabs (document.hidden === true),
     // which stalls Gemini's Angular upload preview and Send submission on inactive tabs.
     // When this tab's Chrome window is UNFOCUSED and not minimized (never stealing OS window focus
@@ -1581,6 +1609,7 @@ async function runRelayJob(msg) {
     try {
       sub = await chrome.tabs.sendMessage(tab.tab_id, {
         action: "submit_turn",
+        expected_model: expectedModel,
         prompt: msg.prompt || "",
         attachments: staged.attachments,
         transferId: staged.transferId,
@@ -2074,6 +2103,7 @@ async function runRelayJob(msg) {
 function modelLabelsMatch(actual, expected) {
   if (!expected) return true;
   if (!actual) return false;
+  if (ArisAstraPro.version(expected)) return ArisAstraPro.matches(actual, expected);
   const norm = (s) =>
     String(s)
       .trim()
@@ -2084,9 +2114,9 @@ function modelLabelsMatch(actual, expected) {
   const e = norm(expected);
   if (!a) return false;
   if (a === e) return true;
-  // Never let "6" / "6 极高" / "中" falsely satisfy "6 Pro" or "6.2 Astra Pro"
+  // Never let a standard effort label satisfy a Pro request.
   if (/\bpro\b/.test(e) && !/\bpro\b/.test(a)) return false;
-  // Never let "6 Pro" / "6.2 Pro" / "6.2 Sol Pro" falsely satisfy "6.2 Astra Pro"
+  // Generic Astra requests still require an Astra label.
   if (/\bastra\b/.test(e) && !/\bastra\b/.test(a)) return false;
   // Enforce version boundary so "6.2 pro" never matches "6 pro"
   const esc = e.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

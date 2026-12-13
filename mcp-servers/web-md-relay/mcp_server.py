@@ -18,10 +18,17 @@ from typing import Any
 # Ensure sibling client_lib is importable regardless of cwd
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import client_lib  # noqa: E402
+from relay_cli import checked_tab_result  # noqa: E402
 
 SERVER_NAME = "web-md-relay"
 SERVER_VERSION = "1.0.0"
 PROTOCOL_VERSION = "2024-11-05"
+_codex_client = client_lib.is_codex_client()
+
+_PROFILE = {
+    "type": "string",
+    "description": "Chrome profile client_id from web_relay_list_tabs. Pair it with tab_id to disambiguate profiles.",
+}
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -59,12 +66,13 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Bind a friendly project alias (e.g. 'myproj-gpt6', 'thesis-gemini') to an open "
             "ChatGPT/Gemini tab or conversation URL so future sends reuse that exact thread "
-            "(keeping the user's chosen model and thinking intensity)."
+            "(ChatGPT Astra Pro review threads migrate to 6.3 Astra Pro at max effort)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "alias": {"type": "string", "description": "Short alias name for this project thread."},
+                "client_id": _PROFILE,
                 "tab_id": {"type": "integer", "description": "Chrome tab_id from web_relay_list_tabs."},
                 "thread_url": {"type": "string", "description": "Conversation URL (chatgpt.com/c/... or gemini.google.com/app/...)."},
                 "site": {"type": "string", "enum": ["chatgpt", "gemini"]},
@@ -101,8 +109,11 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "alias": {
                     "type": "string",
-                    "description": "Bound project thread alias (recommended; keeps user's chosen model/effort).",
+                    "description": "Bound project thread alias. ChatGPT Astra Pro reviews require 6.3 Astra Pro at max effort.",
                 },
+                "expected_model": {"type": "string", "description": "Requested web model. Legacy ChatGPT Astra Pro requests use 6.3 Astra Pro."},
+                "select_effort": {"type": "string", "description": "Requested web effort. Astra Pro requires max."},
+                "client_id": _PROFILE,
                 "thread_url": {
                     "type": "string",
                     "description": "Target conversation URL if not using an alias.",
@@ -147,15 +158,19 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "auto_failover": {
                     "type": "boolean",
-                    "description": "Default true: if a fresh (Turn-1) Gemini Web send hits a likely token-limit / text-AI refusal (e.g. '我只是一个文本 AI，在这方面没法帮到你。' or 'I'm having a hard time fulfilling your request.'), auto-route directly to ChatGPT (6.2 Astra Pro) without 24h-banning the Gemini profile; if it hits an account-level blanket refusal, cool that profile and retry on a healthy alternate Gemini profile (or ChatGPT 6.2 Astra Pro if no healthy Gemini profile remains).",
+                    "description": "Default true: if a fresh (Turn-1) Gemini Web send hits a likely token-limit / text-AI refusal (e.g. '我只是一个文本 AI，在这方面没法帮到你。' or 'I'm having a hard time fulfilling your request.'), auto-route directly to ChatGPT (6.3 Astra Pro) without 24h-banning the Gemini profile; if it hits an account-level blanket refusal, cool that profile and retry on a healthy alternate Gemini profile (or ChatGPT 6.3 Astra Pro if no healthy Gemini profile remains).",
                 },
                 "auto_retry_broken_downloads": {
                     "type": "boolean",
                     "description": "Default true (when download_attachments=true on ChatGPT): if ChatGPT generates a broken/dead download link (e.g. dead sandbox:/mnt/data/... link, HTTP 404/0B/HTML error, or download click yielding no file), automatically preserve the original full Markdown reply and send one short follow-up in the same thread asking ChatGPT for a fresh backup download link.",
                 },
+                "codex_review": {
+                    "type": "boolean",
+                    "description": "Set true for every authorized Codex research review and follow-up. Supply repo_dir. Pushes committed HEAD to GitHub origin, verifies it and adds the project and commit links. ChatGPT requires 6.3 Astra Pro (max).",
+                },
                 "include_repo_context": {
                     "type": "boolean",
-                    "description": "Default true: if prompt does not already mention a repo URL and input/output/repo_dir paths lie inside a Git repository with a hosted origin remote, automatically prepend a 1-line `[Repository Context: Repo: <https_url> | branch: <branch> | commit: <sha>]` header.",
+                    "description": "Optional automatic repository header outside Codex reviews. Codex reviews always include the verified GitHub URL and commit.",
                 },
                 "repo_dir": {
                     "type": "string",
@@ -202,6 +217,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "output_md": {"type": "string", "description": "Absolute .md path to save the extracted reply."},
                 "alias": {"type": "string"},
+                "client_id": _PROFILE,
                 "thread_url": {"type": "string"},
                 "tab_id": {"type": "integer"},
                 "site": {"type": "string", "enum": ["chatgpt", "gemini"]},
@@ -250,11 +266,28 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "web_relay_select_model",
+        "description": "Select a model and effort in the specified ChatGPT or Gemini tab without sending a prompt.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "alias": {"type": "string"},
+                "client_id": _PROFILE,
+                "thread_url": {"type": "string"},
+                "tab_id": {"type": "integer"},
+                "site": {"type": "string", "enum": ["chatgpt", "gemini"]},
+                "model": {"type": "string"},
+                "effort": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "web_relay_new_thread",
         "description": (
             "Silently open a brand-new background ChatGPT or Gemini conversation tab (never "
             "stealing focus), automatically select the requested model and reasoning effort "
-            "(defaults: Gemini='Neon'+'max', ChatGPT='6.2 Astra Pro'+'max'), and bind it to the "
+            "(defaults: Gemini='Neon'+'max', ChatGPT='6.3 Astra Pro'+'max'), and bind it to the "
             "standardized project+task alias '<project>-code-gpt' or '<project>-paper-gemini'."
         ),
         "inputSchema": {
@@ -264,16 +297,17 @@ TOOLS: list[dict[str, Any]] = [
                 "project_name": {"type": "string", "description": "Antigravity project name or workspace path; auto-generates alias '<project>-<code|paper>-<gpt|gemini>'."},
                 "task_type": {"type": "string", "enum": ["code", "paper"], "description": "Distinguish code vs paper thread under the same project (produces '-code-gpt' or '-paper-gemini')."},
                 "alias": {"type": "string", "description": "Optional explicit alias override."},
-                "model": {"type": "string", "description": "Model to select (defaults: 'Neon' on Gemini, '6.2 Astra Pro' on ChatGPT)."},
+                "auto_bind": {"type": "boolean", "description": "Default true. Set false to open a tab without updating the alias."},
+                "model": {"type": "string", "description": "Model to select (defaults: 'Neon' on Gemini, '6.3 Astra Pro' on ChatGPT)."},
                 "effort": {"type": "string", "description": "Reasoning effort to select (default 'max' for highest intensity)."},
                 "open_url": {"type": "string", "description": "Optional URL (e.g. ChatGPT Project '/g/g-p-.../project' or 'https://gemini.google.com/app')."},
                 "client_id": {"type": "string", "description": "Optional Chrome profile client_id (from web_relay_status) to pin this thread to a specific logged-in browser profile."},
                 "exclude_client_ids": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Optional Chrome profile client_ids to skip (e.g. a profile whose ChatGPT 6.2 Astra Pro hit quota downgrade).",
+                    "description": "Optional Chrome profile client_ids to skip (e.g. a profile whose ChatGPT 6.3 Astra Pro hit quota downgrade).",
                 },
-                "force_bind": {"type": "boolean"},
+                "force_bind": {"type": "boolean", "description": "Allow a mismatch for optional models. Cannot override Astra Pro verification."},
             },
             "required": ["site"],
             "additionalProperties": False,
@@ -292,7 +326,8 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "alias": {"type": "string", "description": "Bound project thread alias to roll over (e.g. 'myproj-code-gpt')."},
-                "expected_model": {"type": "string", "description": "Optional expected model label (e.g. '6.2 Astra Pro'); defaults to the previous thread's recorded model_label."},
+                "expected_model": {"type": "string", "description": "Expected model label. Legacy ChatGPT Pro bindings migrate to 6.3 Astra Pro."},
+                "select_effort": {"type": "string", "description": "Requested web effort. Astra Pro requires max."},
                 "open_url": {"type": "string", "description": "Optional explicit new-chat URL; defaults to the same ChatGPT Project /project URL (or https://chatgpt.com/ when switch_profile=true)."},
                 "site": {"type": "string", "enum": ["chatgpt", "gemini"]},
                 "client_id": {"type": "string", "description": "Optional explicit target Chrome profile client_id."},
@@ -305,7 +340,7 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "boolean",
                     "description": "If true, switch to a DIFFERENT online Chrome profile serving the same site (auto-excluding the current profile and using clean site home URL for cross-account safety). Always attach a context carryover brief when sending on the new profile!",
                 },
-                "force_bind": {"type": "boolean", "description": "If true, rebind even when detected model differs from expected_model."},
+                "force_bind": {"type": "boolean", "description": "Allow a mismatch for optional models. Cannot override Astra Pro verification."},
                 "reason": {"type": "string", "description": "Archive note for the retired thread (e.g. 'thread_limit_reached' or 'model_downgrade_failover')."},
             },
             "required": ["alias"],
@@ -331,7 +366,7 @@ def _tool_ok(data: dict[str, Any]) -> dict[str, Any]:
     return {
         "content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}],
         "structuredContent": data,
-        "isError": False,
+        "isError": data.get("ok") is False or data.get("state") == "error",
     }
 
 
@@ -352,13 +387,18 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             return _tool_ok(client_lib.api_request("GET", "/api/tabs"))
 
         if name == "web_relay_bind_tab":
-            return _tool_ok(client_lib.api_request("POST", "/api/bind", payload=args))
+            return _tool_ok(checked_tab_result(client_lib.api_request("POST", "/api/bind", payload=args)))
+
+        if name == "web_relay_select_model":
+            result = client_lib.api_request("POST", "/api/select_model", payload=args, timeout=30.0)
+            return _tool_ok(checked_tab_result(result))
 
         if name == "web_relay_send":
             wait_sec = float(args.get("wait_seconds", 0.0) or 0.0)
+            endpoint = "/api/codex-review" if args.get("codex_review") is True else "/api/send"
             return _tool_ok(
                 client_lib.api_request(
-                    "POST", "/api/send", payload=args, timeout=max(40.0, wait_sec + 15.0)
+                    "POST", endpoint, payload={**args, "codex_client": _codex_client}, timeout=max(40.0, wait_sec + 15.0)
                 )
             )
 
@@ -399,13 +439,15 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             return _tool_ok(client_lib.api_request("POST", f"/api/jobs/{job_id}/cancel", payload={}))
 
         if name == "web_relay_new_thread":
-            return _tool_ok(client_lib.api_request("POST", "/api/new_thread", payload=args, timeout=55.0))
+            result = client_lib.api_request("POST", "/api/new_thread", payload=args, timeout=55.0)
+            return _tool_ok(checked_tab_result(result, None if args.get("auto_bind") is False else "bound"))
 
         if name == "web_relay_rollover":
             alias = str(args.get("alias") or "").strip()
             if not alias:
                 return _tool_err("alias is required")
-            return _tool_ok(client_lib.api_request("POST", "/api/rollover", payload=args, timeout=45.0))
+            result = client_lib.api_request("POST", "/api/rollover", payload=args, timeout=45.0)
+            return _tool_ok(checked_tab_result(result, "rebound"))
 
         return _tool_err(f"unknown tool: {name}")
     except Exception as exc:
@@ -418,6 +460,8 @@ def handle_rpc(msg: dict[str, Any]) -> dict[str, Any] | None:
     params = msg.get("params") or {}
 
     if method == "initialize":
+        global _codex_client
+        _codex_client = client_lib.is_codex_client() or "codex" in str((params.get("clientInfo") or {}).get("name", "")).lower()
         client_proto = params.get("protocolVersion") or PROTOCOL_VERSION
         return {
             "jsonrpc": "2.0",
