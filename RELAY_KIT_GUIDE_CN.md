@@ -38,7 +38,7 @@ flowchart LR
 | **一键安装脚本** | `relay-kit/install_windows.ps1` | 自动创建 WSL 便携软链、安装 3 个全局 Skill、生成你本机专属 Token 并导出 Chrome 扩展目录、打印 MCP 配置 |
 | **Web 中继 + Chrome 扩展** | `mcp-servers/web-md-relay/` | 让 Antigravity 直接操作你已登录的 ChatGPT / Gemini 网页：自动上传本地文件、选择模型与思考深度、最多等待 40 分钟、完整保存 Markdown 回复并自动下载解压附件 |
 | **Codex WSL 桥接与多账号路由** | `mcp-servers/web-md-relay/codex_wsl_bridge.py`<br>`mcp-servers/web-md-relay/codex_account_router.py` | 自动将 Windows UNC 路径转为 WSL 路径；单账号 `~/.codex/` 开箱即用，配置多账号池 `~/.codex-accounts/` 后自动按剩余配额路由，支持无缝手动换档 (`pin/unpin`) |
-| **防卡死看门狗** | `mcp-servers/web-md-relay/subagent_watchdog.py` | 巡检正在运行的 subagent / `/swarm` worker，防止子任务报错卡死超过 5–10 分钟无人处理 |
+| **防卡死看门狗** | `mcp-servers/web-md-relay/subagent_watchdog.py` | 巡检正在运行的后台子 Agent，防止子任务报错卡死超过 5–10 分钟无人处理 |
 | **3 个接力 Skill** | `skills/gpt-web-review/`<br>`skills/research-relay-workflow/`<br>`skills/paper-writing-relay/` | 分别对应「单次网页审稿」、「代码与实验自适应多模型闭环」、「顶刊/会议/中文学位论文全流程写作与打磨」 |
 
 ---
@@ -176,7 +176,7 @@ C:\Users\<你的Windows用户名>\.gemini\config\mcp_config.json
 
 ### 场景 2：代码与实验自适应多模型闭环（`research-relay-workflow`）
 适合中大型科研代码开发、算法迭代、多轮 Bug 修复与实验验证。
-- **分工架构**：Antigravity **Gemini Neon** 掌握全局路线图 `workflow/ROADMAP.md` 与架构/边界契约（Harness）→ 直接驱动本地 **Codex `gpt-6.3-astra @ ultra`** 执行主力代码编写、重构、性能优化与 P0 修复（`workspace-write`），并以独立干净会话执行 `read-only` 代码/日志真值核验 → 里程碑节点自动推送并发送给 **ChatGPT Web `6.3 Astra Pro` Max** 做深度架构/理论诊断（可选按需拉起 Gemini Carbon `/swarm` 并行只读调研，配合 **5 分钟 Watchdog** 防子 Agent 卡死）。
+- **分工架构（方案 A，零 Carbon 配额消耗）**：Antigravity **Gemini Neon** 专职掌握全局路线图 `workflow/ROADMAP.md`、架构设计、审稿研判与边界契约（Harness，Gemini 订阅额度全部留给主脑）→ 单路或多路并发直接驱动本地 **Codex `gpt-6.3-astra @ ultra` CLI** 执行代码编写、重构、性能优化、P0 修复（`workspace-write`，多路写任务自动用独立 `git worktree` 隔离）以及并行只读代码/日志调研与真值审计（`read-only`，全自动走 `~/.codex-accounts/*` 多账号池原子预留与分流）→ 里程碑节点自动推送并发送给 **ChatGPT Web `6.3 Astra Pro` Max** 做深度架构/理论诊断。**全面停用 Gemini Carbon `/swarm`**，避免透支 Gemini 订阅配额。
 
 **直接复制使用示例：**
 - 新建或接手科研代码项目：
@@ -247,7 +247,7 @@ C:\Users\<你的Windows用户名>\.gemini\config\mcp_config.json
      固定账号不可用时停止该请求。用 `unpin "$THREAD_ID"` 取消绑定，用续跑工具的 `clear` 关闭阈值规则。已运行的旧版入口要等桌面正常重连才加载新版。不要中断正在跑的回合。已加载的空闲对话可能需要等原服务释放约一分钟，确认释放后才能在新账号下继续。查看最近实际回合用 `status`，查看设置用 `get`。规则不会自行唤醒已停止的任务。
 
 ### 7.2 5 分钟子 Agent 防卡死巡检与开跑前强制审核门禁
-- **5 分钟 Watchdog（`subagent_watchdog.py`）**：Skill 已自动内置看门狗规则，使用 `/swarm` 或子 Agent 跑长任务时主进程每 5 分钟自动巡检是否有静默卡死、429 或异常退出。手动检查命令：
+- **5 分钟 Watchdog（`subagent_watchdog.py`）**：当使用轻量级 `invoke_subagent`（如论文 PDF 视觉巡检）时每 5 分钟自动巡检是否有静默卡死、429 或异常退出；并发 Codex CLI 后台任务直接走完成回调与超时保护（零空转轮次）。手动检查命令：
   ```bash
   python3 ~/.aris/relay-dir/subagent_watchdog.py --conversation-id <会话ID> --stale-min 5
   ```

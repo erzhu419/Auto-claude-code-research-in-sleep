@@ -2,19 +2,21 @@
 name: research-relay-workflow
 description: >-
   Adaptive Neon-Hub semi-automatic research workflow orchestrated from Antigravity
-  (works in BOTH fresh conversations with MCP + /swarm tools AND existing/old
-  conversations via CLI fallback). Replaces rigid fixed-waterfall loops with dynamic
-  hub-and-spoke routing: Gemini Neon holds the long-context workflow/ROADMAP.md north
-  star and dynamically decides BOTH Review Routing (Codex gpt-6.3-astra @ ultra read-only
-  local code/ledger audit vs ChatGPT Web 6.3 Astra Pro Max deep analytical review vs both
-  at milestones vs skip) AND Execution/Fix Routing (Neon Harness + Codex gpt-6.3-astra @
-  ultra workspace-write as the PRIMARY coding, implementation, optimization, and P0-fix
-  engine; Neon direct edits for roadmap/triage/lightweight changes; optional Gemini Carbon
-  /swarm workers for parallel read-only exploration when explicitly needed). Supports Code
-  Hub (<project>-code-gpt) and seamless handoff to the dedicated paper-writing-relay skill
-  for Paper Loop (<project>-paper-gemini, prose by Neon/Gemini Web + read-only truth audit
-  by Codex gpt-6.3-astra @ ultra), true while-loop execution (no fixed-round checklists),
-  and verifiable Dual-Model Convergence tracking.
+  (works in BOTH fresh conversations with MCP tools AND existing/old conversations via
+  CLI fallback). Replaces rigid fixed-waterfall loops with dynamic hub-and-spoke routing:
+  Gemini Neon holds the long-context workflow/ROADMAP.md north star and reserves Gemini
+  subscription quota strictly for harness/architecture/triage/prose, dynamically deciding
+  BOTH Review Routing (Codex gpt-6.3-astra @ ultra read-only local code/ledger audit vs
+  ChatGPT Web 6.3 Astra Pro Max deep analytical review vs both at milestones vs skip) AND
+  Execution/Fan-Out Routing (Scheme A: Neon Harness + single or parallel Codex
+  gpt-6.3-astra @ ultra CLI via concurrent background run_command + isolated git worktrees
+  for ALL coding, refactoring, optimization, P0 fixes, and parallel read-only codebase/log
+  scouting — ZERO Gemini Carbon /swarm workers, ZERO Claude workers; Neon direct edits
+  only for roadmap/triage/lightweight changes). Supports Code Hub (<project>-code-gpt) and
+  seamless handoff to the dedicated paper-writing-relay skill for Paper Loop
+  (<project>-paper-gemini, prose by Neon/Gemini Web + read-only truth audit by Codex
+  gpt-6.3-astra @ ultra), true while-loop execution (no fixed-round checklists), and
+  verifiable Dual-Model Convergence tracking.
 ---
 
 # Adaptive Neon-Hub Research Workflow (Code Hub & Paper Loop)
@@ -51,7 +53,7 @@ Apply these four lightweight research principles on every round and wake-up (no 
 3. **Ablation-Driven Simplification & Dev/Confirmation Isolation (消融删繁就简 + 开发/确认分离)**: Keep development selection strictly separate from the frozen confirmation split/benchmark. Run component ablations on winning candidates and evaluate the full multi-metric trade-off (never tunnel-vision on one scalar while another key metric regresses): if removing a module preserves or improves overall quality/cost, prune the unnecessary complexity rather than stacking modules.
 4. **Opt-In Structured Ledger Only (`research-apply` 仅按需启用)**: Standard **`Neon Harness + Codex gpt-6.3-astra @ ultra`** workflows run directly on `workflow/ROADMAP.md` + `loop_controller.py next-round / record-round / check-pre-experiment / check-three-referee` (do NOT force `research-apply` JSON envelopes on general coding, multi-metric, or theoretical/proof tasks). Invoke `research-status / research-apply / research-verify` (`~/.aris/relay-dir/RESEARCH_PROGRAM.md`) **ONLY** when explicitly joining or sharing a paired single-metric scalar comparison study with Codex Desktop across hosts.
 
-Neon owns the plan, harness, and ledger, dispatching coding/refactoring/P0 repairs directly via **Neon Harness → Codex `gpt-6.3-astra @ ultra` (`workspace-write`)**, using a separate clean **`read-only` Codex `gpt-6.3-astra @ ultra`** session for forensic audits, and reserving optional Carbon `/swarm` workers for parallel read-only exploration when explicitly needed. On every `next-round` or wake, verify live job receipts and fresh evidence first (never resubmit a running job) and keep one pending wake per active wait (5-min watchdog only when subagents/`/swarm` workers are active; zero-turn background `poll --wait` / `wait-for` for web reviews and remote cluster batches).
+Neon owns the plan, harness, and ledger, dispatching single or parallel coding/refactoring/P0 repairs via **Scheme A: Neon Harness → concurrent Codex `gpt-6.3-astra @ ultra` CLI (`workspace-write`, isolated `git worktree`s when parallel)** and parallel read-only codebase/log scouting & forensic audits via separate clean **`read-only` Codex `gpt-6.3-astra @ ultra` CLI** runs — **NEVER spawn Gemini Carbon `/swarm` workers (conserve Gemini subscription quota strictly for Neon Harness & analysis!)**. On every `next-round` or wake, verify live job receipts and fresh evidence first (never resubmit a running job) and sleep at zero LLM turns while waiting on background `run_command` Codex CLI tasks, `relay_cli.py poll --wait`, or remote `scheduler wait-for` batches.
 
 ## 1. Hub-and-Spoke Architecture (Empirical Model Strengths & Guardrails)
 
@@ -72,8 +74,9 @@ Instead of a rigid mechanical 3-tier waterfall, **Gemini Neon** acts as the sing
    - **Strengths**: Markedly stronger analytical depth on hard research architecture, algorithms, math proofs, experimental validity, and reviewer-fatal flaws.
    - **Blind spots & Grounding Guard**: Slow (5–25 min), **strongly tends to be overly conservative** (treats short-term or local drawbacks as fatal blockers and prefers shrinking ambition), and lacks full local repo/files so critiques can occasionally be partial or misread local implementation details.
    - **Rule**: Send minimal high-signal self-contained packages (public repo URL + 1–3 key docs + crisp factual boundaries). Treat `6.3 Astra Pro` as a worst-case adversarial advisor — when `6.3 Astra Pro` replies, Neon ALWAYS cross-checks web claims against local code reality and retains final decision authority (overruling over-conservative scope cuts with written rationale when justified).
-4. **Gemini Carbon (`/swarm` Workers — Optional Parallel Explorer Helper)**:
-   - **Role**: Optional helper ONLY for parallel read-only codebase/literature exploration, independent multi-angle scouting, or when the user explicitly requests `/swarm`. No longer the default code implementer (code implementation & P0 fixes go directly to **Neon Harness → Codex `gpt-6.3-astra @ ultra`**). Still bound by the strict Gemini-only (zero Claude/Anthropic) policy and 5-min watchdog whenever invoked.
+4. **Hard Gemini Quota Conservation Policy (ZERO Gemini Carbon `/swarm` Workers, ZERO Claude)**:
+   - **Why**: Antigravity's `gemini-4-carbon-*` and `gemini-4-neon-*` share the **exact same Gemini subscription quota pool**. Spawning multiple Carbon `/swarm` workers (even for read-only scouting!) rapidly exhausts Gemini quota needed for Neon's main-brain harness, architecture, triage, and paper prose.
+   - **Rule**: **NEVER spawn Gemini Carbon `/swarm` workers (nor Claude/Anthropic workers)** — NOT for coding AND NOT for read-only codebase/log scouting! Even if the user mentions `/swarm` or parallel multi-track tasks, execute them via **Scheme A: Neon Parallel Codex `gpt-6.3-astra @ ultra` CLI Fan-Out** (see Section 2B below) unless the user explicitly overrides with *"force Gemini Carbon"*.
 5. **Paper Loop Handoff (`paper` stage — Delegate to `paper-writing-relay`)**:
    - Once Code Hub reaches `code_stage_complete` (or the user asks to write/polish a paper/thesis), load and run the dedicated **`paper-writing-relay`** skill: Neon owns all prose & cross-section cohesion ("不拧巴/牵一发动全身"), Gemini Web `Neon` Max (`<project>-paper-gemini`) audits narrative/3-referee panel/de-AI/rendered PDF visuals, Codex `gpt-6.3-astra @ ultra` (`read-only` ONLY, never prose edits) audits raw-ledger numbers & 3-layer DBLP citations, and ChatGPT `6.3 Astra Pro` runs optional Tier-S Kill-Argument stress-tests.
 
@@ -127,7 +130,7 @@ Do **NOT** mechanically force every minor iteration through `Codex Write -> Code
 | **P0 surviving 1 failed Astra repair cycle OR cyclic P0 reopen** (`p0_escalation.stage == "codex_astra_ultra"`, Code Hub ONLY) | **Tightened Neon Harness → Codex `gpt-6.3-astra` (`ultra`, `workspace-write`)** (2nd & final repair cycle) | **Anti-Stuck P0 Guard Stage 1 (防循环卡死)**: Neon MUST include a root-cause post-mortem of what the 1st Astra attempt tried and why it failed/regressed before dispatching the 2nd cycle (max 2 Astra P0 repair cycles total). |
 | **P0 STILL unresolved after 2 Astra (`ultra`) cycles** (`p0_escalation.stage == "architectural_escalation"`, auto `strategic_fork` pause) | **ChatGPT Web `6.3 Astra Pro` Architectural Diagnosis / Human Decision** | **Anti-Stuck P0 Circuit Breaker Stage 2**: Stop brute-force patching with Codex `gpt-6.3-astra`; diagnose the underlying design/math contradiction with `6.3 Astra Pro` (`max`) or pause for human decision. |
 | **Roadmap updates, triage/tie-break decisions, lightweight edits, handoff briefs, paper-wide prose edits** | **Neon Direct Edit** | Maintains narrative cohesion and single decision authority. |
-| **Optional parallel read-only codebase/literature scouting** (or when user explicitly invokes `/swarm`) | **Gemini Carbon via `/swarm`** (optional) | See Optional Swarm Dispatch Protocol below. Strictly Gemini-only (zero Claude/Anthropic) + 5-min watchdog. |
+| **Parallel read-only codebase/log scouting, multi-angle diagnostics, or parallel multi-hypothesis implementation** (replaces `/swarm`!) | **Scheme A: Neon Parallel Codex `gpt-6.3-astra @ ultra` CLI Fan-Out** (concurrent background `run_command`s) | **ZERO Gemini Carbon `/swarm` workers!** Launch 2–4 concurrent `run-codex --sandbox read-only` tasks for scouting/audits, or 2–3 concurrent `run-codex --sandbox workspace-write` tasks in isolated `git worktree`s for parallel coding. See Scheme A Protocol below. |
 
 #### Neon Surgical Harness Protocol & Anti-Stuck P0 Circuit Breaker (Code Hub ONLY — NEVER Paper Loop)
 To combine Neon's long-context architectural north star with Codex `gpt-6.3-astra @ ultra`'s coding precision — while preventing infinite P0 patch loops:
@@ -153,34 +156,31 @@ To combine Neon's long-context architectural north star with Codex `gpt-6.3-astr
      - This signals an underlying mathematical/architectural contradiction or an irreconcilable reviewer dispute. Neon packages a concise conflict brief (root conflict + what Neon Harness & Astra already tried + `workflow/ROADMAP.md` north star) and escalates to **ChatGPT Web `6.3 Astra Pro`** (`max`) for architectural consultation OR pauses to ask the user for a strategic decision.
    - Once P0s clear to `0`, escalation resets automatically to `normal`.
 
-### Optional Swarm Dispatch Protocol (Neon Coordinator -> Carbon Workers for Read-Only Exploration / Explicit `/swarm`)
+### Parallel Fan-Out Protocol — Scheme A (Neon -> Concurrent Codex `gpt-6.3-astra @ ultra` CLI, ZERO Carbon `/swarm`)
 
-When Neon optionally spawns **Carbon** workers (only for parallel read-only scouting/literature audits, or when the user explicitly requests `/swarm`; primary coding stays on **Neon Harness → Codex `gpt-6.3-astra @ ultra`**):
-1. **Strict Gemini-Only Model Policy (ZERO Claude / Anthropic)**:
-   - Run `swarm(action="models", all=true)` once to resolve the exact **Gemini Carbon** model identifier accepted by `swarm` (e.g., `Gemini 4 Carbon (High)`).
-   - **NEVER spawn or `swarm(action="model")` switch ANY worker to Claude (`Claude Opus`, `Claude Sonnet`, or any Anthropic model)** — not even during `429` / quota fallback! On quota/capacity issues, stay strictly inside the **Gemini** family (`Gemini 4 Carbon (High)` ↔ `Gemini 4 Neon`).
-2. Name the swarm via `swarm(action="title", title="<project> Research Hub")` (and load `swarm_pane` if inside an active `/swarm` session).
-3. Spawn Carbon worker(s) via `swarm(action="add", name="carbon-<task>", model="<Carbon>", workspace="inherit" | "share", brief="...")`:
-   - Use `workspace="inherit"` for read-only deep investigation or a single writer;
-   - Use `workspace="share"` when running multiple Carbon workers editing/building in parallel (**ALWAYS land/merge `share` commits back into the main workspace BEFORE calling `swarm(action="kill", ...)`**).
-4. **Mandatory Worker Anti-Hang Brief Contract**: Because workers start fresh with zero parent chat history, every `brief` MUST include:
-   - Exact absolute paths (`workflow/ROADMAP.md`, `04_triage_decision.md`, saved web review `.md`, downloaded/extracted attachment files, Codex audit `.md`), owned scope, and verifiable definition of done;
-   - **Command Timeout Guard**: MUST pass `NotificationTimeoutSeconds=180`–`300` on every non-trivial `run_command` (NEVER launch unguarded scripts that can hang silently for 30+ min);
-   - **Progress Heartbeat & Fast-Fail**: Post a 1-line `@coordinator [progress] ...` update on the board whenever work exceeds ~5 minutes or hits a milestone; report errors / `429` / unexpected slowness immediately instead of spinning silently.
-5. **Mandatory 5-Min Coordinator Watchdog & Escalation Ladder (NEVER Sleep Unsupervised!)**:
-   - Reactive wakeup alone does NOT fire if a worker hangs on an unguarded shell command, freezes on a `429`/error, or forgets to `@coordinator`.
-   - Therefore, whenever **ANY** `/swarm` worker or `invoke_subagent` is active (`working`), BEFORE ending your turn you **MUST** arm a 5-minute watchdog:
+To conserve Gemini subscription quota strictly for Neon (harness, architecture, triage, paper prose), **DO NOT spawn Gemini Carbon `/swarm` workers** (nor Claude/Anthropic workers). Whenever a task benefits from parallel execution (multi-angle read-only scouting, log diagnostics, independent forensic checks, or parallel multi-hypothesis coding/ablations), execute **Scheme A** directly from Neon:
+
+1. **Zero-Carbon / Zero-Claude Quota Guard**:
+   - **NEVER** call `swarm(action="add", ...)` with `Gemini 4 Carbon` or any `Claude` model — even when the user says `/swarm` or asks for parallel scouts/workers, translate that into **parallel `Codex gpt-6.3-astra @ ultra` CLI** background tasks unless the user explicitly says *"force Gemini Carbon"*.
+   - All concurrent Codex CLI runs route automatically through `~/.codex-accounts/*` with atomic per-job quota reservations (`codex_account_router.py`), protecting Gemini's quota completely.
+2. **Mode 1 — Parallel Read-Only Scouting / Log Diagnostics / Independent Audits (No Worktree Needed)**:
+   - Write 2–4 crisp, non-overlapping prompt files (`<batch_dir>/scout_1.md`, `scout_2.md`, ...) specifying exact paths/questions and required output report format.
+   - Launch them concurrently in the **SAME turn** as background `run_command`s (`WaitMsBeforeAsync=500`, `NotificationTimeoutSeconds=600`–`1200`), then **END THE TURN (call no more tools)** to wait at **ZERO LLM turns**:
+     ```bash
+     wsl -- bash -lc 'python3 "$HOME/.aris/relay-dir/loop_controller.py" run-codex "<wsl_project_root>" --loop-type code --sandbox read-only --model gpt-6.3-astra --effort ultra --prompt-file "<batch_dir>/scout_1.md" -o "<batch_dir>/scout_1_report.md"'
+     wsl -- bash -lc 'python3 "$HOME/.aris/relay-dir/loop_controller.py" run-codex "<wsl_project_root>" --loop-type code --sandbox read-only --model gpt-6.3-astra --effort ultra --prompt-file "<batch_dir>/scout_2.md" -o "<batch_dir>/scout_2_report.md"'
      ```
-     schedule(DurationSeconds=300, TimerCondition="any", Prompt="[5-min Watchdog] Check swarm(action='status') / manage_subagents, read_board, active WSL procs/git diff, and subagent_watchdog.py; intervene on stalls/errors/429 or re-arm 5-min watchdog.")
+     *(For quick non-loop workspaces without `loop_state_code.json`, invoke routed WSL `codex exec --sandbox read-only -m gpt-6.3-astra -c model_reasoning_effort="ultra" -o "<report.md>" - < "<prompt.md>"` directly.)*
+3. **Mode 2 — Parallel Multi-Hypothesis Coding / Disjoint Module Builds (Isolated `git worktree`s)**:
+   - Create isolated worktrees so parallel writers NEVER collide on the same working tree:
+     ```bash
+     wsl -- bash -lc 'git -C "<wsl_project_root>" worktree add "<wt_1>" -b "work/<slug_1>" HEAD && git -C "<wsl_project_root>" worktree add "<wt_2>" -b "work/<slug_2>" HEAD'
      ```
-     (`TimerCondition="any"` auto-cancels the timer at **ZERO wasted turns** whenever a worker reports early, while capping silent stall detection at **≤ 5 minutes** even across context compactions.)
-   - **Watchdog Inspection & Intervention Ladder (on every 5-min wakeup)**:
-     - **T+5m (1st silent tick)**: Do NOT blindly re-sleep just because status says `working`! Run `swarm(action="status")` (or `manage_subagents(action="list")`) + `read_board` + a 1-second health check (`python3 ~/.aris/relay-dir/subagent_watchdog.py --stale-min 5 --alerts-only` and/or workspace `git status` + WSL `ps`):
-       - If any worker shows `ERROR_OR_429`, `HUNG_TASK`, `stopped`, or `CLAUDE_MODEL_VIOLATION` → **intervene immediately** (kill hung child process, switch model strictly within Gemini via `swarm(action="model")`, nudge on board, or `kill` + respawn cleanly).
-       - If genuinely progressing (files/logs/CPU advancing normally) → quietly re-arm the next 5-min `schedule(DurationSeconds=300, TimerCondition="any", ...)`.
-     - **T+10m (2nd consecutive silent tick with zero progress)**: Immediately `@mention` the worker demanding live status/blockers AND inspect its running WSL processes & `transcript.jsonl` tail; terminate any runaway/wedged shell command or `kill` + respawn a fresh worker if wedged.
-   - **Scope Boundary & No `swarm_wait` Trap**: Do NOT arm 5-min watchdogs when waiting ONLY on a 40-min web relay (`relay_cli.py poll --wait`), a local Codex `run_command`, or a remote `scheduler wait-for` batch with **0 active `/swarm` or `invoke_subagent` workers** — and **NEVER call `swarm_wait` while waiting ONLY on a background `run_command`** (simply end your turn with no tool calls so the background task completion notification wakes you cleanly!).
-6. Once workers complete, verify diffs/tests directly, then apply Decision 2A (Review Router).
+   - Write a dedicated **Neon Surgical Harness Prompt** for each branch (exact goal, allowed file whitelist, anti-drift ban, exact test command), launch concurrent background `run_command`s (`WaitMsBeforeAsync=500`, `NotificationTimeoutSeconds=900`–`1800`) targeting each worktree (`--sandbox workspace-write --model gpt-6.3-astra --effort ultra`), and **END THE TURN** to sleep at zero LLM turns.
+   - As tasks finish, Neon inspects diffs/tests across all worktrees, cherry-picks/merges the verified winner(s) into the main workspace, removes temporary worktrees (`git worktree remove`), and applies Decision 2A (Review Router).
+4. **Watchdog & Wait Discipline (Zero Wasted Turns)**:
+   - Waiting on background `run_command` Codex CLI tasks, `relay_cli.py poll --wait`, or remote `scheduler wait-for` batches wakes Neon automatically via completion notification + `NotificationTimeoutSeconds` — **do NOT spin polling loops and NEVER call `swarm_wait`**.
+   - Only if a rare lightweight Antigravity `invoke_subagent` is active (e.g., ephemeral JPEG visual inspection in `paper-writing-relay` — strictly non-Claude, non-Carbon), arm a 5-min watchdog (`schedule(DurationSeconds=300, TimerCondition="any", ...)`) and inspect via `subagent_watchdog.py --stale-min 5 --alerts-only`.
 
 ### 2C. Large-Scale Experiment Execution Router (Remote `scheduler` vs Local Multi-Worker)
 

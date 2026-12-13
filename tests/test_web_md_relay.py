@@ -2416,6 +2416,11 @@ def test_pre_experiment_audit_gate_blocks_bypass_and_allows_audited_commits(
     assert "check-pre-experiment" in skill_md
     assert "STRICTLY `< 150` changed code lines" in skill_md
     assert "gpt-6.3-astra" in skill_md and "ultra" in skill_md and "Neon Harness" in skill_md
+    assert "NEVER spawn Gemini Carbon" in skill_md
+    assert "Scheme A" in skill_md
+    for rel_skill in ("skills/paper-writing-relay/SKILL.md", "skills/gpt-web-review/SKILL.md"):
+        s_txt = (repo_root / rel_skill).read_text(encoding="utf-8")
+        assert "NEVER spawn Gemini Carbon" in s_txt
 
 
 def test_p0_anti_stuck_escalation_to_neon_harnessed_codex_astra_ultra(
