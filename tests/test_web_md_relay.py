@@ -2419,6 +2419,7 @@ def test_pre_experiment_audit_gate_blocks_bypass_and_allows_audited_commits(
     assert 'NEVER call `swarm(action="add", ...)`' in skill_md
     assert "Carbon/Hydrogen/Neon" in skill_md
     assert "Scheme A" in skill_md
+    assert "`IDEA_SEED`" in skill_md
     for rel_skill in ("skills/paper-writing-relay/SKILL.md", "skills/gpt-web-review/SKILL.md"):
         s_txt = (repo_root / rel_skill).read_text(encoding="utf-8")
         assert 'NEVER call `swarm(action="add", ...)`' in s_txt
