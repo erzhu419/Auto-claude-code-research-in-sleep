@@ -41,6 +41,9 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("CODEX_ROUTER_CACHE_TTL", "60")
     pool = tmp_path / "accounts"
     secrets = _prepare_pool(pool)
+    # AUTO mode: per-thread pins & resume_policy operate only when no manual_override is set;
+    # give blue an earlier reset so AUTO naturally prefers blue when healthy.
+    router.clear_manual_override(pool)
     # All real process/probe paths are forbidden, including accidental retries.
     def forbidden(*args, **kwargs):
         raise AssertionError("unexpected backend or probe")
@@ -79,6 +82,7 @@ def env(tmp_path, monkeypatch):
     path = router.get_state_dir(pool) / "quota_cache.json"
     data = json.loads(path.read_text())
     data["entries"]["blue"]["primary_used_pct"] = 71
+    data["entries"]["blue"]["primary_resets_at"] -= 86400
     path.write_text(json.dumps(data))
     policy.configure(pool, "blue", "red", 30)
     policy.record(pool, THREAD, "blue", "old-turn")
@@ -305,3 +309,58 @@ def test_explicit_pin_never_uses_exhausted_or_unavailable_identity(env):
     best, _, _, rid = router.pick_with_backup_auto_redeem(
         mux.root, reserve=True, desktop_pin="red")
     assert best is None and rid is None and _reservations(mux.root) == []
+
+
+def test_manual_override_beats_resume_policy_and_thread_routes(env):
+    mux, old, new, state = env
+    path = router.get_state_dir(mux.root) / "quota_cache.json"
+    blue_snap = json.loads(path.read_text())["entries"]["blue"]
+    # Even when blue is below the 30% weekly threshold (71% used) AND THREAD is
+    # explicitly pinned to red in thread_routes.json, an operator manual_override
+    # to blue is strictly supreme: neither resume_policy nor thread_routes may override it.
+    routes.pin(mux.root, THREAD, "red")
+    router.set_manual_override("blue", accounts_root=mux.root)
+    assert policy.preferred(mux.root, THREAD) is None
+
+    msg = send(mux, req=90)
+    assert not mux.moves
+    assert frames(old.child_in)[-1] == msg and old.alias == "blue"
+    assert not frames(new.child_in)
+    assert _reservations(mux.root) == ["blue"]
+    old.server(_encode({"id": 90, "result": {"turn": {"id": "t-manual", "status": "inProgress"}}}))
+    old.server(_encode({"method": "turn/completed", "params": {
+        "threadId": THREAD, "turn": {"id": "t-manual", "status": "completed"}}}))
+    assert _reservations(mux.root) == []
+
+    # Restore blue's cached snapshot after turn-completion cache invalidation (fixture blocks live probe).
+    cache_doc = json.loads(path.read_text())
+    cache_doc["entries"]["blue"] = blue_snap
+    path.write_text(json.dumps(cache_doc))
+
+    # Direct router call with desktop_pin also yields to active manual_override.
+    best, _, _, rid = router.pick_with_backup_auto_redeem(
+        mux.root, reserve=True, desktop_pin="red"
+    )
+    assert best is not None and best.snapshot.alias == "blue"
+    router.release_reservation(mux.root, rid)
+
+    # If a thread was already loaded on a strict red worker before manual_override,
+    # switching manual_override to blue transfers the idle thread off the strict worker.
+    new.strict = True
+    new.alias = "red"
+    mux.owners[THREAD] = new
+    state.loaded = True
+    msg2 = send(mux, req=91)
+    assert THREAD in mux.moves and mux.moves[THREAD].destination is old
+    state.loaded = False
+    new.server(_encode({"method": "thread/closed", "params": {"threadId": THREAD}}))
+    mux.advance()
+    resume = frames(old.child_in)[-1]
+    assert resume["method"] == "thread/resume"
+    resumed(old, resume["id"])
+    mux.advance()
+    assert frames(old.child_in)[-1] == msg2 and old.alias == "blue"
+    assert _reservations(mux.root) == ["blue"]
+    old.server(_encode({"id": 91, "result": {"turn": {"id": "t-manual-2", "status": "inProgress"}}}))
+    old.server(_encode({"method": "turn/completed", "params": {
+        "threadId": THREAD, "turn": {"id": "t-manual-2", "status": "completed"}}}))

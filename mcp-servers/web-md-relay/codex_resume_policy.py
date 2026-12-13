@@ -210,8 +210,10 @@ def _eligible(root: Path, source: str, target: str, below: float) -> bool:
 
 
 def preferred(root: Path, thread: str) -> str | None:
-    """Return an eligible target hint. Unknown or stale data leaves normal routing intact."""
+    """Return an eligible target hint. Yields whenever global manual_override is active."""
     try:
+        if router.get_manual_override(root) is not None:
+            return None
         key = _key(thread)
         path = _path(root)
         doc = _read(path)

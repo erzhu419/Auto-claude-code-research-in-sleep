@@ -17,6 +17,7 @@ import pytest
 
 from tests.test_codex_thread_mux import BLUE, RED, FAKE_SERVER, RELAY, _prepare_pool
 
+import codex_account_router as router
 import codex_campaign_wake as wake_module
 import codex_thread_routes as routes
 import relay_campaign as campaign
@@ -146,6 +147,12 @@ def run_fake_restart(tmp_path: Path, specs=None, *, scenarios=None, client="Code
         expected = [tid for tid in ids if tid not in scenarios]
     pool, desktop = home / "pool", home / "desktop"
     secrets = _prepare_pool(pool)
+    # AUTO mode so per-thread campaign pins isolate onto separate backends.
+    router.clear_manual_override(pool)
+    cache_path = router.get_state_dir(pool) / "quota_cache.json"
+    cache_doc = json.loads(cache_path.read_text())
+    cache_doc["entries"]["blue"]["primary_resets_at"] -= 86400
+    cache_path.write_text(json.dumps(cache_doc))
     routes.pin(pool, ids[0], "blue")
     routes.pin(pool, ids[1], "red")
     desktop.mkdir()

@@ -2220,6 +2220,140 @@ def test_last_chance_expiring_voucher_rescue_and_pin_bypass(
     assert state2["consumed"] == ["acct-gmail"]
 
 
+def test_manual_override_beats_shadow_accounts_root_and_stale_force_alias(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Operator manual_override in real ~/.codex-accounts strictly defeats:
+    1) shadow CODEX_ACCOUNTS_ROOT symlinking a single profile from ~/.codex-accounts,
+    2) shadow CODEX_ACCOUNTS_ROOT copying auth.json (same account_id) from ~/.codex-accounts,
+    3) stale CODEX_ROUTER_ACCOUNT / force_alias (without stripping auto-redeem backup_policy),
+    4) desktop_pin,
+    while leaving pure isolated synthetic test pools untouched.
+    """
+    fake_home = tmp_path / "home"
+    real_pool = fake_home / ".codex-accounts"
+    real_pool.mkdir(parents=True)
+    for alias, aid in (("acct-a", "uuid-real-acct-a"), ("acct-b", "uuid-real-acct-b")):
+        d = real_pool / alias
+        d.mkdir()
+        (d / "auth.json").write_text(
+            json.dumps({"auth_mode": "chatgpt", "tokens": {"account_id": aid}}),
+            encoding="utf-8",
+        )
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.delenv("CODEX_ROUTER_DISABLED", raising=False)
+    now_live = time.time()
+    router.set_manual_override("acct-b", accounts_root=real_pool, mode="priority")
+    router.set_pool_auto_redeem_policy(real_pool, enabled=True, rescue_imminent_voucher_hours=120.0)
+
+    state: Dict[str, Any] = {"a_used": 20.0, "b_used": 30.0, "b_vouchers": [18.0]}
+
+    def _snaps_for(root: Path) -> list[router.AccountSnapshot]:
+        out: list[router.AccountSnapshot] = []
+        for alias, home in router.discover_accounts(root):
+            used = state["a_used"] if alias == "acct-a" else state["b_used"]
+            vch = [] if alias == "acct-a" else state["b_vouchers"]
+            out.append(
+                _snap(
+                    alias,
+                    used_pct=used,
+                    resets_in_hours=120.0,
+                    voucher_exp_hours=vch,
+                    base_time=now_live,
+                    home_root=str(root),
+                )
+            )
+        return out
+
+    monkeypatch.setattr(
+        router,
+        "_probe_all_with_generations",
+        lambda root, **kw: (_snaps_for(root), {a: 0 for a, _ in router.discover_accounts(root)}),
+    )
+
+    # 1. Symlink shadow pool containing ONLY acct-a + CODEX_ROUTER_ACCOUNT=acct-a -> redirected to real_pool -> acct-b!
+    shadow_sym = tmp_path / "shadow_sym"
+    shadow_sym.mkdir()
+    (shadow_sym / "acct-a").symlink_to(real_pool / "acct-a", target_is_directory=True)
+    monkeypatch.setenv("CODEX_ACCOUNTS_ROOT", str(shadow_sym))
+    monkeypatch.setenv("CODEX_ROUTER_ACCOUNT", "acct-a")
+
+    eff_root, redirected = router.resolve_effective_accounts_root(shadow_sym)
+    assert redirected is True and eff_root == real_pool
+
+    action, alias, codex_home, _, res_id, _ = routed_bin.resolve_routing_target(["exec", "hi"], reserve=True)
+    assert action == "routed"
+    assert alias == "acct-b"
+    assert Path(codex_home) == real_pool / "acct-b"
+    assert res_id is not None
+    assert (router.get_state_dir(real_pool) / "reservations.json").is_file()
+    router.release_reservation(real_pool, res_id)
+
+    # 2. Copied auth.json shadow pool (same live account_id) -> also redirected to real_pool -> acct-b!
+    shadow_copy = tmp_path / "shadow_copy"
+    (shadow_copy / "acct-a").mkdir(parents=True)
+    (shadow_copy / "acct-a" / "auth.json").write_text(
+        (real_pool / "acct-a" / "auth.json").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CODEX_ACCOUNTS_ROOT", str(shadow_copy))
+    eff_root2, redirected2 = router.resolve_effective_accounts_root(shadow_copy)
+    assert redirected2 is True and eff_root2 == real_pool
+    action2, alias2, _, _, res_id2, _ = routed_bin.resolve_routing_target(["exec", "hi"], reserve=True)
+    assert (action2, alias2) == ("routed", "acct-b")
+    router.release_reservation(real_pool, res_id2)
+
+    # 3. Pure isolated synthetic pool (distinct account_id, not symlinking real_pool) -> untouched!
+    iso_pool = tmp_path / "iso_pool"
+    (iso_pool / "acct-a").mkdir(parents=True)
+    (iso_pool / "acct-a" / "auth.json").write_text(
+        json.dumps({"auth_mode": "chatgpt", "tokens": {"account_id": "synthetic-unrelated"}}),
+        encoding="utf-8",
+    )
+    eff_root3, redirected3 = router.resolve_effective_accounts_root(iso_pool)
+    assert redirected3 is False and eff_root3 == iso_pool
+
+    # 4. Stale force_alias does NOT strip backup_policy auto-redeem for the manually chosen account!
+    state["b_used"] = 100.0
+    redeemed: list[str] = []
+
+    def _fake_redeem(root_arg, *, alias, home, credit_id, **kw):
+        redeemed.append(alias)
+        state["b_used"] = 0.0
+        state["b_vouchers"] = []
+        return {"ok": True, "tx_state": "CONFIRMED", "alias": alias}
+
+    monkeypatch.setattr(router, "_execute_redeem_tx_unlocked", _fake_redeem)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    ctx = router.read_active_loop_context(accounts_root=real_pool, cwd=ws)
+    assert ctx is not None
+    policy = router.BackupAutoRedeemPolicy.from_dict(ctx.get("backup_auto_redeem"))
+    best, _, auto_ev, rid_r = router.pick_with_backup_auto_redeem(
+        real_pool,
+        job_size="heavy",
+        force_alias="acct-a",
+        backup_policy=policy,
+        expected_demand_windows=1.0,
+        reserve=True,
+        workspace_cwd=ws,
+        expected_auth_epoch=int(ctx["auth_epoch"]),
+    )
+    assert redeemed == ["acct-b"]
+    assert auto_ev is not None and auto_ev["ok"] is True
+    assert best is not None and best.snapshot.alias == "acct-b"
+    router.release_reservation(real_pool, rid_r)
+
+    # 5. desktop_pin yields to active manual_override
+    best_dp, _, _, rid_dp = router.pick_with_backup_auto_redeem(
+        real_pool, job_size="light", desktop_pin="acct-a", reserve=True
+    )
+    assert best_dp is not None and best_dp.snapshot.alias == "acct-b"
+    router.release_reservation(real_pool, rid_dp)
+
+
+
 
 
 

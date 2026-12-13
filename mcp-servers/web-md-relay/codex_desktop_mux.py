@@ -365,6 +365,12 @@ class DesktopMux:
             self.moves.pop(tid, None)
             raise
 
+    def _effective_pin(self, tid: str) -> str | None:
+        """Per-thread pins apply only in AUTO mode; global manual_override always wins."""
+        if router.get_manual_override(self.root) is not None:
+            return None
+        return routes.lookup(self.root, tid)
+
     def advance(self):
         for tid, move in list(self.moves.items()):
             now = time.monotonic()
@@ -375,7 +381,7 @@ class DesktopMux:
                     raise router.RoutingError("Thread still loaded")
                 dst = move.destination
                 msg = move.message
-                if routes.lookup(self.root, tid) != (dst.fixed_alias if dst.strict else None):
+                if self._effective_pin(tid) != (dst.fixed_alias if dst.strict else None):
                     raise router.RoutingError("Thread pin changed")
                 if move.resume_id:
                     if not move.resumed:
@@ -460,7 +466,7 @@ class DesktopMux:
         try:
             if tid in self.resumes.values():
                 return self.reject(msg, "Waiting for an earlier resume. No duplicate sent.")
-            pin = routes.lookup(self.root, tid)
+            pin = self._effective_pin(tid)
             if owner and (owner.busy(tid) or self.status.get(tid, {}).get("type") == "active"):
                 if pin and pin != owner.alias and method not in {"thread/resume", "resumeConversation"}:
                     return self.reject(msg, "Account change requires an idle thread.")

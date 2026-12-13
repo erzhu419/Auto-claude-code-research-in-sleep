@@ -13,6 +13,7 @@ import pytest
 
 from tests.test_codex_app_server_routing import RELAY, _prepare_pool, _reservations
 
+import codex_account_router as router
 import codex_thread_routes as routes
 
 
@@ -123,7 +124,13 @@ for line in sys.stdin:
 @pytest.mark.parametrize("failure", ["", "reject", "stale"], ids=["parallel", "reject", "stale"])
 def test_desktop_pinned_thread_isolation(tmp_path: Path, failure: str):
     pool = tmp_path / "pool"
-    secrets = _prepare_pool(pool)  # Manual blue, even while red is pinned.
+    secrets = _prepare_pool(pool)
+    # AUTO mode: per-thread pins isolate RED while AUTO naturally picks blue for primary.
+    router.clear_manual_override(pool)
+    cache_path = router.get_state_dir(pool) / "quota_cache.json"
+    cache_doc = json.loads(cache_path.read_text())
+    cache_doc["entries"]["blue"]["primary_resets_at"] -= 86400
+    cache_path.write_text(json.dumps(cache_doc))
     routes.pin(pool, RED, "red")
     desktop = tmp_path / "desktop"
     desktop.mkdir()
@@ -246,3 +253,77 @@ def test_desktop_pinned_thread_isolation(tmp_path: Path, failure: str):
     assert {e["home"] for e in starts} == {str(desktop)}
     assert auth.read_text() == '{"original": true}'
     assert _reservations(pool) == []
+
+
+def test_manual_override_beats_thread_pin_in_desktop_mux(tmp_path: Path):
+    """When manual_override is active, a per-thread pin in thread_routes.json MUST yield."""
+    pool = tmp_path / "pool"
+    secrets = _prepare_pool(pool)  # Sets manual_override -> blue
+    routes.pin(pool, RED, "red")
+    desktop = tmp_path / "desktop"
+    desktop.mkdir()
+    (desktop / "auth.json").write_text('{"original": true}')
+    fake = tmp_path / "codex"
+    fake.write_text(f"#!{sys.executable}\n" + FAKE_SERVER)
+    fake.chmod(0o700)
+    env = {
+        "HOME": str(tmp_path), "PATH": str(tmp_path), "CODEX_HOME": str(desktop),
+        "CODEX_ACCOUNTS_ROOT": str(pool), "CODEX_REAL_BIN": str(fake),
+        "PYTHONDONTWRITEBYTECODE": "1", "FAIL_RED": "",
+    }
+    stderr = tmp_path / "stderr"
+    with stderr.open("wb") as err:
+        child = subprocess.Popen(
+            [sys.executable, str(RELAY / "codex_routed_bin.py"), "app-server", "--analytics-default-enabled"],
+            cwd=tmp_path, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, bufsize=0,
+        )
+    inbox = []
+
+    def send(**msg):
+        child.stdin.write(json.dumps(msg).encode() + b"\n")
+
+    def receive(request_id=None, *, method=None, thread=None):
+        deadline = time.monotonic() + 10
+        while True:
+            for i, msg in enumerate(inbox):
+                if msg.get("method") != method:
+                    continue
+                if method and msg["params"].get("threadId") == thread:
+                    return inbox.pop(i)
+                if not method and msg.get("id") == request_id:
+                    return inbox.pop(i)
+            left = deadline - time.monotonic()
+            assert left > 0 and select.select([child.stdout], [], [], left)[0], (request_id, method)
+            line = child.stdout.readline()
+            assert line, "desktop RPC ended early"
+            inbox.append(json.loads(line))
+
+    try:
+        send(id=1, method="initialize", params={"clientInfo": {"name": "desktop", "version": "1"}})
+        assert receive(1)["result"]["codexHome"] == str(desktop)
+        send(method="initialized")
+        send(id=2, method="thread/resume", params={"threadId": RED})
+        assert receive(2)["result"]["thread"]["id"] == RED
+        send(id=3, method="turn/start", params={"threadId": RED, "input": [{"type": "text", "text": "hi"}]})
+        assert receive(3)["result"]["turn"]["status"] == "inProgress"
+        assert _reservations(pool) == ["blue"]
+        send(id=4, method="turn/interrupt", params={"threadId": RED, "turnId": "turn-" + RED})
+        assert "result" in receive(4)
+        assert receive(method="turn/completed", thread=RED)["params"]["turn"]["status"] == "interrupted"
+        send(id=5, method="shutdown")
+        assert "result" in receive(5)
+        child.stdin.close()
+        assert child.wait(timeout=10) == 0
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
+        child.stdin.close()
+        child.stdout.close()
+        assert not any(secret in stderr.read_bytes() for secret in secrets)
+
+    events = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
+    starts = [e for e in events if e["event"] == "start"]
+    assert [(e["thread"], e["alias"]) for e in starts] == [(RED, "blue")]
+    assert _reservations(pool) == []
+

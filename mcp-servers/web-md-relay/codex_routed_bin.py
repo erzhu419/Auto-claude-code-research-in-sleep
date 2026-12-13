@@ -121,7 +121,12 @@ def resolve_routing_target(
             f"Unrecognized Codex subcommand '{parsed.subcommand}' in routed mode (fail-closed)"
         )
 
-    root = accounts_root or router.get_accounts_root()
+    root, shadowed = router.resolve_effective_accounts_root(accounts_root or router.get_accounts_root())
+    if shadowed:
+        print(
+            f"[codex-router] shadow CODEX_ACCOUNTS_ROOT redirected to real pool '{root}'",
+            file=sys.stderr,
+        )
     discovered = router.discover_accounts(root)
     if not discovered:
         # Strict fail-closed (R1-04): NEVER fall back to default ~/.codex when routing is enabled!
@@ -629,7 +634,12 @@ def run_supervised_codex(
 def main(argv: Optional[List[str]] = None) -> int:
     args = sys.argv[1:] if argv is None else list(argv)
     real_codex = router.resolve_real_codex_bin()
-    root = router.get_accounts_root()
+    root, shadowed = router.resolve_effective_accounts_root(router.get_accounts_root())
+    if shadowed:
+        print(
+            f"[codex-router] shadow CODEX_ACCOUNTS_ROOT redirected to real pool '{root}'",
+            file=sys.stderr,
+        )
 
     try:
         action, alias, codex_home, email, res_id, parsed = resolve_routing_target(
@@ -642,6 +652,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
 
     env = os.environ.copy()
+    if shadowed:
+        env["CODEX_ACCOUNTS_ROOT"] = str(root)
     if action == "mcp_server":
         # Recent Codex builds no longer ship mcp-server. Use the same per-call
         # bridge as Gemini, including its thread map for codex-reply.

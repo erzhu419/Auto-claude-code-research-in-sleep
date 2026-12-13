@@ -162,6 +162,72 @@ def get_accounts_root(override: Optional[str] = None) -> Path:
     return Path(raw).expanduser() if raw else ACCOUNTS_ROOT_DEFAULT
 
 
+def _read_auth_account_id(auth_path: Path) -> Optional[str]:
+    """Read local ChatGPT account_id from auth.json without any network I/O."""
+    try:
+        raw = json.loads(auth_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    tokens = raw.get("tokens")
+    if isinstance(tokens, dict):
+        acct_id = tokens.get("account_id")
+        if isinstance(acct_id, str) and acct_id.strip():
+            return acct_id.strip()
+    return None
+
+
+def resolve_effective_accounts_root(
+    accounts_root: Path,
+    *,
+    default_root: Optional[Path] = None,
+) -> Tuple[Path, bool]:
+    """Redirect shadow/subset CODEX_ACCOUNTS_ROOT directories back to the real default pool.
+
+    Prevents scripts from bypassing the operator's global manual_override.json (or AUTO
+    pool routing) by constructing a temporary CODEX_ACCOUNTS_ROOT that symlinks or copies
+    a single account from ~/.codex-accounts. Pure isolated test pools (e.g. pytest tmp_path
+    with synthetic auth files) are untouched.
+    """
+    real_default = default_root if default_root is not None else (Path.home() / ".codex-accounts")
+    if not real_default.is_dir():
+        return accounts_root, False
+    try:
+        canon_root = os.path.realpath(str(accounts_root.expanduser()))
+        canon_default = os.path.realpath(str(real_default.expanduser()))
+    except OSError:
+        return accounts_root, False
+    if canon_root == canon_default or not accounts_root.is_dir():
+        return accounts_root, False
+
+    discovered = discover_accounts(accounts_root)
+    if not discovered:
+        return accounts_root, False
+
+    for _, home in discovered:
+        try:
+            canon_home = os.path.realpath(str(home))
+            if os.path.commonpath([canon_home, canon_default]) == canon_default and canon_home != canon_default:
+                return real_default, True
+        except (OSError, ValueError):
+            continue
+
+    shadow_ids = {
+        aid for _, home in discovered
+        if (aid := _read_auth_account_id(home / "auth.json"))
+    }
+    if shadow_ids:
+        default_ids = {
+            aid for _, home in discover_accounts(real_default)
+            if (aid := _read_auth_account_id(home / "auth.json"))
+        }
+        if shadow_ids & default_ids:
+            return real_default, True
+
+    return accounts_root, False
+
+
 def get_state_dir(accounts_root: Path) -> Path:
     return accounts_root / "_router_state"
 
@@ -3112,16 +3178,14 @@ def pick_with_backup_auto_redeem(
         raise ValueError("excluded_aliases must be a set of account aliases")
     excluded = set(excluded_aliases or ())
     if desktop_pin is not None:
-        if not desktop_pin or desktop_pin in excluded:
+        if not desktop_pin:
             return None, [], None, None
-        force_alias = desktop_pin
         require_free = True
-        respect_manual_override = False
         backup_policy = None
     if excluded:
         backup_policy = None
     strict_headroom = reserve or require_free or bool(excluded)
-    root = accounts_root or get_accounts_root()
+    root, _ = resolve_effective_accounts_root(accounts_root or get_accounts_root())
     snaps, snap_gens = _probe_all_with_generations(root, use_cache=use_cache)
     if not snaps:
         return None, [], None, None
@@ -3139,23 +3203,25 @@ def pick_with_backup_auto_redeem(
             snaps, snap_gens = _probe_all_with_generations(root, use_cache=False)
 
         manual_override = get_manual_override(root) if respect_manual_override else None
+        # Operator manual_override (tui-top / `pin`) is strictly the highest-precedence decision:
+        # ignore any lower-layer per-thread desktop_pin, inherited CODEX_ROUTER_ACCOUNT, or workspace pin.
+        effective_desktop_pin = None if manual_override is not None else desktop_pin
+        effective_force_alias = None if manual_override is not None else (
+            effective_desktop_pin if effective_desktop_pin is not None else force_alias
+        )
+        if effective_desktop_pin is not None and effective_desktop_pin in excluded:
+            return None, [], None, None
         # Status reads should continue to show the actual quota for all profiles.
         blocked = _excluded_quota_aliases_unlocked(root, snaps, excluded) if strict_headroom else set()
-        if desktop_pin is not None:
-            if desktop_pin in blocked:
+        if effective_desktop_pin is not None:
+            if effective_desktop_pin in blocked:
                 return None, [], None, None
-            snaps = [s for s in snaps if s.alias == desktop_pin and s.account_id]
+            snaps = [s for s in snaps if s.alias == effective_desktop_pin and s.account_id]
             if not snaps:
                 return None, [], None, None
         if (blocked and manual_override and manual_override.get("mode") == "strict"
                 and manual_override.get("alias") in blocked):
             return None, [], None, None
-        # A workspace or inherited env pin predates the operator's tui-top choice.
-        # It can still restrict voucher permissions, never grant them to a new alias.
-        if manual_override and force_alias and force_alias not in (
-            manual_override.get("alias"), manual_override.get("email")
-        ):
-            backup_policy = None
 
         if backup_policy and backup_policy.enabled:
             def _eval_redeem(
@@ -3168,14 +3234,14 @@ def pick_with_backup_auto_redeem(
                         dataclasses.replace(s, reset_credits=[]) if s.alias in blocked else s
                         for s in cur_snaps
                     ]
-                if force_alias:
+                if effective_force_alias:
                     return evaluate_backup_auto_redeem(
                         cur_snaps,
                         policy=backup_policy,
                         expected_demand_windows=expected_demand_windows,
                         now=time.time(),
                         tx_journal=cur_txs,
-                        allowed_aliases=[force_alias],
+                        allowed_aliases=[effective_force_alias],
                     )
                 if manual_override:
                     pin_alias = str(manual_override.get("alias") or "")
@@ -3339,7 +3405,7 @@ def pick_with_backup_auto_redeem(
 
         now = time.time()
         reserved_map = _active_reserved_by_alias_unlocked(root, now)
-        admission_alias = None if manual_override else force_alias
+        admission_alias = effective_force_alias
         if blocked:
             if admission_alias and (admission_alias in blocked or any(
                 s.alias in blocked and s.email == admission_alias for s in snaps
@@ -3360,7 +3426,7 @@ def pick_with_backup_auto_redeem(
             strict_headroom=strict_headroom,
             voucher_tail_limit_pct=tail_limit_pct,
         )
-        if (blocked or desktop_pin is not None) and best and best.tier != 1:
+        if (blocked or effective_desktop_pin is not None) and best and best.tier != 1:
             # An inherited force_alias must not bypass free-headroom admission.
             best = None
         if manual_override is not None:
@@ -3408,7 +3474,7 @@ def pick_with_backup_auto_redeem(
                 alias=best.snapshot.alias,
                 cost=job_cost,
                 now=now,
-                isolated=desktop_pin is not None,
+                isolated=effective_desktop_pin is not None,
                 kind=reservation_kind,
             )
 

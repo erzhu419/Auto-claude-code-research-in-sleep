@@ -190,9 +190,9 @@ class DesktopSession:
         child = params.get("threadId") in getattr(getattr(self, "mux", None), "parents", {})
         size = DESKTOP_CHILD_SIZE if child else DESKTOP_TURN_SIZE
         # No automatic voucher consumption from an unbound desktop request.
-        # A low-quota preference still participates in normal quota recovery.
-        # An explicit UUID pin never does.
-        selected = self.fixed_alias if self.strict or not attempt else None
+        # Operator global manual_override strictly overrides any per-thread pin or resume preference.
+        manual = router.get_manual_override(self.root)
+        selected = None if manual is not None else (self.fixed_alias if self.strict or not attempt else None)
         thread = params.get("threadId") or params.get("conversationId") or ""
         if selected and not self.strict and not active and not child and thread:
             # A worker chosen for a low-quota handoff is not a permanent pin.
@@ -329,8 +329,8 @@ class DesktopSession:
             router.mark_quota_exhausted(self.root, self.alias, reset_at=reset_at(error))
         except (OSError, ValueError):
             print("[codex-router] Could not persist quota hold", file=sys.stderr)
-        if self.strict:
-            # Never recover an explicitly pinned thread under a different account.
+        if self.strict and router.get_manual_override(self.root) is None:
+            # Never recover an explicitly pinned thread under a different account in AUTO mode.
             return False
         self.waiting[job.thread] = job
         return True
