@@ -1,7 +1,7 @@
 ---
 name: gpt-image-figure
 description: "Generate publication-quality intuition figures via a dual-prompt-designer workflow (Claude vs. gpt-5.5), rendered by gpt-image-2. Use when the user says '画图', '做 intuition 图', 'visual abstract', 'paper figure via GPT', or has a conceptual figure brief and wants A/B prompt-design comparison. Distinct from `paper-illustration` (Gemini/paperbanana stack, iterative review loop) — this skill is one-shot per prompt, two prompts in parallel, user picks."
-argument-hint: [path-to-figure-brief.md | concept-description]
+argument-hint: "[path-to-figure-brief.md | concept-description]"
 allowed-tools: Bash(*), Read, Write, Edit, Glob
 ---
 

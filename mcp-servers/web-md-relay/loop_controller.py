@@ -717,6 +717,22 @@ def resolve_loop_codex_routing(
 
 # ─── Prompt Pack & Termination Gate (R1-05, R1-18) ──────────────────────────
 
+def _current_skill_snapshot(loop_type: str) -> dict[str, Any] | None:
+    """Return active global SKILL.md metadata + SHA-256 so running loops detect skill updates."""
+    skill_name = "paper-writing-relay" if loop_type == "paper" else "research-relay-workflow"
+    repo_root = Path(__file__).resolve().parents[2]
+    skill_path = repo_root / "skills" / skill_name / "SKILL.md"
+    if not skill_path.is_file():
+        return None
+    raw = skill_path.read_bytes()
+    return {
+        "skill_name": skill_name,
+        "skill_path": str(skill_path),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "size_bytes": len(raw),
+    }
+
+
 def build_round_prompt_injection(
     root: Path,
     st: dict[str, Any],
@@ -724,6 +740,7 @@ def build_round_prompt_injection(
     batch_info: dict[str, Any],
     codex_routing: dict[str, Any] | None = None,
     campaign: dict | None = None,
+    skill_updated: dict[str, Any] | None = None,
 ) -> str:
     loop_type = st.get("loop_type", "code")
     prev_issues = [i for i in (st.get("open_issues") or []) if i.get("status", "open") != "resolved"]
@@ -747,6 +764,14 @@ def build_round_prompt_injection(
         f"- **Roadmap SHA-256**: `{observations['roadmap']['sha256']}`",
         f"- **Rounds available including this one**: {available if available is not None else 'no numeric round limit specified'}",
     ]
+    if isinstance(skill_updated, dict) and skill_updated.get("changed"):
+        lines.extend([
+            "",
+            f"## 0.1 SKILL UPDATED SINCE LAST ROUND — RE-READ `{skill_updated.get('skill_name')}/SKILL.md`",
+            f"- **Detected Skill Update**: `{skill_updated.get('skill_name')}/SKILL.md` changed (`{str(skill_updated.get('prev_sha') or '')[:12]}` -> `{str(skill_updated.get('curr_sha') or '')[:12]}`).",
+            f"- **Required Action**: Re-read `{skill_updated.get('skill_path')}` (single-read safe, `{skill_updated.get('size_bytes')}` bytes) BEFORE executing this round so updated workflow guardrails apply immediately.",
+            "",
+        ])
     if campaign:
         lines.append("- **Continuing research**: Record stage results as checkpoints. Reassess the original "
                      "objective locally before concluding or changing scope. Preserve all user limits.")
@@ -1850,6 +1875,23 @@ def _open_next_round(
                 "reason": f"max_rounds ({max_rounds}) already reached; reconfigure or pass --force",
             }
 
+        skill_snap = _current_skill_snapshot(lt)
+        skill_updated: dict[str, Any] | None = None
+        if skill_snap is not None:
+            prev_skill_sha = str(st.get("last_seen_skill_sha256") or "").strip()
+            curr_skill_sha = skill_snap["sha256"]
+            if prev_skill_sha and prev_skill_sha != curr_skill_sha:
+                skill_updated = {
+                    "changed": True,
+                    "skill_name": skill_snap["skill_name"],
+                    "skill_path": skill_snap["skill_path"],
+                    "prev_sha": prev_skill_sha,
+                    "curr_sha": curr_skill_sha,
+                    "size_bytes": skill_snap["size_bytes"],
+                }
+            st["last_seen_skill_name"] = skill_snap["skill_name"]
+            st["last_seen_skill_sha256"] = curr_skill_sha
+
         with relay_campaign.admission(root, lt, st):
             batch_info = _allocate_batch(root, st, next_num, slug, campaign=campaign)
             save_state(root, st)
@@ -1878,7 +1920,8 @@ def _open_next_round(
         st_latest = st_snapshot
 
     prompt_pack = build_round_prompt_injection(root, st_latest, next_num, batch_info,
-                                               codex_routing=codex_routing, campaign=campaign)
+                                               codex_routing=codex_routing, campaign=campaign,
+                                               skill_updated=skill_updated)
     research = relay_research.snapshot(root, st_latest)
     if (
         st_latest.get("research_program")
@@ -1904,6 +1947,7 @@ def _open_next_round(
         "open_issues_count": len([i for i in st_latest.get("open_issues", []) if i.get("status", "open") != "resolved"]),
         "batch": batch_info,
         "prompt_injection_md": str(prompt_file),
+        "skill_updated": skill_updated,
         "research": research,
     }
 
@@ -3791,6 +3835,7 @@ def record_plan_fidelity_audit(
     no_cheating_ok: bool = False,
     mechanism_active_ok: bool = False,
     dossier_file: str = "",
+    trace_file: str | None = None,
     mechanism_activations: int | None = None,
     omissions_count: int = 0,
     compromises_count: int = 0,
@@ -3805,6 +3850,22 @@ def record_plan_fidelity_audit(
     if len(dossier_bytes.strip()) == 0:
         raise ValueError(f"Plan-fidelity dossier file is empty: {dossier_abs}")
     dossier_sha256 = hashlib.sha256(dossier_bytes).hexdigest()
+
+    trace_rel: str | None = None
+    trace_abs_str: str | None = None
+    trace_sha256: str | None = None
+    trace_bytes_len: int | None = None
+    if trace_file and str(trace_file).strip():
+        t_abs, t_rel = _resolve_dossier_path(root, str(trace_file))
+        if not t_abs.is_file():
+            raise FileNotFoundError(f"Spot-checked raw trace file does not exist: {t_abs}")
+        t_bytes = t_abs.read_bytes()
+        if len(t_bytes.strip()) == 0:
+            raise ValueError(f"Spot-checked raw trace file is empty: {t_abs}")
+        trace_rel = t_rel
+        trace_abs_str = str(t_abs)
+        trace_sha256 = hashlib.sha256(t_bytes).hexdigest()
+        trace_bytes_len = len(t_bytes)
 
     diff_stats = _git_code_diff_stats(root, None)
     head_sha = diff_stats["head_sha"]
@@ -3832,6 +3893,10 @@ def record_plan_fidelity_audit(
         "dossier_abs_path": str(dossier_abs),
         "dossier_sha256": dossier_sha256,
         "dossier_bytes": len(dossier_bytes),
+        "trace_file": trace_rel,
+        "trace_abs_path": trace_abs_str,
+        "trace_sha256": trace_sha256,
+        "trace_bytes": trace_bytes_len,
         "web_reviewed": bool(web_reviewed),
         "all_passed": all_passed,
         "notes": str(notes or "").strip(),
@@ -3995,6 +4060,31 @@ def evaluate_plan_fidelity_gate(
                     reasons.append(
                         f"plan_fidelity_dossier_modified: {dossier_raw} SHA-256 changed after audit ({live_sha[:12]} != {expected_sha[:12]}); re-run `record-fidelity-audit`"
                     )
+
+    trace_raw = str(rec.get("trace_file") or rec.get("trace_abs_path") or "").strip()
+    expected_trace_sha = str(rec.get("trace_sha256") or "").strip()
+    if trace_raw and expected_trace_sha:
+        t_cand, _ = _resolve_dossier_path(root, trace_raw)
+        if not t_cand.is_file():
+            t_abs_fb = Path(str(rec.get("trace_abs_path") or ""))
+            if t_abs_fb.is_file():
+                t_cand = t_abs_fb
+        if not t_cand.is_file():
+            reasons.append(f"plan_fidelity_trace_missing: {trace_raw} no longer exists on disk")
+        else:
+            t_live_bytes = t_cand.read_bytes()
+            if len(t_live_bytes.strip()) == 0:
+                reasons.append(f"plan_fidelity_trace_empty: {trace_raw} is empty")
+            else:
+                t_live_sha = hashlib.sha256(t_live_bytes).hexdigest()
+                if t_live_sha != expected_trace_sha:
+                    reasons.append(
+                        f"plan_fidelity_trace_modified: {trace_raw} SHA-256 changed after audit ({t_live_sha[:12]} != {expected_trace_sha[:12]}); re-run `record-fidelity-audit`"
+                    )
+    else:
+        warnings.append(
+            "trace_file_recommended: pass `--trace-file <raw_trace.jsonl>` on `record-fidelity-audit` to anchor anti-cheating to a spot-checked real raw input/output trace."
+        )
 
     # Check web review satisfaction (explicit flag OR passing tier2_verdict on HEAD / code-equivalent audited HEAD)
     term = st.get("termination") or {}
@@ -4392,6 +4482,7 @@ def cmd_record_fidelity_audit(args: argparse.Namespace) -> int:
         no_cheating_ok=bool(args.no_cheating_ok),
         mechanism_active_ok=bool(args.mechanism_active_ok),
         dossier_file=args.dossier_file,
+        trace_file=getattr(args, "trace_file", None),
         mechanism_activations=args.mechanism_activations,
         omissions_count=args.omissions_count,
         compromises_count=args.compromises_count,
@@ -5009,6 +5100,7 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--mechanism-active-ok", action="store_true", help="Confirmed claimed core mechanism(s) fired non-trivially and contributed causally")
     sp.add_argument("--mechanism-activations", type=int, help="Measured activation count of core mechanism(s); values <= 0 fail closed")
     sp.add_argument("--dossier-file", required=True, help="Path to non-empty Plan-Fidelity & Deviation Dossier markdown (e.g. 05_plan_fidelity_and_integrity_audit.md)")
+    sp.add_argument("--trace-file", help="Optional path to a non-empty spot-checked raw LLM input/output trace file (SHA-256 tamper-checked)")
     sp.add_argument("--omissions-count", type=int, default=0, help="Number of planned items dropped/deferred and explicitly documented in dossier")
     sp.add_argument("--compromises-count", type=int, default=0, help="Number of planned items modified/compromised and explicitly documented in dossier")
     sp.add_argument("--web-reviewed", action="store_true", help="Mark that ChatGPT Web 6.3 Astra Pro has reviewed this dossier + pushed HEAD")

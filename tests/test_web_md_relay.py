@@ -5776,6 +5776,108 @@ def test_plan_fidelity_mechanism_activation_and_anti_cheating_gate(tmp_path):
     assert "major code/architecture revision" in codex_skill
 
 
+def test_production_skill_size_caps_drift_alert_trace_file_and_sync_tool(tmp_path):
+    """Verify single-read <46KB skill caps, SKILL.md hot-reload alert, --trace-file check, and tools/sync_skills.py."""
+    import importlib.util
+    import loop_controller
+
+    # 1. Every primary relay SKILL.md stays strictly under Antigravity's 46,080-byte single-read cap
+    sync_spec = importlib.util.spec_from_file_location("sync_skills", REPO_ROOT / "tools" / "sync_skills.py")
+    assert sync_spec and sync_spec.loader
+    sync_mod = importlib.util.module_from_spec(sync_spec)
+    sync_spec.loader.exec_module(sync_mod)
+
+    size_rows = sync_mod.check_skill_sizes(REPO_ROOT)
+    assert len(size_rows) == 4
+    for row in size_rows:
+        assert row["exists"] is True and row["ok"] is True, f"Skill cap failed: {row}"
+    assert (REPO_ROOT / "skills" / "research-relay-workflow" / "references" / "ops-and-cli-reference.md").is_file()
+
+    # 2. tools/sync_skills.py 3-way check/sync/drift detection in isolated tmp dirs
+    fake_gemini = tmp_path / "win_gemini_skills"
+    fake_codex = tmp_path / "wsl_codex_skills"
+    assert sync_mod.main([
+        "--repo-root", str(REPO_ROOT),
+        "--win-gemini-dir", str(fake_gemini),
+        "--wsl-codex-dir", str(fake_codex),
+        "--check",
+    ]) == 2
+    assert sync_mod.main([
+        "--repo-root", str(REPO_ROOT),
+        "--win-gemini-dir", str(fake_gemini),
+        "--wsl-codex-dir", str(fake_codex),
+    ]) == 0
+    assert sync_mod.main([
+        "--repo-root", str(REPO_ROOT),
+        "--win-gemini-dir", str(fake_gemini),
+        "--wsl-codex-dir", str(fake_codex),
+        "--check",
+    ]) == 0
+    # Mutating a mirrored file immediately fails --check with exit 2
+    (fake_codex / "research-relay-workflow" / "SKILL.md").write_text("stale\n", encoding="utf-8")
+    assert sync_mod.main([
+        "--repo-root", str(REPO_ROOT),
+        "--win-gemini-dir", str(fake_gemini),
+        "--wsl-codex-dir", str(fake_codex),
+        "--check",
+    ]) == 2
+
+    # 3. SKILL.md hot-reload alert in next-round + --trace-file tamper check in record-fidelity-audit
+    proj = tmp_path / "prod_loop_proj"
+    proj.mkdir()
+
+    def _git(*args):
+        return subprocess.check_output(["git", "-C", str(proj), *args], text=True).strip()
+
+    _git("init")
+    _git("config", "user.email", "test@example.com")
+    _git("config", "user.name", "Test")
+    (proj / "core_engine.py").write_text("def run():\n    return 1\n", encoding="utf-8")
+    _git("add", "core_engine.py")
+    _git("commit", "-m", "init")
+    head_sha = _git("rev-parse", "HEAD")
+
+    assert loop_controller.main(["configure", str(proj), "--loop-type", "code", "--max-rounds", "5"]) == 0
+    assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "r1"]) == 0
+    b1 = next((proj / "workflow" / "03_diagnosis").glob("batch_001_*"))
+    assert "SKILL UPDATED SINCE LAST ROUND" not in (b1 / "00_round_prompt_injection.md").read_text(encoding="utf-8")
+
+    # Simulate an older running loop whose last_seen_skill_sha256 came from an older SKILL.md
+    st = loop_controller.load_state(proj, "code")
+    st["last_seen_skill_sha256"] = "0" * 64
+    loop_controller.save_state(proj, st)
+    ev1 = b1 / "01_ev.md"
+    ev1.write_text("r1 done\n", encoding="utf-8")
+    assert loop_controller.main([
+        "record-round", str(proj), "--loop-type", "code",
+        "--verdict", "needs_targeted_fix", "--p0-count", "0", "--p1-count", "0",
+        "--commit-sha", head_sha, "--evidence-file", str(ev1), "--tests-passed",
+    ]) == 0
+    assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "r2"]) == 0
+    b2 = next((proj / "workflow" / "03_diagnosis").glob("batch_002_*"))
+    p2_txt = (b2 / "00_round_prompt_injection.md").read_text(encoding="utf-8")
+    assert "## 0.1 SKILL UPDATED SINCE LAST ROUND" in p2_txt
+
+    # 4. --trace-file verification and tamper detection
+    dossier = b2 / "05_plan_fidelity_and_integrity_audit.md"
+    dossier.write_text("# Fidelity\n- Verified\n", encoding="utf-8")
+    trace = b2 / "raw_trace.jsonl"
+    trace.write_text('{"prompt": "clean", "activations": 5}\n', encoding="utf-8")
+    assert loop_controller.main([
+        "record-fidelity-audit", str(proj),
+        "--plan-compared-ok", "--no-cheating-ok", "--mechanism-active-ok",
+        "--mechanism-activations", "5",
+        "--dossier-file", str(dossier),
+        "--trace-file", str(trace),
+    ]) == 0
+    assert loop_controller.main(["check-plan-fidelity", str(proj), "--before-web-review"]) == 0
+    trace.write_text('{"prompt": "tampered"}\n', encoding="utf-8")
+    res_bad_trace = loop_controller.evaluate_plan_fidelity_gate(proj, require_web_review=False)
+    assert res_bad_trace["allowed"] is False
+    assert any("plan_fidelity_trace_modified" in r for r in res_bad_trace["reasons"])
+
+
+
 
 
 
