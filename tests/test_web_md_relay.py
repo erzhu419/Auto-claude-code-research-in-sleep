@@ -5572,9 +5572,9 @@ def test_plan_fidelity_mechanism_activation_and_anti_cheating_gate(tmp_path):
     assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "first_green"]) == 0
     batch_dir = next((proj / "workflow" / "03_diagnosis").glob("batch_001_*"))
 
-    # Prompt injection includes Section 4.1 Plan-Fidelity Gate + live status
+    # Prompt injection includes Section 4.1 Two-Tier Plan-Fidelity Gate + live status
     prompt_txt = (batch_dir / "00_round_prompt_injection.md").read_text(encoding="utf-8")
-    assert "## 4.1 Post-First-Green / Target-Achieved / Post-Major-Change Plan-Fidelity" in prompt_txt
+    assert "## 4.1 Two-Tier Plan-Fidelity" in prompt_txt
     assert "record-fidelity-audit" in prompt_txt
     assert "NOT YET RECORDED" in prompt_txt
 
@@ -5697,7 +5697,8 @@ def test_plan_fidelity_mechanism_activation_and_anti_cheating_gate(tmp_path):
     batch2 = next((proj / "workflow" / "03_diagnosis").glob("batch_002_*"))
     prompt2 = (batch2 / "00_round_prompt_injection.md").read_text(encoding="utf-8")
     assert "VERIFIED on" in prompt2
-    assert "NOT Debugging" in prompt2
+    assert "Good Drift" in prompt2
+    assert "Tier-L" in prompt2
     ev2 = batch2 / "01_web.md"
     ev2.write_text("6.3 Astra Pro approved fidelity dossier.\n", encoding="utf-8")
     assert (
@@ -5733,7 +5734,17 @@ def test_plan_fidelity_mechanism_activation_and_anti_cheating_gate(tmp_path):
     )
     assert loop_controller.main(["check-pre-experiment", str(proj), "--experiment-tier", "confirmation"]) == 0
 
-    # 7. Editing Python code after audit immediately invalidates plan_fidelity_audit!
+    # 6b. Minor non-core tweak (<= 50 lines in non-sensitive file like launch_cli.py) stays VALID with warning (no 20-min Web Pro re-review!)
+    (proj / "launch_cli.py").write_text("TIMEOUT_SEC = 300\n", encoding="utf-8")
+    _git("add", "launch_cli.py")
+    _git("commit", "-m", "minor timeout tweak")
+    res_minor = loop_controller.evaluate_plan_fidelity_gate(proj, require_web_review=True)
+    assert res_minor["allowed"] is True
+    assert res_minor["web_review_satisfied"] is True
+    assert any("minor_noncore_code_tweak_since_fidelity_audit" in w for w in res_minor["warnings"])
+    assert loop_controller.main(["check-plan-fidelity", str(proj)]) == 0
+
+    # 7. Editing a fidelity-sensitive file (even 1 line in core_engine.py!) immediately invalidates plan_fidelity_audit!
     (proj / "core_engine.py").write_text("def step(x):\n    return x + 2\n", encoding="utf-8")
     res_dirty = loop_controller.evaluate_plan_fidelity_gate(proj, require_web_review=False)
     assert res_dirty["allowed"] is False
@@ -5754,11 +5765,14 @@ def test_plan_fidelity_mechanism_activation_and_anti_cheating_gate(tmp_path):
     assert "check-plan-fidelity" in wf_skill
     assert "05_plan_fidelity_and_integrity_audit.md" in wf_skill
     assert "git status --ignored -s" in wf_skill
-    assert "NOT a Code Debugger" in wf_skill
+    assert "NOT a Routine Code Debugger" in wf_skill
+    assert "Good Drift" in wf_skill
+    assert "Tier-L" in wf_skill
     assert "每次大改后" in wf_skill
     codex_skill = (REPO_ROOT / "skills" / "skills-codex" / "research-relay-workflow" / "SKILL.md").read_text(encoding="utf-8")
     assert "activation_count > 0" in codex_skill
     assert "git status --ignored -s" in codex_skill
+    assert "Good Drift" in codex_skill
     assert "major code/architecture revision" in codex_skill
 
 

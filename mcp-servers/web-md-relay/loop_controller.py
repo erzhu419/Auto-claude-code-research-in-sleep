@@ -72,6 +72,12 @@ CORE_OR_RUNNER_HINTS = (
     "/src/", "src/", "/scripts/", "scripts/", "runner", "benchmark",
     "eval", "engine", "policy", "contract", "train", "experiment",
 )
+FIDELITY_SENSITIVE_HINTS = (
+    "/src/", "src/", "prompt", "llm", "arena", "env", "benchmark",
+    "eval", "metric", "engine", "policy", "contract", "verifier",
+    "reward", "core", "model", "agent", "method", "algo",
+)
+FIDELITY_MINOR_NONCORE_LINE_CAP = 50
 PRE_EXPERIMENT_PASSING_VERDICTS = {
     "pass", "ok", "approved", "clean", "minor", "minor_revision",
     "milestone_passed", "code_stage_complete", "ready_for_paper",
@@ -914,13 +920,19 @@ def build_round_prompt_injection(
             pf_head = str(pf_rec.get("head_sha") or "")[:9]
             pf_act = pf_rec.get("mechanism_activations")
             pf_web = "web_reviewed=yes" if pf_rec.get("web_reviewed") else "awaiting_web_review"
-            pf_diff = _git_code_diff_stats(root, str(pf_rec.get("head_sha") or "")) if pf_rec.get("head_sha") else {"changed_code_lines": 0, "dirty_code_lines": 0}
-            pf_changed = int(pf_diff.get("changed_code_lines") or 0)
+            pf_diff = _git_code_diff_stats(root, str(pf_rec.get("head_sha") or "")) if pf_rec.get("head_sha") else {"changed_code_lines": 0, "dirty_code_lines": 0, "changed_code_files": []}
+            pf_mat, pf_sens, pf_lines = _plan_fidelity_diff_assessment(pf_diff)
             pf_dirty = int(pf_diff.get("dirty_code_lines") or 0)
-            if pf_changed > 0 or pf_dirty > 0:
+            if pf_mat or pf_dirty > 0:
+                sens_note = f", sensitive={pf_sens[:3]}" if pf_sens else ""
                 pf_status_line = (
-                    f"STALE AFTER CODE CHANGE (+{pf_changed} committed / +{pf_dirty} dirty code lines since `{pf_head}`) — "
-                    f"RE-RUN Plan-Fidelity, Anti-Drift & Anti-Cheating Audit + `record-fidelity-audit` on current `HEAD`!"
+                    f"STALE AFTER CODE CHANGE (+{pf_lines} code lines / +{pf_dirty} dirty since `{pf_head}`{sens_note}) — "
+                    f"re-run local Plan-Fidelity & Anti-Cheating audit + `record-fidelity-audit` on current `HEAD`!"
+                )
+            elif pf_lines > 0:
+                pf_status_line = (
+                    f"VERIFIED on `{pf_head}` (`{pf_web}`, `mechanism_activations={pf_act}`; "
+                    f"+{pf_lines} minor non-core lines tolerated)"
                 )
             else:
                 pf_status_line = (
@@ -937,16 +949,13 @@ def build_round_prompt_injection(
             pf_status_line = "NOT YET RECORDED on this loop"
         lines.extend([
             "",
-            "## 4.1 Post-First-Green / Target-Achieved / Post-Major-Change Plan-Fidelity, Anti-Drift & Anti-Cheating Gate",
+            "## 4.1 Two-Tier Plan-Fidelity, Anti-Cheating & Role-Split Gate",
             f"- **Current Plan-Fidelity Status**: {pf_status_line}",
-            "- **Strict Role Split (GPT Web = Analysis & Solutions, NOT Debugging)**: Handle ALL code debugging, runtime bugs, test failures, and local P0 fixes via **Neon Harness -> Codex `gpt-6.3-astra @ ultra`** first. Reserve **ChatGPT Web `6.3 Astra Pro` (max)** strictly for **deep research/experimental analysis, failure attribution, compromise judgment, and proposing concrete architectural/methodological solutions**.",
-            "- **Mandatory Trigger**: Whenever a build **(a) first runs end-to-end green**, **(b) first reaches target metrics**, OR **(c) completes ANY major code/architecture revision (`>= 300` changed code lines, or `>= 150` lines touching core/prompt/eval/runner files)** — **STRICTLY BEFORE** scaling up (`n=5`), running frozen confirmation sweeps, or starting paper writing:",
-            "  1. **Plan-vs-Implementation & Anti-Drift Audit**: Check EVERY planned module, baseline, benchmark, and metric against `workflow/ROADMAP.md` (`EXACT` / `MODIFIED_OR_COMPROMISED` / `DROPPED_OR_DEFERRED` with explicit reason — zero silent omissions or drift).",
-            "  2. **Prompt / Harness / Eval Anti-Cheating Check (`Codex read-only` + Neon)**: Verify zero hardcoded answer formulas/spoilers in prompts, zero structurally isomorphic Track-2 re-skins, and zero eval leakage or mock fallbacks.",
-            "  3. **Core Mechanism Non-Trivial Activation Proof**: Verify `activation_count > 0` AND causal ablation contribution of claimed core mechanism(s) — NEVER celebrate aggregate scores if the core mechanism fired `0` times!",
-            "  4. **Write Dossier -> Record -> Push -> Send to ChatGPT Web `6.3 Astra Pro` (max) for Analysis & Solutions**: Synthesize findings into `05_plan_fidelity_and_integrity_audit.md`, commit & push, record via:",
-            "     `loop_controller.py record-fidelity-audit <project_root> --plan-compared-ok --no-cheating-ok --mechanism-active-ok --mechanism-activations <N> --dossier-file <dossier.md> [--web-reviewed]`",
-            "     and verify `loop_controller.py check-plan-fidelity <project_root>` + `check-pre-experiment <project_root> --experiment-tier confirmation --require-plan-fidelity` exit `0`.",
+            "- **Calibrated Role Split**: **Codex `gpt-6.3-astra @ ultra`** owns ALL routine code debugging, test/P0 fixes, AND full-repo line-by-line anti-cheating inspection (Web Pro cannot see every local file). **ChatGPT Web `6.3 Astra Pro` (max)** owns deep research/experimental analysis, compromise judgment, and proposing >=2 concrete architectural/methodological solutions (plus Stage-2 escalation ONLY when a conflict survives 2 Codex repair cycles).",
+            "- **Tier-L (Fast 2-Min Local Check — Every Major Change `>= 300` code lines or `>= 150` core/prompt/eval lines)**: Neon + read-only Codex check (1) `ROADMAP.md` alignment (encourage evidence-backed **Good Drift** when logged; ban silent **Bad Drift**), (2) raw Prompt/Harness/Eval code for answer spoilers or Track-2 isomorphism, (3) **at least 1 real raw input prompt + output trace** & core mechanism `activation_count > 0`. Do NOT block 20 min on Web Pro for pure refactors/bugfixes.",
+            "- **Tier-W (Dossier + Push + ChatGPT Web `6.3 Astra Pro` Analysis — True Milestones Only)**: Required at **(a) first-green / initial pilot results**, **(b) first target achievement**, **(c) substantive method/benchmark/scope pivot**, OR **(d) before `n=5`/frozen confirmation sweeps or paper writing**. Write `05_plan_fidelity_and_integrity_audit.md`, commit & push, record via:",
+            "  `loop_controller.py record-fidelity-audit <project_root> --plan-compared-ok --no-cheating-ok --mechanism-active-ok --mechanism-activations <N> --dossier-file <dossier.md> [--web-reviewed]`",
+            "  and verify `loop_controller.py check-plan-fidelity <project_root>` exits `0` (minor `<= 50`-line non-core tweaks like timeout/logging do not invalidate a verified Web Pro sign-off, whereas any edit in core/prompt/eval/llm files or `> 50` lines invalidates it).",
         ])
     else:
         expert_anchors = st.get("expert_anchors") or []
@@ -3383,6 +3392,24 @@ def _is_core_or_runner_path(rel_path: str) -> bool:
     return any(h in low for h in CORE_OR_RUNNER_HINTS)
 
 
+def _is_fidelity_sensitive_path(rel_path: str) -> bool:
+    low = rel_path.replace("\\", "/").lstrip("./").lower()
+    if low.startswith("tests/") or "/tests/" in low or Path(low).name.startswith("test_"):
+        return False
+    return any(h in low for h in FIDELITY_SENSITIVE_HINTS)
+
+
+def _plan_fidelity_diff_assessment(diff_stats: dict[str, Any]) -> tuple[bool, list[str], int]:
+    """Classify post-audit code diff: sensitive-file edits (even 1 line) or >50 non-core lines invalidate audit."""
+    if diff_stats.get("unavailable"):
+        return True, [], int(diff_stats.get("changed_code_lines") or 0)
+    changed_files = list(diff_stats.get("changed_code_files") or [])
+    changed_lines = int(diff_stats.get("changed_code_lines") or 0)
+    sensitive_files = [f for f in changed_files if _is_fidelity_sensitive_path(f)]
+    is_material = bool(sensitive_files) or (changed_lines > FIDELITY_MINOR_NONCORE_LINE_CAP)
+    return is_material, sensitive_files, changed_lines
+
+
 def _sha_matches(a: str | None, b: str | None) -> bool:
     if not is_valid_commit_sha(a) or not is_valid_commit_sha(b):
         return False
@@ -3918,10 +3945,20 @@ def evaluate_plan_fidelity_gate(
     code_changed_since_audit = False
     if head_sha and rec_sha and not _sha_matches(rec_sha, head_sha):
         diff_since = _git_code_diff_stats(root, str(rec_sha))
-        if diff_since.get("unavailable") or int(diff_since.get("changed_code_lines") or 0) > 0:
+        is_material, sens_files, changed_since_lines = _plan_fidelity_diff_assessment(diff_since)
+        if is_material:
             code_changed_since_audit = True
+            detail = (
+                f"touched fidelity-sensitive files {sens_files[:5]}"
+                if sens_files
+                else f"{changed_since_lines} non-core code lines changed (> {FIDELITY_MINOR_NONCORE_LINE_CAP} cap)"
+            )
             reasons.append(
-                f"stale_plan_fidelity_audit: recorded on {str(rec_sha)[:9]} but {diff_since.get('changed_code_lines')} code lines changed by HEAD {str(head_sha)[:9]}; re-verify and re-run `record-fidelity-audit`"
+                f"stale_plan_fidelity_audit: recorded on {str(rec_sha)[:9]} but by HEAD {str(head_sha)[:9]} {detail}; re-verify and re-run `record-fidelity-audit`"
+            )
+        elif changed_since_lines > 0:
+            warnings.append(
+                f"minor_noncore_code_tweak_since_fidelity_audit: +{changed_since_lines} non-core code lines in {list(diff_since.get('changed_code_files') or [])[:5]} since {str(rec_sha)[:9]} (tolerated without forcing Web Pro re-review)"
             )
 
     if not rec.get("plan_compared_ok"):
@@ -3969,9 +4006,13 @@ def evaluate_plan_fidelity_gate(
             if int(r.get("p0_count") or 0) > 0:
                 continue
             r_sha = r.get("commit_sha")
-            if not (_sha_matches(r_sha, head_sha) or (rec_sha and _sha_matches(r_sha, rec_sha))):
+            if str(r.get("tier2_verdict") or "").strip().lower() not in passing_verdicts:
                 continue
-            if str(r.get("tier2_verdict") or "").strip().lower() in passing_verdicts:
+            sha_equiv = _sha_matches(r_sha, head_sha) or (rec_sha and _sha_matches(r_sha, rec_sha))
+            if not sha_equiv and is_valid_commit_sha(r_sha) and head_sha:
+                r_mat, _, _ = _plan_fidelity_diff_assessment(_git_code_diff_stats(root, str(r_sha)))
+                sha_equiv = not r_mat
+            if sha_equiv:
                 web_review_satisfied = True
                 break
 

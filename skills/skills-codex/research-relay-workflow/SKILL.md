@@ -656,18 +656,17 @@ Check the handoff's concrete claims against source and raw evidence. Run focused
 checks that leave the audited checkout intact. Paper Loop work is read-only
 verification of reported numbers, citations, and reproducibility evidence.
 On any first-green, target-achieved, OR major code/architecture revision (`>= 300`
-changed code lines or `>= 150` lines touching core/prompt/eval/runner files — before
-scale-up, next milestone, or paper writing), explicitly audit: (a) Plan-vs-Implementation
-fidelity & anti-drift (every planned module, baseline, benchmark, and compromise/omission
-accounted for against `ROADMAP.md`),
-(b) prompt/harness/eval anti-cheating (zero hardcoded answer formulas or
-spoilers in prompts, zero structurally isomorphic re-skins masquerading as a
-second heterogeneous benchmark, zero eval leakage or mock fallbacks), and
-(c) core mechanism non-trivial activation (`activation_count > 0` and positive
-counterfactual contribution — never pass aggregate scores when the claimed
-mechanism fired 0 times). Handle all code debugging and local bug-fixing directly
-via Codex `gpt-6.3-astra @ ultra` — reserve ChatGPT Web `6.3 Astra Pro` strictly
-for deep research analysis and architectural/methodological solution design.
+changed code lines or `>= 150` lines touching core/prompt/eval/runner files), run
+the fast local Tier-L audit (Web Pro cannot read the full local repo):
+(a) Plan-vs-Implementation fidelity (accept evidence-backed Good Drift logged in
+`ROADMAP.md`; flag silent Bad Drift, dropped baselines, or undocumented compromises),
+(b) prompt/harness/eval anti-cheating (zero hardcoded answer formulas/spoilers,
+zero structurally isomorphic Track-2 re-skins, zero eval leakage/mock fallbacks), and
+(c) spot-check at least 1 real raw LLM input prompt + output trace AND verify core
+mechanism `activation_count > 0` (never pass aggregate scores when the claimed
+mechanism fired 0 times). Handle all routine debugging and local bug-fixing in Codex
+`gpt-6.3-astra @ ultra` — reserve ChatGPT Web `6.3 Astra Pro` for deep milestone
+analysis, solution design, or Stage-2 escalation after 2 failed Codex repair cycles.
 Also flag any verifier pinning external tool-repo SHAs
 (`loop_controller.py`, router scripts) instead of the project's own `HEAD`.
 When auditing runners or harnesses destined for large multi-account (`> 1`) or
