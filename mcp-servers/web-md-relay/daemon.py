@@ -708,6 +708,20 @@ def _normalize_attachment_basename(raw: str | None) -> str:
     return s.lower()
 
 
+_INLINE_VISUAL_SOURCES = frozenset(
+    {
+        "inline_data_svg",
+        "inline_dom_svg",
+        "inline_canvas_png",
+        "inline_data_img",
+        "inline_remote_img",
+        "iframe_svg",
+        "iframe_html",
+        "iframe_canvas_png",
+    }
+)
+
+
 def assess_broken_download_links(
     *,
     site: str | None,
@@ -735,7 +749,7 @@ def assess_broken_download_links(
     for item in (downloaded_files or []):
         if not isinstance(item, dict):
             continue
-        if item.get("source") == "inline_data_svg":
+        if item.get("source") in _INLINE_VISUAL_SOURCES:
             continue
         bn = _normalize_attachment_basename(item.get("filename"))
         if bn:
@@ -2627,7 +2641,7 @@ class RelayHub:
 
                 save_md = job._saved_primary_markdown or markdown
                 has_non_svg_dl = any(
-                    isinstance(it, dict) and it.get("source") != "inline_data_svg" for it in merged_downloads
+                    isinstance(it, dict) and it.get("source") not in _INLINE_VISUAL_SOURCES for it in merged_downloads
                 )
                 if not has_non_svg_dl and len(markdown) >= 240:
                     save_md = f"{save_md}\n\n---\n\n## Backup Link Follow-Up Reply\n\n{markdown}"
@@ -3328,7 +3342,11 @@ class RelayHub:
                 rel_link = self._format_relative_md_link(saved_path, out_path.parent)
                 rewritten_md = rewritten_md.replace(placeholder, rel_link)
 
-        existing_svg_count = sum(1 for item in collected if item.get("source") == "inline_data_svg")
+        existing_svg_count = sum(
+            1
+            for item in collected
+            if item.get("source") in _INLINE_VISUAL_SOURCES and str(item.get("mime") or "").lower() == "image/svg+xml"
+        )
         rewritten_md, extra_svgs = self._export_inline_markdown_data_svgs(
             job, out_path, rewritten_md, start_index=existing_svg_count + 1
         )

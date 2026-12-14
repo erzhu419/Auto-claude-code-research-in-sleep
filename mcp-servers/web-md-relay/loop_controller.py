@@ -909,6 +909,35 @@ def build_round_prompt_injection(
             "- **Mandatory Gate Before Launching Paid/Large Live Experiments**: Run `loop_controller.py check-pre-experiment <project_root> --experiment-tier <pilot|confirmation|large_sweep>` before burning live LLM/CLI/GPU runs (requires post-build external audit on current `HEAD` for `pilot`, and BOTH Codex `tier1` + ChatGPT Web `6.3 Astra Pro` `tier2` post-build audits on frozen `HEAD` for `confirmation`/`large_sweep`).",
             "- **Mandatory Pre-Launch Scale-Safety Tri-Audit (`> 1` Account OR `>= 2` CLI Threads)**: Before launching ANY large-scale task using `> 1` account or `>= 2` concurrent CLI threads, ALWAYS audit **(1) Code Efficiency** (hot loops/cProfile/idempotent resume), **(2) Network Traffic Leakage** (prompt/context bloat, base64/image blobs, uncapped retries/missing timeouts, per-worker redundant fetches), and **(3) Disk Space Abuse** (free disk >= 15 GB, no per-run repo/data duplication, bounded log/checkpoint size), then run `loop_controller.py check-scale-safety` -> `record-scale-audit` -> `check-pre-experiment --accounts <A> --cli-threads <T>`.",
         ])
+        pf_rec = st.get("plan_fidelity_audit") if isinstance(st.get("plan_fidelity_audit"), dict) else None
+        if pf_rec and pf_rec.get("all_passed"):
+            pf_head = str(pf_rec.get("head_sha") or "")[:9]
+            pf_act = pf_rec.get("mechanism_activations")
+            pf_web = "web_reviewed=yes" if pf_rec.get("web_reviewed") else "awaiting_web_review"
+            pf_status_line = (
+                f"RECORDED on `{pf_head}` (`{pf_web}`, `mechanism_activations={pf_act}`, "
+                f"`dossier={pf_rec.get('dossier_file')}`) — re-verify if code changed since `{pf_head}`"
+            )
+        elif pf_rec:
+            pf_status_line = (
+                f"INCOMPLETE/FAILED on `{str(pf_rec.get('head_sha') or '')[:9]}` "
+                f"(`plan_compared_ok={pf_rec.get('plan_compared_ok')}`, `no_cheating_ok={pf_rec.get('no_cheating_ok')}`, "
+                f"`mechanism_active_ok={pf_rec.get('mechanism_active_ok')}`, `mechanism_activations={pf_rec.get('mechanism_activations')}`)"
+            )
+        else:
+            pf_status_line = "NOT YET RECORDED on this loop"
+        lines.extend([
+            "",
+            "## 4.1 Post-First-Green / Target-Achieved Plan-Fidelity, Mechanism-Activation & Anti-Cheating Gate",
+            f"- **Current Plan-Fidelity Status**: {pf_status_line}",
+            "- **Mandatory Trigger**: Whenever a new architecture/method/pipeline **first runs end-to-end green** OR **first reaches its target headline metrics** — **STRICTLY BEFORE** scaling up (`n=5`), running frozen confirmation sweeps, or starting paper writing:",
+            "  1. **Plan-vs-Implementation Itemized Audit**: Check EVERY planned module, baseline, benchmark, and metric against `workflow/ROADMAP.md` (`EXACT` / `MODIFIED_OR_COMPROMISED` / `DROPPED_OR_DEFERRED` with explicit reason — zero silent omissions).",
+            "  2. **Prompt / Harness / Eval Anti-Cheating Check (`Codex read-only` + Neon)**: Verify zero hardcoded answer formulas/spoilers in prompts, zero structurally isomorphic Track-2 re-skins, and zero eval leakage or mock fallbacks.",
+            "  3. **Core Mechanism Non-Trivial Activation Proof**: Verify `activation_count > 0` AND causal ablation contribution of claimed core mechanism(s) — NEVER celebrate aggregate scores if the core mechanism fired `0` times!",
+            "  4. **Write Dossier -> Record -> Push -> Send to ChatGPT Web `6.3 Astra Pro` (max)**: Synthesize findings into `05_plan_fidelity_and_integrity_audit.md`, commit & push, record via:",
+            "     `loop_controller.py record-fidelity-audit <project_root> --plan-compared-ok --no-cheating-ok --mechanism-active-ok --mechanism-activations <N> --dossier-file <dossier.md> [--web-reviewed]`",
+            "     and verify `loop_controller.py check-plan-fidelity <project_root>` + `check-pre-experiment <project_root> --experiment-tier confirmation --require-plan-fidelity` exit `0`.",
+        ])
     else:
         expert_anchors = st.get("expert_anchors") or []
         offline_anchors = st.get("offline_anchors") or []
@@ -2313,6 +2342,8 @@ def _configure_settings(args: argparse.Namespace, base: dict, chosen_alias: str)
         base["termination"]["stop_on_verdicts"] = list(args.stop_verdict)
     if args.final_standard:
         base["termination"]["custom_final_standard"] = args.final_standard
+    if getattr(args, "require_plan_fidelity", False) and args.loop_type == "code":
+        base["termination"]["require_plan_fidelity_audit"] = True
 
 
 def cmd_configure(args: argparse.Namespace) -> int:
@@ -2366,6 +2397,10 @@ def cmd_configure(args: argparse.Namespace) -> int:
         }
         if keep_history and existing.get("research_program"):
             state["research_program"] = existing["research_program"]
+        if keep_history and isinstance(existing.get("scale_safety_audit"), dict):
+            state["scale_safety_audit"] = existing["scale_safety_audit"]
+        if keep_history and isinstance(existing.get("plan_fidelity_audit"), dict):
+            state["plan_fidelity_audit"] = existing["plan_fidelity_audit"]
         if args.initial_issue:
             for idx, txt in enumerate(args.initial_issue, 1):
                 state["open_issues"].append(
@@ -3692,6 +3727,273 @@ def record_scale_safety_audit(
     return {"ok": True, "scale_safety_audit": record}
 
 
+def _resolve_dossier_path(root: Path, dossier_file: str) -> tuple[Path, str]:
+    raw = str(dossier_file or "").strip()
+    if not raw:
+        raise ValueError("--dossier-file is required and must point to a non-empty plan-fidelity audit markdown file.")
+    is_abs_like = (
+        raw.startswith(("/", "~", "\\\\"))
+        or bool(re.match(r"^[A-Za-z]:[\\/]", raw))
+        or Path(raw).is_absolute()
+    )
+    if is_abs_like:
+        cand = daemon.normalize_local_path(raw).resolve()
+    else:
+        cand = (root / raw).resolve()
+    try:
+        rel = str(cand.relative_to(root.resolve()))
+    except ValueError:
+        rel = str(cand)
+    return cand, rel
+
+
+def record_plan_fidelity_audit(
+    root: Path,
+    *,
+    plan_compared_ok: bool = False,
+    no_cheating_ok: bool = False,
+    mechanism_active_ok: bool = False,
+    dossier_file: str = "",
+    mechanism_activations: int | None = None,
+    omissions_count: int = 0,
+    compromises_count: int = 0,
+    web_reviewed: bool = False,
+    notes: str = "",
+) -> dict[str, Any]:
+    """Persist HEAD-bound Post-First-Green Plan-Fidelity, Mechanism-Activation & Anti-Cheating attestation."""
+    dossier_abs, dossier_rel = _resolve_dossier_path(root, dossier_file)
+    if not dossier_abs.is_file():
+        raise FileNotFoundError(f"Plan-fidelity dossier file does not exist: {dossier_abs}")
+    dossier_bytes = dossier_abs.read_bytes()
+    if len(dossier_bytes.strip()) == 0:
+        raise ValueError(f"Plan-fidelity dossier file is empty: {dossier_abs}")
+    dossier_sha256 = hashlib.sha256(dossier_bytes).hexdigest()
+
+    diff_stats = _git_code_diff_stats(root, None)
+    head_sha = diff_stats["head_sha"]
+    dirty_lines = int(diff_stats["dirty_code_lines"])
+    mech_val = int(mechanism_activations) if mechanism_activations is not None else None
+    mech_count_ok = (mech_val is None) or (mech_val > 0)
+    all_passed = bool(
+        plan_compared_ok
+        and no_cheating_ok
+        and mechanism_active_ok
+        and mech_count_ok
+        and dirty_lines == 0
+        and bool(head_sha)
+    )
+    record = {
+        "head_sha": head_sha,
+        "dirty_code_lines_at_audit": dirty_lines,
+        "plan_compared_ok": bool(plan_compared_ok),
+        "no_cheating_ok": bool(no_cheating_ok),
+        "mechanism_active_ok": bool(mechanism_active_ok),
+        "mechanism_activations": mech_val,
+        "omissions_count": max(0, int(omissions_count or 0)),
+        "compromises_count": max(0, int(compromises_count or 0)),
+        "dossier_file": dossier_rel,
+        "dossier_abs_path": str(dossier_abs),
+        "dossier_sha256": dossier_sha256,
+        "dossier_bytes": len(dossier_bytes),
+        "web_reviewed": bool(web_reviewed),
+        "all_passed": all_passed,
+        "notes": str(notes or "").strip(),
+        "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+    with loop_state_lock(root, "code"):
+        st = load_state(root, "code")
+        if not isinstance(st, dict) or st.get("loop_type") != "code":
+            raise RuntimeError(
+                "workflow/loop_state_code.json is not configured; run `loop_controller.py configure <root> --loop-type code` first."
+            )
+        st["plan_fidelity_audit"] = record
+        save_state(root, st)
+    return {"ok": True, "plan_fidelity_audit": record}
+
+
+def evaluate_plan_fidelity_gate(
+    root: Path,
+    *,
+    require_web_review: bool = True,
+    require_audit: bool = True,
+) -> dict[str, Any]:
+    """Fail-closed Post-First-Green / Pre-Scale-Up Plan-Fidelity, Mechanism-Activation & Anti-Cheating Gate.
+
+    Verifies:
+      1. Valid loop_controller-managed `workflow/loop_state_code.json` and clean committed `HEAD`.
+      2. HEAD-bound `plan_fidelity_audit` recorded via `record-fidelity-audit` covering:
+         - Itemized Plan-vs-Implementation matrix (`plan_compared_ok`)
+         - Prompt/Harness/Eval anti-cheating & anti-isomorphism check (`no_cheating_ok`)
+         - Core mechanism non-trivial activation (`mechanism_active_ok` and `mechanism_activations > 0` if supplied)
+         - Non-empty tamper-checked dossier markdown (`dossier_file` + live `dossier_sha256` match)
+      3. When `require_web_review=True`, verifies the dossier & code have been reviewed by ChatGPT Web
+         `6.3 Astra Pro` (either `web_reviewed=True` on the fidelity record OR a passing `tier2_verdict`
+         recorded on the audited `HEAD` / current code-equivalent `HEAD` in `rounds`).
+    """
+    st = load_state(root, "code")
+    valid_state = (
+        isinstance(st, dict)
+        and st.get("loop_type") == "code"
+        and isinstance(st.get("rounds"), list)
+        and isinstance(st.get("termination"), dict)
+    )
+    if not valid_state:
+        return {
+            "ok": not require_audit,
+            "allowed": not require_audit,
+            "enforced": bool(require_audit),
+            "require_web_review": bool(require_web_review),
+            "reasons": (
+                ["unconfigured_or_stub_loop_state: initialize `workflow/loop_state_code.json` with `loop_controller.py configure <root> --loop-type code` first."]
+                if require_audit
+                else []
+            ),
+            "warnings": [],
+            "recorded_audit": None,
+            "next_action": (
+                "BLOCKED: run `loop_controller.py configure <root> --loop-type code`, complete the 4-point Plan-Fidelity audit, and record via `record-fidelity-audit`."
+                if require_audit
+                else "Plan-fidelity gate not enforced."
+            ),
+        }
+
+    rec = st.get("plan_fidelity_audit") if isinstance(st.get("plan_fidelity_audit"), dict) else None
+    enforced = bool(require_audit or (rec is not None))
+    diff_now = _git_code_diff_stats(root, None)
+    head_sha = diff_now["head_sha"]
+    dirty_lines = int(diff_now["dirty_code_lines"])
+    reasons: list[str] = []
+    warnings: list[str] = []
+
+    if rec is None:
+        msg = (
+            "missing_plan_fidelity_audit: after first-green / target-achieved build, audit Plan-vs-Implementation fidelity, "
+            "prompt/harness anti-cheating, and core mechanism activation (>0), write `05_plan_fidelity_and_integrity_audit.md`, "
+            "push, and record via `loop_controller.py record-fidelity-audit <root> --plan-compared-ok --no-cheating-ok --mechanism-active-ok --mechanism-activations <N> --dossier-file <path>`."
+        )
+        if enforced:
+            reasons.append(msg)
+        else:
+            warnings.append(msg)
+        return {
+            "ok": not enforced,
+            "allowed": not enforced,
+            "enforced": enforced,
+            "require_web_review": bool(require_web_review),
+            "head_sha": head_sha,
+            "dirty_code_lines": dirty_lines,
+            "recorded_audit": None,
+            "web_review_satisfied": False,
+            "reasons": reasons,
+            "warnings": warnings,
+            "next_action": (
+                "BLOCKED: complete the Post-First-Green Plan-Fidelity, Mechanism-Activation & Anti-Cheating Audit, write dossier, record via `record-fidelity-audit`, push, and submit to ChatGPT Web 6.3 Astra Pro."
+                if enforced
+                else "ADVISORY: record a Plan-Fidelity audit via `record-fidelity-audit` before scaling up or writing the paper."
+            ),
+        }
+
+    if not head_sha:
+        reasons.append("not_a_git_commit: cannot bind plan_fidelity_audit to a git HEAD commit")
+    if dirty_lines > 0:
+        reasons.append(
+            f"dirty_code_tree_after_plan_fidelity_audit: {dirty_lines} uncommitted code lines; commit and re-run `record-fidelity-audit`"
+        )
+    if int(rec.get("dirty_code_lines_at_audit") or 0) > 0:
+        reasons.append(
+            f"plan_fidelity_audit_recorded_on_dirty_tree: {rec.get('dirty_code_lines_at_audit')} dirty code lines existed when audit was recorded; commit cleanly and re-run `record-fidelity-audit`"
+        )
+
+    rec_sha = rec.get("head_sha")
+    code_changed_since_audit = False
+    if head_sha and rec_sha and not _sha_matches(rec_sha, head_sha):
+        diff_since = _git_code_diff_stats(root, str(rec_sha))
+        if diff_since.get("unavailable") or int(diff_since.get("changed_code_lines") or 0) > 0:
+            code_changed_since_audit = True
+            reasons.append(
+                f"stale_plan_fidelity_audit: recorded on {str(rec_sha)[:9]} but {diff_since.get('changed_code_lines')} code lines changed by HEAD {str(head_sha)[:9]}; re-verify and re-run `record-fidelity-audit`"
+            )
+
+    if not rec.get("plan_compared_ok"):
+        reasons.append("plan_fidelity_incomplete: missing `--plan-compared-ok` (itemized Plan-vs-Implementation matrix not verified)")
+    if not rec.get("no_cheating_ok"):
+        reasons.append("plan_fidelity_incomplete: missing `--no-cheating-ok` (prompt spoiler / Track-2 isomorphism / eval leakage check not verified)")
+    if not rec.get("mechanism_active_ok"):
+        reasons.append("plan_fidelity_incomplete: missing `--mechanism-active-ok` (core mechanism non-trivial activation not verified)")
+    mech_val = rec.get("mechanism_activations")
+    if mech_val is not None and int(mech_val) <= 0:
+        reasons.append(
+            f"zero_mechanism_activation: recorded mechanism_activations={mech_val} (<= 0); claimed core mechanism did NOT fire — fix prompt spoiler / bypass before advancing"
+        )
+
+    dossier_raw = str(rec.get("dossier_file") or rec.get("dossier_abs_path") or "").strip()
+    expected_sha = str(rec.get("dossier_sha256") or "").strip()
+    if not dossier_raw or not expected_sha:
+        reasons.append("missing_plan_fidelity_dossier: dossier path or SHA-256 missing in recorded audit")
+    else:
+        cand_path, _ = _resolve_dossier_path(root, dossier_raw)
+        if not cand_path.is_file():
+            abs_fallback = Path(str(rec.get("dossier_abs_path") or ""))
+            if abs_fallback.is_file():
+                cand_path = abs_fallback
+        if not cand_path.is_file():
+            reasons.append(f"plan_fidelity_dossier_missing: {dossier_raw} no longer exists on disk")
+        else:
+            live_bytes = cand_path.read_bytes()
+            if len(live_bytes.strip()) == 0:
+                reasons.append(f"plan_fidelity_dossier_empty: {dossier_raw} is empty")
+            else:
+                live_sha = hashlib.sha256(live_bytes).hexdigest()
+                if live_sha != expected_sha:
+                    reasons.append(
+                        f"plan_fidelity_dossier_modified: {dossier_raw} SHA-256 changed after audit ({live_sha[:12]} != {expected_sha[:12]}); re-run `record-fidelity-audit`"
+                    )
+
+    # Check web review satisfaction (explicit flag OR passing tier2_verdict on HEAD / code-equivalent audited HEAD)
+    term = st.get("termination") or {}
+    stop_verdicts = {str(v).lower() for v in (term.get("stop_on_verdicts") or [])}
+    passing_verdicts = PRE_EXPERIMENT_PASSING_VERDICTS | stop_verdicts
+    web_review_satisfied = bool(rec.get("web_reviewed"))
+    if not web_review_satisfied and not code_changed_since_audit:
+        for r in list(st.get("rounds") or []):
+            if int(r.get("p0_count") or 0) > 0:
+                continue
+            r_sha = r.get("commit_sha")
+            if not (_sha_matches(r_sha, head_sha) or (rec_sha and _sha_matches(r_sha, rec_sha))):
+                continue
+            if str(r.get("tier2_verdict") or "").strip().lower() in passing_verdicts:
+                web_review_satisfied = True
+                break
+
+    if require_web_review and not web_review_satisfied:
+        reasons.append(
+            "missing_web_review_of_plan_fidelity_dossier: push code + dossier and submit to ChatGPT Web 6.3 Astra Pro, "
+            "then record passing `--tier2-verdict` via `record-round` (or re-record with `--web-reviewed`) before scaling up or writing paper."
+        )
+
+    allowed = len(reasons) == 0
+    return {
+        "ok": allowed,
+        "allowed": allowed,
+        "enforced": enforced,
+        "require_web_review": bool(require_web_review),
+        "head_sha": head_sha,
+        "dirty_code_lines": dirty_lines,
+        "recorded_audit": rec,
+        "web_review_satisfied": web_review_satisfied,
+        "reasons": reasons,
+        "warnings": warnings,
+        "next_action": (
+            f"CLEAR: Plan-Fidelity, Mechanism-Activation & Anti-Cheating Gate passed on HEAD {str(head_sha)[:9]}."
+            if allowed
+            else (
+                "BLOCKED: resolve plan-fidelity / anti-cheating / mechanism-activation / web-review gaps, update dossier, "
+                "commit cleanly, and re-run `record-fidelity-audit`."
+            )
+        ),
+    }
+
+
 def evaluate_scale_safety(
     root: Path,
     *,
@@ -3805,6 +4107,7 @@ def evaluate_pre_experiment_gate(
     estimated_runs: int | None = None,
     per_run_disk_mb: float | None = None,
     min_free_gb: float = SCALE_SAFETY_MIN_FREE_GB,
+    require_plan_fidelity: bool = False,
 ) -> dict[str, Any]:
     """Programmatic anti-bypass gate blocking paid/large live experiments on unaudited builds.
 
@@ -3960,6 +4263,17 @@ def evaluate_pre_experiment_gate(
             if r_item not in reasons:
                 reasons.append(r_item)
 
+    plan_fidelity_required = bool(require_plan_fidelity or term.get("require_plan_fidelity_audit"))
+    plan_fidelity = evaluate_plan_fidelity_gate(
+        root,
+        require_web_review=(tier != "pilot"),
+        require_audit=plan_fidelity_required,
+    )
+    if plan_fidelity["enforced"] and not plan_fidelity["allowed"]:
+        for r_item in plan_fidelity["reasons"]:
+            if r_item not in reasons:
+                reasons.append(r_item)
+
     allowed = len(reasons) == 0
     return {
         "ok": allowed,
@@ -3972,6 +4286,7 @@ def evaluate_pre_experiment_gate(
         "has_head_tier2_audit": has_head_t2,
         "diff_stats": diff_stats,
         "scale_safety": scale_safety,
+        "plan_fidelity": plan_fidelity,
         "thresholds": {
             "code_line_threshold": code_line_threshold,
             "core_touch_line_threshold": PRE_EXPERIMENT_CORE_TOUCH_LINE_THRESHOLD,
@@ -3982,8 +4297,8 @@ def evaluate_pre_experiment_gate(
             f"CLEAR: proceed to launch {tier} experiment on frozen HEAD {str(head_sha)[:9]}."
             if allowed
             else (
-                "BLOCKED: complete required post-build external audit(s) AND (for >1 account / >=2 CLI threads) "
-                "the 3-way scale-safety audit (code efficiency, network leakage, disk abuse) on committed HEAD before launch."
+                "BLOCKED: complete required post-build external audit(s), plan-fidelity/anti-cheating audit (when enforced), "
+                "AND (for >1 account / >=2 CLI threads) the 3-way scale-safety audit on committed HEAD before launch."
             )
         ),
     }
@@ -4001,9 +4316,39 @@ def cmd_check_pre_experiment(args: argparse.Namespace) -> int:
         estimated_runs=args.estimated_runs,
         per_run_disk_mb=args.per_run_disk_mb,
         min_free_gb=args.min_free_gb,
+        require_plan_fidelity=bool(getattr(args, "require_plan_fidelity", False)),
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0 if res["allowed"] else 2
+
+
+def cmd_check_plan_fidelity(args: argparse.Namespace) -> int:
+    root = daemon.normalize_local_path(args.project_root)
+    res = evaluate_plan_fidelity_gate(
+        root,
+        require_web_review=not bool(getattr(args, "before_web_review", False)),
+        require_audit=True,
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res["allowed"] else 2
+
+
+def cmd_record_fidelity_audit(args: argparse.Namespace) -> int:
+    root = daemon.normalize_local_path(args.project_root)
+    res = record_plan_fidelity_audit(
+        root,
+        plan_compared_ok=bool(args.plan_compared_ok),
+        no_cheating_ok=bool(args.no_cheating_ok),
+        mechanism_active_ok=bool(args.mechanism_active_ok),
+        dossier_file=args.dossier_file,
+        mechanism_activations=args.mechanism_activations,
+        omissions_count=args.omissions_count,
+        compromises_count=args.compromises_count,
+        web_reviewed=bool(args.web_reviewed),
+        notes=args.notes or "",
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res["plan_fidelity_audit"]["all_passed"] else 2
 
 
 def cmd_check_scale_safety(args: argparse.Namespace) -> int:
@@ -4432,6 +4777,7 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--stop-when-zero-p1", action="store_true")
     sp.add_argument("--require-evidence", action="store_true", help="Require verified commit+evidence+tests+dual approval (default on for code loop)")
     sp.add_argument("--no-require-evidence", action="store_true", help="Explicitly disable strict evidence/dual-verdict completion gate")
+    sp.add_argument("--require-plan-fidelity", action="store_true", help="Always enforce HEAD-bound Post-First-Green Plan-Fidelity, Mechanism-Activation & Anti-Cheating Gate on check-pre-experiment")
     sp.add_argument("--final-standard")
     sp.add_argument("--pause-each-round", action="store_true")
     sp.add_argument("--no-pause-on-fork", action="store_true")
@@ -4591,7 +4937,32 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--estimated-runs", type=int, help="Optional total run count for disk footprint projection")
     sp.add_argument("--per-run-disk-mb", type=float, help="Optional measured/estimated MB written per run")
     sp.add_argument("--min-free-gb", type=float, default=SCALE_SAFETY_MIN_FREE_GB, help="Minimum free disk floor in GB (default 15.0)")
+    sp.add_argument("--require-plan-fidelity", action="store_true", help="Fail closed unless a HEAD-bound Plan-Fidelity, Mechanism-Activation & Anti-Cheating audit is recorded and verified")
     sp.set_defaults(func=cmd_check_pre_experiment)
+
+    sp = sub.add_parser(
+        "check-plan-fidelity",
+        help="Fail-closed Post-First-Green / Pre-Scale-Up gate verifying Plan-vs-Implementation fidelity, zero cheating, non-zero core mechanism activation, tamper-checked dossier, and Web 6.3 Astra Pro review",
+    )
+    sp.add_argument("project_root")
+    sp.add_argument("--before-web-review", action="store_true", help="Check items 1-3 + dossier integrity right before sending to ChatGPT Web 6.3 Astra Pro (skip requiring web review yet)")
+    sp.set_defaults(func=cmd_check_plan_fidelity)
+
+    sp = sub.add_parser(
+        "record-fidelity-audit",
+        help="Record HEAD-bound Post-First-Green Plan-Fidelity, Mechanism-Activation & Anti-Cheating attestation with tamper-checked dossier SHA-256",
+    )
+    sp.add_argument("project_root")
+    sp.add_argument("--plan-compared-ok", action="store_true", help="Confirmed itemized Plan-vs-Implementation audit (EXACT / MODIFIED_OR_COMPROMISED / DROPPED_OR_DEFERRED) completed")
+    sp.add_argument("--no-cheating-ok", action="store_true", help="Confirmed zero prompt answer formulas/spoilers, zero Track-2 structural isomorphism shortcuts, and zero eval leakage")
+    sp.add_argument("--mechanism-active-ok", action="store_true", help="Confirmed claimed core mechanism(s) fired non-trivially and contributed causally")
+    sp.add_argument("--mechanism-activations", type=int, help="Measured activation count of core mechanism(s); values <= 0 fail closed")
+    sp.add_argument("--dossier-file", required=True, help="Path to non-empty Plan-Fidelity & Deviation Dossier markdown (e.g. 05_plan_fidelity_and_integrity_audit.md)")
+    sp.add_argument("--omissions-count", type=int, default=0, help="Number of planned items dropped/deferred and explicitly documented in dossier")
+    sp.add_argument("--compromises-count", type=int, default=0, help="Number of planned items modified/compromised and explicitly documented in dossier")
+    sp.add_argument("--web-reviewed", action="store_true", help="Mark that ChatGPT Web 6.3 Astra Pro has reviewed this dossier + pushed HEAD")
+    sp.add_argument("--notes", help="Concise summary of fidelity findings, compromises, and mechanism activation telemetry")
+    sp.set_defaults(func=cmd_record_fidelity_audit)
 
     sp = sub.add_parser(
         "check-scale-safety",

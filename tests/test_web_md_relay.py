@@ -539,6 +539,86 @@ assert(withAssets.markdown.includes(withAssets.inlineSvgs[0].placeholder), withA
 assert(withAssets.markdown.includes(withAssets.inlineSvgs[1].placeholder), withAssets.markdown);
 assert(!withAssets.markdown.includes('ignored.png'), withAssets.markdown);
 assert.strictEqual(decodeDataSvgUri('data:image/png;base64,AAAA'), null);
+
+// Verify direct inline <svg> flowchart capture, UI-icon exclusion, Shadow DOM, <iframe srcdoc>, cross-origin <iframe>, <canvas>, and mermaid lang
+const shadowHost = el('div', { class: 'visual-host' }, []);
+shadowHost.shadowRoot = {
+  childNodes: [
+    el('svg', { viewBox: '0 0 320 140' }, [
+      el('rect', { width: '100', height: '40' }),
+      el('path', { d: 'M100 20 L180 20' }),
+      el('foreignObject', { width: '100', height: '40' }, [el('div', {}, ['Shadow Flow Node'])]),
+    ]),
+  ],
+};
+const fakePngB64 = Buffer.alloc(320, 0x89).toString('base64');
+const canvasEl = el('canvas', { width: '400', height: '200', 'aria-label': 'Canvas Chart' }, []);
+canvasEl.width = 400;
+canvasEl.height = 200;
+canvasEl.toDataURL = () => 'data:image/png;base64,' + fakePngB64;
+
+const flowTree = el('div', { class: 'markdown' }, [
+  el('h2', {}, ['5.1 完整运行结构']),
+  // Tiny 16x16 UI icon SVG MUST be skipped
+  el('svg', { width: '16', height: '16', viewBox: '0 0 16 16' }, [el('path', { d: 'M1 1 L15 15' })]),
+  // Direct inline <svg> flowchart MUST be captured
+  el('svg', { viewBox: '0 0 600 240' }, [
+    el('rect', { x: '10', y: '10', width: '120', height: '40' }),
+    el('path', { d: 'M130 30 L210 30' }),
+    el('text', { x: '20', y: '35' }, ['Tier 0 Arbitrator']),
+    el('text', { x: '220', y: '35' }, ['Vertical Probe']),
+  ]),
+  // Shadow DOM <svg> MUST be captured
+  shadowHost,
+  // <iframe srcdoc> with styled <svg> MUST embed CSS & capture SVG
+  el('iframe', {
+    title: 'Iframe Styled Flow',
+    srcdoc: '<html><head><style>.box{fill:#fff}</style></head><body><svg viewBox="0 0 400 180"><rect class="box" width="90" height="40"/><text x="10" y="25">Loop A</text></svg></body></html>',
+  }),
+  // <iframe srcdoc> pure-HTML flowchart MUST preserve readable text + .html link
+  el('iframe', {
+    title: 'Pure HTML Flow',
+    srcdoc: '<html><body><div class="node">Step 1: Observe Blindspot</div><div class="node">Step 2: Invent Probe</div></body></html>',
+  }),
+  // Cross-origin sandbox iframe MUST emit placeholder into iframeCollector
+  el('iframe', {
+    src: 'https://sandbox.oaiusercontent.com/visual/123',
+    title: 'Cross Origin Diagram',
+    width: '600',
+    height: '320',
+  }),
+  // <canvas> diagram MUST capture PNG
+  canvasEl,
+  // Inline data:image/png diagram MUST capture PNG
+  el('img', { src: 'data:image/png;base64,' + fakePngB64, alt: 'Inline Raster Plot' }),
+  // Trusted remote diagram image MUST emit placeholder into imageCollector
+  el('img', { src: 'https://files.oaiusercontent.com/chart-51.png', alt: 'Remote Chart' }),
+  // Mermaid fenced code block language tag
+  el('pre', {}, [el('code', { class: 'language-mermaid' }, ['flowchart TD\n  A --> B'])]),
+]);
+const flowAssets = domToMarkdownWithAssets(flowTree, {
+  svgCollector: [],
+  iframeCollector: [],
+  imageCollector: [],
+});
+assert.strictEqual(flowAssets.inlineSvgs.length, 6, 'expected 6 direct visual assets, got ' + flowAssets.inlineSvgs.length);
+assert.strictEqual(flowAssets.inlineSvgs[0].source, 'inline_dom_svg');
+const domSvgXml = Buffer.from(flowAssets.inlineSvgs[0].contentBase64, 'base64').toString('utf8');
+assert(domSvgXml.includes('xmlns="http://www.w3.org/2000/svg"') && domSvgXml.includes('Tier 0 Arbitrator'), domSvgXml);
+assert.strictEqual(flowAssets.inlineSvgs[1].source, 'inline_dom_svg');
+assert(flowAssets.inlineSvgs[1].alt.includes('Shadow Flow Node'), flowAssets.inlineSvgs[1].alt);
+assert.strictEqual(flowAssets.inlineSvgs[2].source, 'iframe_svg');
+const styledIframeSvg = Buffer.from(flowAssets.inlineSvgs[2].contentBase64, 'base64').toString('utf8');
+assert(styledIframeSvg.includes('<defs><style>') && styledIframeSvg.includes('.box{fill:#fff}'), styledIframeSvg);
+assert.strictEqual(flowAssets.inlineSvgs[3].source, 'iframe_html');
+assert(flowAssets.markdown.includes('> Step 1: Observe Blindspot'), flowAssets.markdown);
+assert.strictEqual(flowAssets.inlineSvgs[4].source, 'inline_canvas_png');
+assert.strictEqual(flowAssets.inlineSvgs[5].source, 'inline_data_img');
+assert.strictEqual(flowAssets.iframeVisuals.length, 1);
+assert(flowAssets.markdown.includes('{{ARIS_IFRAME_VISUAL:1}}'), flowAssets.markdown);
+assert.strictEqual(flowAssets.remoteImages.length, 1);
+assert(flowAssets.markdown.includes('{{ARIS_IMG_ASSET:1}}'), flowAssets.markdown);
+assert(flowAssets.markdown.includes('```mermaid\nflowchart TD\n  A --> B\n```'), flowAssets.markdown);
 console.log('JS_MD_EXTRACT_OK');
 """
     res = subprocess.run(
@@ -1935,6 +2015,89 @@ def test_inline_data_svg_auto_export_and_link_rewrite(
     assert "![Arch](../custom_svgs/svg_01_Arch.svg)" in out_md2.read_text(encoding="utf-8")
     assert (custom_dir / "svg_01_Arch.svg").read_text(encoding="utf-8") == svg_a
 
+    # Verify new inline visual sources (inline_dom_svg, iframe_svg, iframe_html, inline_canvas_png)
+    # are saved with rewritten links and excluded from broken-download false positives.
+    out_md3 = tmp_path / "batch_vis" / "review.md"
+    vis_svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 200"><text x="10" y="20">Flowchart</text></svg>'
+    vis_html = "<html><body><div>Step 1 -> Step 2</div></body></html>"
+    vis_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+    job3 = daemon.RelayJob(
+        job_id="visjob3",
+        kind="read_last",
+        state="generating",
+        created_at=time.time(),
+        updated_at=time.time(),
+        target={"alias": "vis-test", "site": "chatgpt"},
+        prompt="",
+        mode="auto",
+        attachment_paths=[],
+        output_md=str(out_md3),
+        timeout_sec=120.0,
+        stable_sec=6.0,
+        site="chatgpt",
+        tab_id=99,
+        thread_url="https://chatgpt.com/c/vis-test",
+    )
+    hub.jobs["visjob3"] = job3
+    asyncio.run(
+        hub._on_job_event(
+            {
+                "type": "job_event",
+                "job_id": "visjob3",
+                "event": "completed",
+                "site": "chatgpt",
+                "tab_id": 99,
+                "markdown": (
+                    "## 5.1 Flow\n\n"
+                    "![Flow]({{ARIS_SVG_LINK:svg_01_Flowchart.svg}})\n\n"
+                    "[Interactive]({{ARIS_SVG_LINK:visual_02_Flow.html}})\n\n"
+                    "![Canvas]({{ARIS_SVG_LINK:diagram_03_Canvas.png}})\n"
+                ),
+                "downloaded_files": [
+                    {
+                        "filename": "svg_01_Flowchart.svg",
+                        "placeholder": "{{ARIS_SVG_LINK:svg_01_Flowchart.svg}}",
+                        "alt": "Flow",
+                        "contentBase64": base64.b64encode(vis_svg.encode("utf-8")).decode("ascii"),
+                        "mime": "image/svg+xml",
+                        "source": "iframe_svg",
+                    },
+                    {
+                        "filename": "visual_02_Flow.html",
+                        "placeholder": "{{ARIS_SVG_LINK:visual_02_Flow.html}}",
+                        "alt": "Interactive",
+                        "contentBase64": base64.b64encode(vis_html.encode("utf-8")).decode("ascii"),
+                        "mime": "text/html",
+                        "source": "iframe_html",
+                    },
+                    {
+                        "filename": "diagram_03_Canvas.png",
+                        "placeholder": "{{ARIS_SVG_LINK:diagram_03_Canvas.png}}",
+                        "alt": "Canvas",
+                        "contentBase64": base64.b64encode(vis_png).decode("ascii"),
+                        "mime": "image/png",
+                        "source": "inline_canvas_png",
+                    },
+                ],
+            }
+        )
+    )
+    assert job3.state == "done"
+    saved3 = out_md3.read_text(encoding="utf-8")
+    assert "{{ARIS_SVG_LINK:" not in saved3
+    assert "![Flow](attachments/svg_01_Flowchart.svg)" in saved3
+    assert "[Interactive](attachments/visual_02_Flow.html)" in saved3
+    assert "![Canvas](attachments/diagram_03_Canvas.png)" in saved3
+    assert (out_md3.parent / "attachments" / "svg_01_Flowchart.svg").read_text(encoding="utf-8") == vis_svg
+    assert (out_md3.parent / "attachments" / "diagram_03_Canvas.png").read_bytes() == vis_png
+    broken = daemon.assess_broken_download_links(
+        site="chatgpt",
+        markdown="See [missing.zip](sandbox:/mnt/data/missing.zip)",
+        downloaded_files=[{"filename": "missing.zip", "source": "iframe_svg"}],
+        download_attachments=True,
+    )
+    assert len(broken) == 1 and broken[0]["filename"] == "missing.zip"
+
 
 def test_read_last_all_turns_and_turn_index_dispatch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -2098,7 +2261,7 @@ def test_gemini_native_attach_and_inline_guard_extension_contract() -> None:
     content_js = (ext_dir / "content.js").read_text(encoding="utf-8")
     bg_js = (ext_dir / "background.js").read_text(encoding="utf-8")
 
-    assert manifest["version"] == "1.3.22"
+    assert manifest["version"] == "1.3.23"
 
     # 0. v1.3.11: Strict scoped Stop-button detection (never matches chat-history resource-card buttons)
     #    + bounded pre-send waiting loop with silent reload & early waiting_human escalation
@@ -4680,7 +4843,7 @@ def test_chatgpt_astra_pro_default_and_gemini_raf_promo_v1318(
     content_js = (ext_dir / "content.js").read_text(encoding="utf-8")
     bg_js = (ext_dir / "background.js").read_text(encoding="utf-8")
 
-    assert manifest["version"] == "1.3.22"
+    assert manifest["version"] == "1.3.23"
     main_world_scripts = [
         cs for cs in manifest["content_scripts"]
         if cs.get("world") == "MAIN" and cs.get("run_at") == "document_start"
@@ -5382,6 +5545,214 @@ def test_status_snapshot_exposes_binding_activity_and_active_job_titles(
         await server.stop()
 
     asyncio.run(scenario())
+
+
+def test_plan_fidelity_mechanism_activation_and_anti_cheating_gate(tmp_path):
+    """Verify Post-First-Green Plan-Fidelity, Mechanism-Activation (>0), Anti-Cheating & Web-Review Gate."""
+    import loop_controller
+
+    proj = tmp_path / "fidelity_proj"
+    proj.mkdir()
+
+    def _git(*args):
+        res = subprocess.run(
+            ["git", *args], cwd=proj, capture_output=True, text=True, check=True
+        )
+        return res.stdout.strip()
+
+    _git("init")
+    _git("config", "user.email", "test@example.com")
+    _git("config", "user.name", "Test")
+    (proj / "core_engine.py").write_text("def step(x):\n    return x + 1\n", encoding="utf-8")
+    _git("add", "core_engine.py")
+    _git("commit", "-m", "initial build")
+    head_sha = _git("rev-parse", "HEAD")
+
+    assert loop_controller.main(["configure", str(proj), "--loop-type", "code", "--max-rounds", "5"]) == 0
+    assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "first_green"]) == 0
+    batch_dir = next((proj / "workflow" / "03_diagnosis").glob("batch_001_*"))
+
+    # Prompt injection includes Section 4.1 Plan-Fidelity Gate + live status
+    prompt_txt = (batch_dir / "00_round_prompt_injection.md").read_text(encoding="utf-8")
+    assert "## 4.1 Post-First-Green / Target-Achieved Plan-Fidelity" in prompt_txt
+    assert "record-fidelity-audit" in prompt_txt
+    assert "NOT YET RECORDED" in prompt_txt
+
+    # Record clean dual audit on HEAD (Codex + Web) for baseline confirmation gate
+    ev_file = batch_dir / "01_evidence.md"
+    ev_file.write_text("Pilot metrics & tests passed.\n", encoding="utf-8")
+    assert (
+        loop_controller.main([
+            "record-round", str(proj), "--loop-type", "code",
+            "--verdict", "milestone_passed",
+            "--p0-count", "0", "--p1-count", "0",
+            "--commit-sha", head_sha,
+            "--evidence-file", str(ev_file),
+            "--tests-passed",
+            "--tier1-verdict", "milestone_passed",
+            "--tier2-verdict", "needs_targeted_fix",
+        ])
+        == 0
+    )
+
+    # 1. check-plan-fidelity fails closed when not yet recorded; check-pre-experiment --require-plan-fidelity also blocks
+    assert loop_controller.main(["check-plan-fidelity", str(proj)]) == 2
+    res_req = loop_controller.evaluate_pre_experiment_gate(
+        proj, experiment_tier="pilot", require_plan_fidelity=True
+    )
+    assert res_req["allowed"] is False
+    assert any("missing_plan_fidelity_audit" in r for r in res_req["reasons"])
+
+    # 2. record-fidelity-audit rejects missing or empty dossier file
+    dossier = batch_dir / "05_plan_fidelity_and_integrity_audit.md"
+    assert (
+        loop_controller.main([
+            "record-fidelity-audit", str(proj),
+            "--plan-compared-ok", "--no-cheating-ok", "--mechanism-active-ok",
+            "--mechanism-activations", "12",
+            "--dossier-file", str(dossier),
+        ])
+        == 1
+    )
+    dossier.write_text("   \n", encoding="utf-8")
+    assert (
+        loop_controller.main([
+            "record-fidelity-audit", str(proj),
+            "--plan-compared-ok", "--no-cheating-ok", "--mechanism-active-ok",
+            "--mechanism-activations", "12",
+            "--dossier-file", str(dossier),
+        ])
+        == 1
+    )
+
+    # 3. Core mechanism fired 0 times -> fails closed (exit 2) AND blocks even plain check-pre-experiment!
+    dossier.write_text(
+        "# Plan Fidelity & Integrity Audit\n- Module A: EXACT\n- Core mechanism activations: 0\n",
+        encoding="utf-8",
+    )
+    assert (
+        loop_controller.main([
+            "record-fidelity-audit", str(proj),
+            "--plan-compared-ok", "--no-cheating-ok", "--mechanism-active-ok",
+            "--mechanism-activations", "0",
+            "--dossier-file", str(dossier),
+        ])
+        == 2
+    )
+    res_zero = loop_controller.evaluate_plan_fidelity_gate(proj, require_web_review=False)
+    assert res_zero["allowed"] is False
+    assert any("zero_mechanism_activation" in r for r in res_zero["reasons"])
+    res_pre_zero = loop_controller.evaluate_pre_experiment_gate(proj, experiment_tier="pilot")
+    assert res_pre_zero["allowed"] is False
+    assert any("zero_mechanism_activation" in r for r in res_pre_zero["reasons"])
+
+    # 4. Complete fidelity audit with mechanism_activations > 0 passes --before-web-review,
+    #    but blocks full check-plan-fidelity until Web 6.3 Astra Pro review completes
+    dossier.write_text(
+        "# Plan Fidelity & Integrity Audit\n- Module A: EXACT\n- Prompt spoilers: 0\n- Core mechanism activations: 17\n",
+        encoding="utf-8",
+    )
+    assert (
+        loop_controller.main([
+            "record-fidelity-audit", str(proj),
+            "--plan-compared-ok", "--no-cheating-ok", "--mechanism-active-ok",
+            "--mechanism-activations", "17",
+            "--omissions-count", "0", "--compromises-count", "1",
+            "--dossier-file", str(dossier),
+            "--notes", "Verified zero prompt spoilers, heterogeneous Track 2, 17 core activations.",
+        ])
+        == 0
+    )
+    assert loop_controller.main(["check-plan-fidelity", str(proj), "--before-web-review"]) == 0
+    res_need_web = loop_controller.evaluate_plan_fidelity_gate(proj, require_web_review=True)
+    assert res_need_web["allowed"] is False
+    assert any("missing_web_review_of_plan_fidelity_dossier" in r for r in res_need_web["reasons"])
+
+    # 5. Tampering with the dossier invalidates the SHA-256 check immediately
+    dossier.write_text("# Tampered dossier\n", encoding="utf-8")
+    res_tampered = loop_controller.evaluate_plan_fidelity_gate(proj, require_web_review=False)
+    assert res_tampered["allowed"] is False
+    assert any("plan_fidelity_dossier_modified" in r for r in res_tampered["reasons"])
+
+    # Re-record cleanly, commit doc-only change (code HEAD equivalent -> still valid!), then record passing Tier-2 Web verdict
+    dossier.write_text(
+        "# Plan Fidelity & Integrity Audit (Final)\n- All items verified\n- Core mechanism activations: 17\n",
+        encoding="utf-8",
+    )
+    assert (
+        loop_controller.main([
+            "record-fidelity-audit", str(proj),
+            "--plan-compared-ok", "--no-cheating-ok", "--mechanism-active-ok",
+            "--mechanism-activations", "17",
+            "--dossier-file", str(dossier),
+        ])
+        == 0
+    )
+    (proj / "NOTES.md").write_text("doc-only update\n", encoding="utf-8")
+    _git("add", "NOTES.md")
+    _git("commit", "-m", "doc-only update")
+    doc_head = _git("rev-parse", "HEAD")
+
+    assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "web_verify"]) == 0
+    batch2 = next((proj / "workflow" / "03_diagnosis").glob("batch_002_*"))
+    prompt2 = (batch2 / "00_round_prompt_injection.md").read_text(encoding="utf-8")
+    assert "RECORDED on" in prompt2
+    ev2 = batch2 / "01_web.md"
+    ev2.write_text("6.3 Astra Pro approved fidelity dossier.\n", encoding="utf-8")
+    assert (
+        loop_controller.main([
+            "record-round", str(proj), "--loop-type", "code",
+            "--verdict", "milestone_passed",
+            "--p0-count", "0", "--p1-count", "0",
+            "--commit-sha", doc_head,
+            "--evidence-file", str(ev2),
+            "--tests-passed",
+            "--tier1-verdict", "milestone_passed",
+            "--tier2-verdict", "milestone_passed",
+        ])
+        == 0
+    )
+    # Full gate passes automatically once passing tier2_verdict exists on code-equivalent HEAD
+    assert loop_controller.main(["check-plan-fidelity", str(proj)]) == 0
+    assert (
+        loop_controller.main([
+            "check-pre-experiment", str(proj),
+            "--experiment-tier", "confirmation",
+            "--require-plan-fidelity",
+        ])
+        == 0
+    )
+
+    # 6. History-preserving configure --require-plan-fidelity keeps recorded audit intact
+    assert (
+        loop_controller.main([
+            "configure", str(proj), "--loop-type", "code", "--require-plan-fidelity"
+        ])
+        == 0
+    )
+    assert loop_controller.main(["check-pre-experiment", str(proj), "--experiment-tier", "confirmation"]) == 0
+
+    # 7. Editing Python code after audit immediately invalidates plan_fidelity_audit!
+    (proj / "core_engine.py").write_text("def step(x):\n    return x + 2\n", encoding="utf-8")
+    res_dirty = loop_controller.evaluate_plan_fidelity_gate(proj, require_web_review=False)
+    assert res_dirty["allowed"] is False
+    assert any("dirty_code_tree_after_plan_fidelity_audit" in r for r in res_dirty["reasons"])
+    _git("add", "core_engine.py")
+    _git("commit", "-m", "code change after fidelity audit")
+    res_stale = loop_controller.evaluate_plan_fidelity_gate(proj, require_web_review=False)
+    assert res_stale["allowed"] is False
+    assert any("stale_plan_fidelity_audit" in r for r in res_stale["reasons"])
+
+    # 8. Skill parity assertions
+    wf_skill = (REPO_ROOT / "skills" / "research-relay-workflow" / "SKILL.md").read_text(encoding="utf-8")
+    assert "record-fidelity-audit" in wf_skill
+    assert "check-plan-fidelity" in wf_skill
+    assert "05_plan_fidelity_and_integrity_audit.md" in wf_skill
+    assert "git status --ignored -s" in wf_skill
+    codex_skill = (REPO_ROOT / "skills" / "skills-codex" / "research-relay-workflow" / "SKILL.md").read_text(encoding="utf-8")
+    assert "activation_count > 0" in codex_skill
+    assert "git status --ignored -s" in codex_skill
+
 
 
 

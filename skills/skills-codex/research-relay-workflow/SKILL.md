@@ -655,6 +655,16 @@ Use read-only access for code, tests, experiment ledgers, and evaluation paths.
 Check the handoff's concrete claims against source and raw evidence. Run focused
 checks that leave the audited checkout intact. Paper Loop work is read-only
 verification of reported numbers, citations, and reproducibility evidence.
+On any first-green or target-achieved build (before scale-up or paper writing),
+explicitly audit: (a) Plan-vs-Implementation fidelity (every planned module,
+baseline, benchmark, and compromise/omission accounted for against `ROADMAP.md`),
+(b) prompt/harness/eval anti-cheating (zero hardcoded answer formulas or
+spoilers in prompts, zero structurally isomorphic re-skins masquerading as a
+second heterogeneous benchmark, zero eval leakage or mock fallbacks), and
+(c) core mechanism non-trivial activation (`activation_count > 0` and positive
+counterfactual contribution — never pass aggregate scores when the claimed
+mechanism fired 0 times). Also flag any verifier pinning external tool-repo SHAs
+(`loop_controller.py`, router scripts) instead of the project's own `HEAD`.
 When auditing runners or harnesses destined for large multi-account (`> 1`) or
 multi-CLI-thread (`>= 2`) sweeps, explicitly flag (1) code efficiency / hot-loop
 or missing-resume waste, (2) network/proxy traffic leakage (unbounded prompts,
@@ -670,7 +680,12 @@ equivalent defect descriptions, allowed files, and the required test command.
 If that scope is incomplete, perform the read-only diagnosis and report what
 the fix handoff needs. Capture the initial diff, preserve existing edits, and
 change only the allowed files. Keep the research thesis, architecture, and
-acceptance thresholds intact. Run the named tests and review the resulting diff
+acceptance thresholds intact. NEVER sneak answer formulas/spoilers into LLM
+prompts, NEVER fake a heterogeneous benchmark by structurally re-skinning Track 1,
+NEVER silently omit planned components/baselines (report practical mismatches to
+Neon instead), NEVER pin external tool-repo SHAs inside experiment verifiers, and
+NEVER remove a git worktree without checking `git status --ignored -s` for live
+experiment outputs. Run the named tests and review the resulting diff
 against the initial state. Return any out-of-scope issue to Gemini for triage.
 
 ## Return to Gemini

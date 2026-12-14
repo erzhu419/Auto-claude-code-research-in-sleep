@@ -1079,6 +1079,529 @@ function scheduleReconnect() {
   }, 5000);
 }
 
+// ─── Cross-Frame & Remote Visual Asset Resolution (Flowcharts / Diagrams) ───
+
+function sanitizeVisualSlug(label) {
+  if (!label) return "";
+  return String(label)
+    .replace(/[^\w\u4e00-\u9fff-]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 40);
+}
+
+function encodeUtf8StringBase64(text) {
+  const bytes = new TextEncoder().encode(String(text || ""));
+  return { contentBase64: uint8ToBase64(bytes), fileSize: bytes.length };
+}
+
+function extractVisualSvgLabel(svgXml, fallbackAlt) {
+  if (fallbackAlt && String(fallbackAlt).trim()) return String(fallbackAlt).trim();
+  const titleMatch = String(svgXml || "").match(/<title[^>]*>([^<]+)<\/title>/i);
+  if (titleMatch && titleMatch[1] && titleMatch[1].trim()) return titleMatch[1].trim();
+  const texts = [];
+  const seen = new Set();
+  const addText = (raw) => {
+    const t = String(raw || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    if (t && t.length > 1 && !seen.has(t)) {
+      seen.add(t);
+      texts.push(t);
+    }
+  };
+  let m;
+  const reText = /<text\b[^>]*>([\s\S]*?)<\/text>/gi;
+  while ((m = reText.exec(svgXml || "")) !== null && texts.length < 3) addText(m[1]);
+  if (texts.length < 3) {
+    const reForeign = /<foreignObject\b[^>]*>([\s\S]*?)<\/foreignObject>/gi;
+    while ((m = reForeign.exec(svgXml || "")) !== null && texts.length < 3) addText(m[1]);
+  }
+  return texts.join(" - ").slice(0, 60);
+}
+
+function normalizeSvgXmlWithCss(rawXml, extraCss) {
+  let xml = String(rawXml || "").trim();
+  if (!xml || !/<svg[\s>]/i.test(xml)) return null;
+  const openEnd = xml.indexOf(">");
+  if (openEnd > 0 && !/\bxmlns\s*=/i.test(xml.slice(0, openEnd + 1))) {
+    xml = xml.replace(/<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+  }
+  if (extraCss && extraCss.trim()) {
+    const safeCss = extraCss.replace(/]]>/g, "]]]]><![CDATA[>");
+    const idx = xml.indexOf(">");
+    if (idx > 0) {
+      xml =
+        xml.slice(0, idx + 1) +
+        `<defs><style><![CDATA[\n${safeCss}\n]]></style></defs>` +
+        xml.slice(idx + 1);
+    }
+  }
+  return xml;
+}
+
+function extractTextSummaryFromRawHtml(htmlStr) {
+  const stripped = String(htmlStr || "")
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "\n")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "\n")
+    .replace(/<\/(div|p|li|tr|h[1-6]|section|article|header|footer|br|text|tspan|foreignObject)>/gi, "\n")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'");
+  const lines = stripped
+    .split(/\r?\n/)
+    .map((l) => l.replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+  const dedup = [];
+  for (const l of lines) {
+    if (!dedup.length || dedup[dedup.length - 1] !== l) dedup.push(l);
+  }
+  return dedup.join("\n").trim();
+}
+
+async function fetchImageBytesInTab(tabId, url) {
+  try {
+    const res = await chrome.scripting.executeScript({
+      target: { tabId },
+      args: [String(url || "")],
+      func: async (targetUrl) => {
+        try {
+          const r = await fetch(targetUrl, { credentials: "include", cache: "no-store" });
+          if (!r.ok) return { ok: false, status: r.status };
+          const mime = (r.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+          const buf = await r.arrayBuffer();
+          if (buf.byteLength < 256 || buf.byteLength > 20 * 1024 * 1024) {
+            return { ok: false, size: buf.byteLength };
+          }
+          const bytes = new Uint8Array(buf);
+          let binary = "";
+          const chunk = 0x8000;
+          for (let i = 0; i < bytes.length; i += chunk) {
+            binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+          }
+          return { ok: true, mime, base64: btoa(binary), size: buf.byteLength };
+        } catch (err) {
+          return { ok: false, error: String(err) };
+        }
+      },
+    });
+    return (res && res[0] && res[0].result) || { ok: false };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+}
+
+async function resolveTurnVisualAssets(tabId, payload) {
+  let markdown = String((payload && payload.markdown) || "");
+  const assets = Array.isArray(payload && payload.inline_svgs) ? payload.inline_svgs.slice() : [];
+  const iframeVisuals = Array.isArray(payload && payload.iframe_visuals) ? payload.iframe_visuals : [];
+  const remoteImages = Array.isArray(payload && payload.remote_images) ? payload.remote_images : [];
+
+  if (!iframeVisuals.length && !remoteImages.length) {
+    return { markdown, assets };
+  }
+
+  let nextIdx = assets.length + 1;
+  const pushAsset = ({ prefix, ext, label, slugLabel, contentBase64, fileSize, mime, source, linkOnly }) => {
+    const idx = nextIdx++;
+    const slug = sanitizeVisualSlug(slugLabel !== undefined ? slugLabel : label);
+    const filename = `${prefix}_${String(idx).padStart(2, "0")}${slug ? "_" + slug : ""}.${ext}`;
+    const placeholder = `{{ARIS_SVG_LINK:${filename}}}`;
+    const safeAlt = String(label || `Diagram ${idx}`).replace(/[\[\]\r\n]+/g, " ").trim();
+    assets.push({
+      index: idx,
+      filename,
+      placeholder,
+      alt: safeAlt,
+      contentBase64,
+      fileSize,
+      mime,
+      source,
+    });
+    return linkOnly ? `[${safeAlt}](${placeholder})` : `![${safeAlt}](${placeholder})`;
+  };
+
+  // 1) Resolve cross-origin sandboxed <iframe> visual diagrams (ChatGPT Visuals / Mermaid / HTML widgets)
+  if (iframeVisuals.length) {
+    let childFrames = [];
+    try {
+      const injected = await chrome.scripting.executeScript({
+        target: { tabId, allFrames: true },
+        func: () => {
+          if (window === window.top) return { isTop: true };
+          const href = String(location.href || "");
+          if (/(challenges\.cloudflare\.com|recaptcha|hcaptcha|turnstile)/i.test(href)) {
+            return { isTop: false, ignored: true, url: href };
+          }
+          const cssChunks = [];
+          try {
+            for (const st of Array.from(document.querySelectorAll("style"))) {
+              const t = (st.textContent || "").trim();
+              if (t) cssChunks.push(t);
+            }
+            for (const sheet of Array.from(document.styleSheets || [])) {
+              try {
+                if (sheet.ownerNode && sheet.ownerNode.tagName === "STYLE") continue;
+                const rules = Array.from(sheet.cssRules || []).map((r) => r.cssText).join("\n");
+                if (rules) cssChunks.push(rules);
+              } catch (_cssErr) {}
+            }
+          } catch (_e) {}
+          const combinedCss = cssChunks.join("\n").slice(0, 120000);
+
+          const svgs = [];
+          for (const svgEl of Array.from(document.querySelectorAll("svg"))) {
+            try {
+              const r = svgEl.getBoundingClientRect();
+              const textCount = svgEl.querySelectorAll("text, tspan, foreignObject").length;
+              const primitives = svgEl.querySelectorAll("path, rect, circle, ellipse, polygon, polyline, line").length;
+              const vb = svgEl.getAttribute("viewBox") || "";
+              const vbParts = vb.trim().split(/[\s,]+/).map(Number);
+              const vbW = vbParts.length === 4 && Number.isFinite(vbParts[2]) ? vbParts[2] : 0;
+              const vbH = vbParts.length === 4 && Number.isFinite(vbParts[3]) ? vbParts[3] : 0;
+              const w = Math.max(r.width || 0, vbW);
+              const h = Math.max(r.height || 0, vbH);
+              if (w > 0 && h > 0 && (w <= 48 || h <= 48) && textCount === 0) continue;
+              if (!(textCount >= 1 || primitives >= 2 || (w >= 120 && h >= 60))) continue;
+              let xml = new XMLSerializer().serializeToString(svgEl);
+              if (!/\bxmlns\s*=/i.test(xml.slice(0, xml.indexOf(">") + 1))) {
+                xml = xml.replace(/<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+              }
+              if (r.width >= 60 && r.height >= 40 && !/\bviewBox\s*=/i.test(xml.slice(0, xml.indexOf(">") + 1))) {
+                xml = xml.replace(/<svg\b/i, `<svg viewBox="0 0 ${Math.round(r.width)} ${Math.round(r.height)}"`);
+              }
+              svgs.push({
+                xml,
+                alt: svgEl.getAttribute("aria-label") || svgEl.getAttribute("title") || "",
+                css: /\bclass\s*=|var\(--/i.test(xml) ? combinedCss : "",
+              });
+            } catch (_svgErr) {}
+          }
+
+          const canvases = [];
+          if (!svgs.length) {
+            for (const cv of Array.from(document.querySelectorAll("canvas"))) {
+              try {
+                const r = cv.getBoundingClientRect();
+                const cw = Math.max(cv.width || 0, r.width || 0);
+                const ch = Math.max(cv.height || 0, r.height || 0);
+                if (cw < 120 || ch < 60) continue;
+                const d = cv.toDataURL("image/png");
+                const m = String(d || "").match(/^data:image\/png;base64,(.+)$/i);
+                if (m && m[1]) {
+                  canvases.push({
+                    base64: m[1],
+                    alt: cv.getAttribute("aria-label") || cv.getAttribute("title") || "",
+                  });
+                }
+              } catch (_cvErr) {}
+            }
+          }
+
+          let mermaid = "";
+          const mNode = document.querySelector("[data-mermaid], code.language-mermaid, pre.mermaid");
+          if (mNode) {
+            mermaid = (mNode.getAttribute("data-mermaid") || mNode.textContent || "").trim();
+          }
+
+          const text = ((document.body && document.body.innerText) || "").trim().slice(0, 60000);
+          const html = ((document.documentElement && document.documentElement.outerHTML) || "").slice(0, 512000);
+          return {
+            isTop: false,
+            url: href,
+            title: document.title || "",
+            svgs,
+            canvases,
+            mermaid,
+            text,
+            html,
+          };
+        },
+      });
+      childFrames = (injected || [])
+        .map((r) => r && r.result)
+        .filter((r) => r && !r.isTop && !r.ignored && ((r.svgs && r.svgs.length) || (r.canvases && r.canvases.length) || r.mermaid || (r.text && r.text.length >= 16)));
+    } catch (_allFramesErr) {}
+
+    // Fallback: MAIN-world React props/fiber scan for opaque sandbox="allow-scripts" iframes
+    let mainWorldPayloads = [];
+    if (childFrames.length < iframeVisuals.length) {
+      try {
+        const mw = await chrome.scripting.executeScript({
+          target: { tabId },
+          world: "MAIN",
+          func: () => {
+            const iframes = Array.from(document.querySelectorAll("main iframe, article iframe, iframe")).filter((f) => {
+              const src = f.getAttribute("src") || "";
+              if (/(challenges\.cloudflare\.com|recaptcha|hcaptcha|turnstile)/i.test(src)) return false;
+              const r = f.getBoundingClientRect();
+              return !(r.width > 0 && r.height > 0 && (r.width <= 48 || r.height <= 48));
+            });
+            const extractFromReact = (startEl) => {
+              const found = [];
+              const visited = new Set();
+              const scanObj = (obj, depth) => {
+                if (!obj || typeof obj !== "object" || depth > 5 || visited.size > 120) return;
+                if (visited.has(obj)) return;
+                visited.add(obj);
+                for (const key of Object.keys(obj)) {
+                  if (key === "children" || key === "stateNode" || key === "return" || key === "sibling") continue;
+                  let val;
+                  try { val = obj[key]; } catch (_e) { continue; }
+                  if (typeof val === "string" && val.length >= 40) {
+                    const low = key.toLowerCase();
+                    if (
+                      /(srcdoc|html|svg|mermaid|diagram|code|content|widget|markup|document)/i.test(low) ||
+                      /<svg[\s>]|<!doctype\s+html|<html[\s>]|^\s*(?:flowchart|graph\s+(?:TD|TB|LR|RL|BT)|sequenceDiagram)\b/im.test(val)
+                    ) {
+                      found.push({ key, val: val.slice(0, 512000) });
+                    }
+                  } else if (val && typeof val === "object" && !Array.isArray(val) && depth < 4) {
+                    if (/^(props|memoizedProps|pendingProps|data|widget|artifact|visual|diagram|payload|content)$/i.test(key)) {
+                      scanObj(val, depth + 1);
+                    }
+                  }
+                }
+              };
+              let cur = startEl;
+              for (let up = 0; up < 8 && cur; up++) {
+                const keys = Object.keys(cur).filter((k) => k.startsWith("__reactProps$") || k.startsWith("__reactFiber$"));
+                for (const k of keys) {
+                  scanObj(cur[k], 0);
+                }
+                if (found.length) break;
+                cur = cur.parentElement;
+              }
+              return found;
+            };
+            return iframes.map((f) => ({
+              src: f.getAttribute("src") || "",
+              title: f.getAttribute("title") || f.getAttribute("aria-label") || "",
+              payloads: extractFromReact(f),
+            }));
+          },
+        });
+        mainWorldPayloads = (mw && mw[0] && mw[0].result) || [];
+      } catch (_mwErr) {}
+    }
+
+    const usedFrameIdx = new Set();
+    const usedMwIdx = new Set();
+
+    for (const iv of iframeVisuals) {
+      const placeholder = iv && iv.placeholder;
+      if (!placeholder || !markdown.includes(placeholder)) continue;
+
+      let matchedFrame = null;
+      if (iv.src) {
+        const exactIdx = childFrames.findIndex((cf, idx) => !usedFrameIdx.has(idx) && cf.url === iv.src);
+        if (exactIdx >= 0) {
+          usedFrameIdx.add(exactIdx);
+          matchedFrame = childFrames[exactIdx];
+        }
+      }
+      if (!matchedFrame) {
+        const nextUnused = childFrames.findIndex((_cf, idx) => !usedFrameIdx.has(idx));
+        if (nextUnused >= 0) {
+          usedFrameIdx.add(nextUnused);
+          matchedFrame = childFrames[nextUnused];
+        }
+      }
+
+      let replacement = "";
+      if (matchedFrame) {
+        const parts = [];
+        if (matchedFrame.svgs && matchedFrame.svgs.length) {
+          for (const s of matchedFrame.svgs) {
+            const norm = normalizeSvgXmlWithCss(s.xml, s.css);
+            if (!norm) continue;
+            const label = extractVisualSvgLabel(norm, s.alt || iv.title || matchedFrame.title);
+            const enc = encodeUtf8StringBase64(norm);
+            parts.push(
+              pushAsset({
+                prefix: "svg",
+                ext: "svg",
+                label: label || "Flowchart Diagram",
+                slugLabel: label,
+                contentBase64: enc.contentBase64,
+                fileSize: enc.fileSize,
+                mime: "image/svg+xml",
+                source: "iframe_svg",
+              })
+            );
+          }
+        } else if (matchedFrame.canvases && matchedFrame.canvases.length) {
+          for (const cv of matchedFrame.canvases) {
+            const label = cv.alt || iv.title || matchedFrame.title || "Flowchart Diagram";
+            const byteLen = Math.floor((cv.base64.length * 3) / 4);
+            parts.push(
+              pushAsset({
+                prefix: "diagram",
+                ext: "png",
+                label,
+                slugLabel: label,
+                contentBase64: cv.base64,
+                fileSize: byteLen,
+                mime: "image/png",
+                source: "iframe_canvas_png",
+              })
+            );
+          }
+        } else if (matchedFrame.mermaid) {
+          parts.push(`\`\`\`mermaid\n${matchedFrame.mermaid}\n\`\`\``);
+        } else if (matchedFrame.text && matchedFrame.text.length >= 16) {
+          const label = (iv.title || matchedFrame.title || matchedFrame.text.split("\n")[0] || "Visual Diagram").slice(0, 60);
+          const quoted = matchedFrame.text
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter(Boolean)
+            .slice(0, 80)
+            .map((l) => `> ${l}`)
+            .join("\n");
+          let htmlLink = "";
+          if (matchedFrame.html) {
+            const enc = encodeUtf8StringBase64(matchedFrame.html);
+            htmlLink = pushAsset({
+              prefix: "visual",
+              ext: "html",
+              label: `Interactive Diagram: ${label}`,
+              slugLabel: label,
+              contentBase64: enc.contentBase64,
+              fileSize: enc.fileSize,
+              mime: "text/html",
+              source: "iframe_html",
+              linkOnly: true,
+            });
+          }
+          parts.push(`${quoted}${htmlLink ? "\n\n" + htmlLink : ""}`);
+        }
+        replacement = parts.join("\n\n");
+      } else if (mainWorldPayloads.length) {
+        let mwIdx = iv.src
+          ? mainWorldPayloads.findIndex((p, idx) => !usedMwIdx.has(idx) && p.src === iv.src && p.payloads && p.payloads.length)
+          : -1;
+        if (mwIdx < 0) {
+          mwIdx = mainWorldPayloads.findIndex((p, idx) => !usedMwIdx.has(idx) && p.payloads && p.payloads.length);
+        }
+        if (mwIdx >= 0) {
+          usedMwIdx.add(mwIdx);
+          const best = mainWorldPayloads[mwIdx].payloads[0];
+          const rawVal = String((best && best.val) || "").trim();
+          const svgMatch = rawVal.match(/<svg\b[^>]*>[\s\S]*?<\/svg>/i);
+          if (svgMatch) {
+            const styleMatches = [];
+            const sre = /<style\b[^>]*>([\s\S]*?)<\/style>/gi;
+            let sm;
+            while ((sm = sre.exec(rawVal)) !== null) styleMatches.push(sm[1]);
+            const norm = normalizeSvgXmlWithCss(svgMatch[0], styleMatches.join("\n"));
+            if (norm) {
+              const label = extractVisualSvgLabel(norm, iv.title || mainWorldPayloads[mwIdx].title);
+              const enc = encodeUtf8StringBase64(norm);
+              replacement = pushAsset({
+                prefix: "svg",
+                ext: "svg",
+                label: label || "Flowchart Diagram",
+                slugLabel: label,
+                contentBase64: enc.contentBase64,
+                fileSize: enc.fileSize,
+                mime: "image/svg+xml",
+                source: "iframe_svg",
+              });
+            }
+          } else if (/^\s*(?:flowchart|graph\s+(?:TD|TB|LR|RL|BT)|sequenceDiagram|stateDiagram|classDiagram|erDiagram)\b/i.test(rawVal)) {
+            replacement = `\`\`\`mermaid\n${rawVal}\n\`\`\``;
+          } else if (rawVal.length >= 20) {
+            const summary = extractTextSummaryFromRawHtml(rawVal);
+            if (summary.length >= 16) {
+              const label = (iv.title || summary.split("\n")[0] || "Visual Diagram").slice(0, 60);
+              const enc = encodeUtf8StringBase64(rawVal);
+              const htmlLink = pushAsset({
+                prefix: "visual",
+                ext: "html",
+                label: `Interactive Diagram: ${label}`,
+                slugLabel: label,
+                contentBase64: enc.contentBase64,
+                fileSize: enc.fileSize,
+                mime: "text/html",
+                source: "iframe_html",
+                linkOnly: true,
+              });
+              const quoted = summary
+                .split("\n")
+                .slice(0, 80)
+                .map((l) => `> ${l}`)
+                .join("\n");
+              replacement = `${quoted}\n\n${htmlLink}`;
+            }
+          }
+        }
+      }
+
+      markdown = markdown.split(placeholder).join(replacement);
+    }
+  }
+
+  // 2) Resolve remote / blob diagram images silently in memory
+  if (remoteImages.length) {
+    for (const img of remoteImages) {
+      const placeholder = img && img.placeholder;
+      const src = String((img && img.src) || "");
+      const alt = String((img && img.alt) || "Diagram Image").replace(/[\[\]\r\n]+/g, " ").trim();
+      if (!placeholder || !markdown.includes(placeholder)) continue;
+
+      let fetched = null;
+      if (src.startsWith("blob:")) {
+        fetched = await fetchImageBytesInTab(tabId, src);
+      } else if (/^https?:\/\//i.test(src)) {
+        try {
+          const resp = await fetch(src, { credentials: "include", cache: "no-store" });
+          if (resp.ok) {
+            const mime = (resp.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+            const buf = await resp.arrayBuffer();
+            if (buf.byteLength >= 256 && buf.byteLength <= 20 * 1024 * 1024 && mime.startsWith("image/")) {
+              fetched = { ok: true, mime, base64: arrayBufferToBase64(buf), size: buf.byteLength };
+            }
+          }
+        } catch (_swFetchErr) {}
+        if (!fetched || !fetched.ok) {
+          fetched = await fetchImageBytesInTab(tabId, src);
+        }
+      }
+
+      let replacement = "";
+      if (fetched && fetched.ok && fetched.base64 && String(fetched.mime || "").startsWith("image/")) {
+        const mime = String(fetched.mime).toLowerCase();
+        const ext = mime.includes("svg")
+          ? "svg"
+          : mime.includes("png")
+          ? "png"
+          : mime.includes("webp")
+          ? "webp"
+          : mime.includes("gif")
+          ? "gif"
+          : "jpg";
+        replacement = pushAsset({
+          prefix: ext === "svg" ? "svg" : "img",
+          ext,
+          label: alt,
+          slugLabel: alt,
+          contentBase64: fetched.base64,
+          fileSize: fetched.size || Math.floor((fetched.base64.length * 3) / 4),
+          mime,
+          source: "inline_remote_img",
+        });
+      } else if (/^https?:\/\//i.test(src)) {
+        replacement = `![${alt}](${src})`;
+      }
+      markdown = markdown.split(placeholder).join(replacement);
+    }
+  }
+
+  markdown = markdown.replace(/\n{3,}/g, "\n\n").trim();
+  return { markdown, assets };
+}
+
 // ─── Job Execution (Driven by Service Worker, immune to background tab throttling) ─
 
 function refreshBadgeForJobs() {
@@ -1232,7 +1755,9 @@ async function runRelayJob(msg) {
       let downloadDebug = [];
       let failedDownloads = [];
       const uploadedFilenames = Array.isArray(msg.uploaded_filenames) ? msg.uploaded_filenames : [];
-      const inlineSvgs = Array.isArray(res.inline_svgs) ? res.inline_svgs : [];
+      const resolvedVisuals = await resolveTurnVisualAssets(tab.tab_id, res);
+      const finalMarkdown = resolvedVisuals.markdown;
+      const inlineSvgs = resolvedVisuals.assets;
       if (msg.download_attachments) {
         emit({
           event: "progress",
@@ -1256,7 +1781,7 @@ async function runRelayJob(msg) {
       }
       emit({
         event: "completed",
-        markdown: res.markdown,
+        markdown: finalMarkdown,
         thoughts: res.thoughts || "",
         downloaded_files: downloadedFiles,
         download_debug: downloadDebug,
@@ -1876,14 +2401,15 @@ async function runRelayJob(msg) {
                 });
               } catch (_rescueErr) {}
               if (rescued && rescued.ok && rescued.markdown) {
+                const rescuedVisuals = await resolveTurnVisualAssets(tab.tab_id, rescued);
                 const stallReason =
-                  `Gemini server-side zombie Stop detected (stream froze at ${rescued.markdown.length} chars ` +
+                  `Gemini server-side zombie Stop detected (stream froze at ${rescuedVisuals.markdown.length} chars ` +
                   `even after reload); saved rescued partial output cleanly. Inspect tail for truncation and open a fresh thread before next send.`;
                 emit({
                   event: "completed",
-                  markdown: rescued.markdown,
+                  markdown: rescuedVisuals.markdown,
                   thoughts: rescued.thoughts || "",
-                  downloaded_files: Array.isArray(rescued.inline_svgs) ? rescued.inline_svgs : [],
+                  downloaded_files: rescuedVisuals.assets,
                   download_debug: [],
                   tab_id: tab.tab_id,
                   site: "gemini",
@@ -1999,7 +2525,9 @@ async function runRelayJob(msg) {
               : Array.isArray(msg.attachments)
               ? msg.attachments.map((a) => a && a.name).filter(Boolean)
               : [];
-            const inlineSvgs = Array.isArray(poll.inline_svgs) ? poll.inline_svgs : [];
+            const resolvedVisuals = await resolveTurnVisualAssets(tab.tab_id, poll);
+            const finalMarkdown = resolvedVisuals.markdown;
+            const inlineSvgs = resolvedVisuals.assets;
             if (msg.download_attachments) {
               emit({
                 event: "progress",
@@ -2031,7 +2559,7 @@ async function runRelayJob(msg) {
             }
             emit({
               event: "completed",
-              markdown: poll.markdown,
+              markdown: finalMarkdown,
               thoughts: poll.thoughts || "",
               downloaded_files: downloadedFiles,
               download_debug: downloadDebug,

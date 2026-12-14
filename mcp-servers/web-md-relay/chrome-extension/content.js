@@ -1920,7 +1920,7 @@
   }
 
   function extractTurnContent(site, turnEl, opts) {
-    if (!turnEl) return { markdown: "", inlineSvgs: [] };
+    if (!turnEl) return { markdown: "", inlineSvgs: [], iframeVisuals: [], remoteImages: [] };
     const extractor = window.ARIS_MD_EXTRACT;
     const collectSvgs = Boolean(opts && (opts.collectSvgs || Array.isArray(opts.svgCollector)));
     const svgCollector = Array.isArray(opts && opts.svgCollector)
@@ -1928,12 +1928,28 @@
       : collectSvgs
       ? []
       : null;
+    const collectCrossFrame = Boolean(opts && opts.collectCrossFrame);
+    const iframeCollector = Array.isArray(opts && opts.iframeCollector)
+      ? opts.iframeCollector
+      : collectCrossFrame
+      ? []
+      : null;
+    const imageCollector = Array.isArray(opts && opts.imageCollector)
+      ? opts.imageCollector
+      : collectCrossFrame
+      ? []
+      : null;
     const maxInlineSvgs = Number(opts && opts.maxInlineSvgs) || 100;
     const extractOne = (el) => {
       if (!el) return "";
       if (extractor && typeof extractor.domToMarkdown === "function") {
-        return svgCollector
-          ? extractor.domToMarkdown(el, { svgCollector, maxInlineSvgs })
+        return svgCollector || iframeCollector || imageCollector
+          ? extractor.domToMarkdown(el, {
+              svgCollector,
+              iframeCollector,
+              imageCollector,
+              maxInlineSvgs,
+            })
           : extractor.domToMarkdown(el);
       }
       return (el.innerText || "").trim();
@@ -1956,7 +1972,12 @@
           if (md) assistantParts.push(md);
         }
         if (assistantParts.length) {
-          return { markdown: assistantParts.join("\n\n").trim(), inlineSvgs: svgCollector || [] };
+          return {
+            markdown: assistantParts.join("\n\n").trim(),
+            inlineSvgs: svgCollector || [],
+            iframeVisuals: iframeCollector || [],
+            remoteImages: imageCollector || [],
+          };
         }
       }
 
@@ -1974,6 +1995,8 @@
           return {
             markdown: topMd.map((n) => extractOne(n)).filter(Boolean).join("\n\n").trim(),
             inlineSvgs: svgCollector || [],
+            iframeVisuals: iframeCollector || [],
+            remoteImages: imageCollector || [],
           };
         }
       }
@@ -1986,7 +2009,12 @@
       if (mc) contentRoot = mc;
     }
 
-    return { markdown: extractOne(contentRoot), inlineSvgs: svgCollector || [] };
+    return {
+      markdown: extractOne(contentRoot),
+      inlineSvgs: svgCollector || [],
+      iframeVisuals: iframeCollector || [],
+      remoteImages: imageCollector || [],
+    };
   }
 
   function extractMarkdownFromTurn(site, turnEl) {
@@ -3936,9 +3964,15 @@
           targetTurn = turns[idx];
         }
 
-        const extracted = extractTurnContent(site, targetTurn, { collectSvgs: true, maxInlineSvgs: 200 });
+        const extracted = extractTurnContent(site, targetTurn, {
+          collectSvgs: true,
+          collectCrossFrame: true,
+          maxInlineSvgs: 200,
+        });
         const md = extracted.markdown;
         const inlineSvgs = extracted.inlineSvgs || [];
+        const iframeVisuals = extracted.iframeVisuals || [];
+        const remoteImages = extracted.remoteImages || [];
         const targetThoughts = targetTurn === last ? thoughts : extractThoughtsFromTurn(site, targetTurn);
         if (!md) {
           sendResponse({ ok: false, error: "Selected assistant reply is empty.", scroll_debug: scrollDebug, site, url: location.href });
@@ -3958,6 +3992,8 @@
           suggested_new_thread_url: deriveNewChatUrl(site, location.href),
           markdown: md,
           inline_svgs: inlineSvgs,
+          iframe_visuals: iframeVisuals,
+          remote_images: remoteImages,
           turns_count: 1,
           assistant_turns_count: turns.length,
           scroll_debug: scrollDebug,
@@ -4173,9 +4209,14 @@
           return;
         }
 
-        const extracted = extractTurnContent(site, lastTurn, { collectSvgs: true });
+        const extracted = extractTurnContent(site, lastTurn, {
+          collectSvgs: true,
+          collectCrossFrame: true,
+        });
         const finalMd = extracted.markdown || lastMd;
         const inlineSvgs = extracted.inlineSvgs || [];
+        const iframeVisuals = extracted.iframeVisuals || [];
+        const remoteImages = extracted.remoteImages || [];
         const thoughts = extractThoughtsFromTurn(site, lastTurn);
         const limitReason = detectThreadLengthLimit(site);
         sendResponse({
@@ -4183,6 +4224,8 @@
           phase: "idle_with_new_reply",
           markdown: finalMd,
           inline_svgs: inlineSvgs,
+          iframe_visuals: iframeVisuals,
+          remote_images: remoteImages,
           thoughts,
           signature: lastSig,
           current_chars: finalMd.length,

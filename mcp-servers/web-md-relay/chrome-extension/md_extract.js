@@ -11,8 +11,6 @@
     "STYLE",
     "NOSCRIPT",
     "TEMPLATE",
-    "SVG",
-    "CANVAS",
     "BUTTON",
     "INPUT",
     "TEXTAREA",
@@ -73,6 +71,7 @@
       "c", "cpp", "c++", "csharp", "cs", "java", "go", "rust", "rs", "ruby", "php", "swift",
       "kotlin", "sql", "r", "matlab", "latex", "tex", "markdown", "md", "diff", "text", "plaintext",
       "dockerfile", "makefile", "lean", "lean4", "lua",
+      "mermaid", "dot", "graphviz", "plantuml", "puml", "d2", "svg", "ascii", "flowchart",
     ]);
     if (preEl && preEl.querySelectorAll) {
       for (const hdr of preEl.querySelectorAll(".code-block-decoration span, [class*='header'] span, div > span")) {
@@ -235,19 +234,394 @@
       return titleMatch[1].trim();
     }
     const texts = [];
-    const re = /<text\b[^>]*>([\s\S]*?)<\/text>/gi;
+    const seen = new Set();
+    const addText = (raw) => {
+      const t = String(raw || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+      if (t && t.length > 1 && !seen.has(t)) {
+        seen.add(t);
+        texts.push(t);
+      }
+    };
+    const reText = /<text\b[^>]*>([\s\S]*?)<\/text>/gi;
     let m;
-    while ((m = re.exec(svgXml)) !== null && texts.length < 3) {
-      const t = m[1].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
-      if (t && t.length > 1) texts.push(t);
+    while ((m = reText.exec(svgXml)) !== null && texts.length < 3) {
+      addText(m[1]);
+    }
+    if (texts.length < 3) {
+      const reForeign = /<foreignObject\b[^>]*>([\s\S]*?)<\/foreignObject>/gi;
+      while ((m = reForeign.exec(svgXml)) !== null && texts.length < 3) {
+        addText(m[1]);
+      }
     }
     return texts.join(" - ").slice(0, 60);
   }
 
+  function isInsideUiChrome(el) {
+    if (!el || typeof el.closest !== "function") return false;
+    try {
+      return Boolean(
+        el.closest(
+          'button, a, nav, [role="button"], [role="menuitem"], [role="tab"], ' +
+            '[data-testid*="action"], .turn-action-controls, .katex, .code-block-decoration, .message-actions'
+        )
+      );
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function parseSvgLength(raw) {
+    if (raw == null) return 0;
+    const s = String(raw).trim();
+    if (!s || s.endsWith("%")) return 0;
+    const n = parseFloat(s);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  }
+
+  function measureElementBox(el) {
+    let rectW = 0;
+    let rectH = 0;
+    if (el && typeof el.getBoundingClientRect === "function") {
+      try {
+        const r = el.getBoundingClientRect();
+        if (r) {
+          rectW = Number(r.width) || 0;
+          rectH = Number(r.height) || 0;
+        }
+      } catch (_e) {}
+    }
+    const attrW = parseSvgLength(el && el.getAttribute && el.getAttribute("width"));
+    const attrH = parseSvgLength(el && el.getAttribute && el.getAttribute("height"));
+    let vbW = 0;
+    let vbH = 0;
+    const vb = (el && el.getAttribute && (el.getAttribute("viewBox") || el.getAttribute("viewbox"))) || "";
+    if (vb) {
+      const parts = vb.trim().split(/[\s,]+/).map(Number);
+      if (parts.length === 4 && parts.every((x) => Number.isFinite(x)) && parts[2] > 0 && parts[3] > 0) {
+        vbW = parts[2];
+        vbH = parts[3];
+      }
+    }
+    return {
+      rectW,
+      rectH,
+      attrW,
+      attrH,
+      vbW,
+      vbH,
+      w: Math.max(rectW, attrW, vbW),
+      h: Math.max(rectH, attrH, vbH),
+    };
+  }
+
+  function countSvgElements(svgEl) {
+    let textCount = 0;
+    let primitives = 0;
+    const textTags = new Set(["TEXT", "TSPAN", "FOREIGNOBJECT"]);
+    const primTags = new Set(["PATH", "RECT", "CIRCLE", "ELLIPSE", "POLYGON", "POLYLINE", "LINE"]);
+    const stack = Array.from((svgEl && svgEl.childNodes) || []);
+    while (stack.length) {
+      const n = stack.pop();
+      if (!n || n.nodeType !== 1) continue;
+      const t = (n.tagName || "").toUpperCase();
+      if (textTags.has(t)) textCount++;
+      else if (primTags.has(t)) primitives++;
+      if (n.childNodes && n.childNodes.length) {
+        for (const ch of Array.from(n.childNodes)) stack.push(ch);
+      }
+    }
+    return { textCount, primitives };
+  }
+
+  function isDiagramSvg(svgEl) {
+    if (!svgEl || svgEl.nodeType !== 1) return false;
+    if (isInsideUiChrome(svgEl)) return false;
+    const cls = typeof svgEl.className === "string" ? svgEl.className : (svgEl.getAttribute && svgEl.getAttribute("class")) || "";
+    const par = svgEl.parentElement || null;
+    const parCls = par && typeof par.className === "string" ? par.className : (par && par.getAttribute && par.getAttribute("class")) || "";
+    const role = (svgEl.getAttribute && svgEl.getAttribute("role")) || "";
+    const testid = (svgEl.getAttribute && svgEl.getAttribute("data-testid")) || "";
+    const parTestid = (par && par.getAttribute && par.getAttribute("data-testid")) || "";
+    const diagramHintRe = /\b(mermaid|diagram|flowchart|chart|graph|visual|svg-diagram|figure)\b/i;
+    const explicitDiagram =
+      role.toLowerCase() === "img" ||
+      diagramHintRe.test(cls) ||
+      diagramHintRe.test(parCls) ||
+      diagramHintRe.test(testid) ||
+      diagramHintRe.test(parTestid);
+
+    if (svgEl.getAttribute && svgEl.getAttribute("aria-hidden") === "true" && !explicitDiagram) {
+      return false;
+    }
+
+    const box = measureElementBox(svgEl);
+    const { textCount, primitives } = countSvgElements(svgEl);
+
+    if (box.w > 0 && box.h > 0 && (box.w <= 48 || box.h <= 48) && textCount === 0) {
+      return false;
+    }
+    if (explicitDiagram && (primitives + textCount >= 2 || textCount >= 1)) {
+      return true;
+    }
+    if (box.w >= 120 && box.h >= 60 && (primitives >= 2 || textCount >= 1)) {
+      return true;
+    }
+    if (textCount >= 2 && (primitives >= 1 || box.w >= 80 || box.h >= 40 || (box.w === 0 && box.h === 0))) {
+      return true;
+    }
+    return false;
+  }
+
+  function escapeXmlAttr(s) {
+    return String(s || "")
+      .replace(/&/g, "&amp;")
+      .replace(/"/g, "&quot;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+  }
+
+  function syntheticOuterHtml(node) {
+    if (!node) return "";
+    if (node.nodeType === 3) {
+      return String(node.nodeValue || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    }
+    if (node.nodeType !== 1) return "";
+    const tag = String(node.tagName || "").toLowerCase();
+    const attrs = [];
+    if (node.attributes && node.attributes.length != null) {
+      for (const a of Array.from(node.attributes)) {
+        if (a && a.name) attrs.push(`${a.name}="${escapeXmlAttr(a.value)}"`);
+      }
+    } else if (node._attrs && typeof node._attrs === "object") {
+      for (const [k, v] of Object.entries(node._attrs)) {
+        attrs.push(`${k}="${escapeXmlAttr(v)}"`);
+      }
+    }
+    const open = attrs.length ? `<${tag} ${attrs.join(" ")}>` : `<${tag}>`;
+    const inner = Array.from(node.childNodes || []).map(syntheticOuterHtml).join("");
+    return `${open}${inner}</${tag}>`;
+  }
+
+  function normalizeStandaloneSvgXml(rawXml, box, extraCss) {
+    let xml = String(rawXml || "").trim();
+    if (!xml || !/<svg[\s>]/i.test(xml)) return null;
+    if (!/\bxmlns\s*=/i.test(xml.slice(0, xml.indexOf(">") + 1))) {
+      xml = xml.replace(/<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+    }
+    const openEnd = xml.indexOf(">");
+    if (openEnd > 0 && box && box.rectW >= 60 && box.rectH >= 40 && !/\bviewBox\s*=/i.test(xml.slice(0, openEnd + 1))) {
+      const w = Math.round(box.rectW);
+      const h = Math.round(box.rectH);
+      xml = xml.replace(/<svg\b/i, `<svg viewBox="0 0 ${w} ${h}"`);
+    }
+    if (extraCss && extraCss.trim()) {
+      const safeCss = extraCss.replace(/]]>/g, "]]]]><![CDATA[>");
+      const openClose = xml.indexOf(">");
+      if (openClose > 0) {
+        xml =
+          xml.slice(0, openClose + 1) +
+          `<defs><style><![CDATA[\n${safeCss}\n]]></style></defs>` +
+          xml.slice(openClose + 1);
+      }
+    }
+    return xml;
+  }
+
+  function serializeSvgElement(svgEl, extraCss) {
+    let rawXml = "";
+    if (typeof XMLSerializer !== "undefined" && typeof Node !== "undefined" && svgEl instanceof Node) {
+      try {
+        rawXml = new XMLSerializer().serializeToString(svgEl);
+      } catch (_e) {}
+    }
+    if (!rawXml && typeof svgEl.outerHTML === "string" && svgEl.outerHTML) {
+      rawXml = svgEl.outerHTML;
+    }
+    if (!rawXml) {
+      rawXml = syntheticOuterHtml(svgEl);
+    }
+    const box = measureElementBox(svgEl);
+    return normalizeStandaloneSvgXml(rawXml, box, extraCss);
+  }
+
+  function findAltHint(el) {
+    if (!el) return "";
+    const direct =
+      (el.getAttribute &&
+        (el.getAttribute("alt") ||
+          el.getAttribute("aria-label") ||
+          el.getAttribute("title"))) ||
+      "";
+    if (direct.trim()) return direct.trim();
+    if (typeof el.closest === "function") {
+      try {
+        const fig = el.closest("figure");
+        const cap = fig && fig.querySelector && fig.querySelector("figcaption");
+        if (cap && cap.textContent && cap.textContent.trim()) {
+          return cap.textContent.trim().slice(0, 80);
+        }
+      } catch (_e) {}
+    }
+    return "";
+  }
+
+  function emitCollectedAsset(context, opts) {
+    const label = opts.label || opts.defaultLabel || "Diagram";
+    const safeAlt = String(label).replace(/[\[\]\r\n]+/g, " ").trim() || "Diagram";
+    if (Array.isArray(context.svgCollector)) {
+      const maxSvgs = Number(context.maxInlineSvgs) || 100;
+      if (context.svgCollector.length < maxSvgs) {
+        const idx = context.svgCollector.length + 1;
+        const slug = sanitizeSvgSlug(opts.slugLabel !== undefined ? opts.slugLabel : label);
+        const prefix = opts.prefix || "svg";
+        const ext = opts.ext || "svg";
+        const filename = `${prefix}_${String(idx).padStart(2, "0")}${slug ? "_" + slug : ""}.${ext}`;
+        const placeholder = `{{ARIS_SVG_LINK:${filename}}}`;
+        context.svgCollector.push({
+          index: idx,
+          filename,
+          placeholder,
+          alt: safeAlt,
+          contentBase64: opts.contentBase64,
+          fileSize: opts.fileSize,
+          mime: opts.mime || "image/svg+xml",
+          source: opts.source || "inline_data_svg",
+        });
+        if (opts.linkOnly) {
+          return context.inlineOnly
+            ? `[${safeAlt}](${placeholder})`
+            : `\n\n[${safeAlt}](${placeholder})\n\n`;
+        }
+        return context.inlineOnly
+          ? `![${safeAlt}](${placeholder})`
+          : `\n\n![${safeAlt}](${placeholder})\n\n`;
+      }
+    }
+    if (opts.fallbackSrc) {
+      return context.inlineOnly ? `![${safeAlt}](${opts.fallbackSrc})` : `\n\n![${safeAlt}](${opts.fallbackSrc})\n\n`;
+    }
+    return "";
+  }
+
+  function extractTextSummaryFromHtml(htmlStr) {
+    const stripped = String(htmlStr || "")
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "\n")
+      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "\n")
+      .replace(/<\/(div|p|li|tr|h[1-6]|section|article|header|footer|br|text|tspan|foreignObject)>/gi, "\n")
+      .replace(/<[^>]+>/g, " ")
+      .replace(/&nbsp;/gi, " ")
+      .replace(/&amp;/gi, "&")
+      .replace(/&lt;/gi, "<")
+      .replace(/&gt;/gi, ">")
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;/gi, "'");
+    const lines = stripped
+      .split(/\r?\n/)
+      .map((l) => l.replace(/\s+/g, " ").trim())
+      .filter(Boolean);
+    const dedup = [];
+    for (const l of lines) {
+      if (!dedup.length || dedup[dedup.length - 1] !== l) dedup.push(l);
+    }
+    return dedup.join("\n").trim();
+  }
+
+  function isDiagramSvgMarkup(svgXml) {
+    if (!svgXml || !/<svg[\s>]/i.test(svgXml)) return false;
+    const textMatches = svgXml.match(/<(?:text|tspan|foreignObject)\b/gi) || [];
+    const primMatches = svgXml.match(/<(?:path|rect|circle|ellipse|polygon|polyline|line)\b/gi) || [];
+    const vbMatch = svgXml.match(/\bviewBox\s*=\s*["']([^"']+)["']/i);
+    let vbW = 0;
+    let vbH = 0;
+    if (vbMatch) {
+      const p = vbMatch[1].trim().split(/[\s,]+/).map(Number);
+      if (p.length === 4 && p.every(Number.isFinite)) {
+        vbW = p[2];
+        vbH = p[3];
+      }
+    }
+    if (vbW > 0 && vbH > 0 && (vbW <= 48 || vbH <= 48) && textMatches.length === 0) return false;
+    return textMatches.length >= 1 || primMatches.length >= 2 || (vbW >= 120 && vbH >= 60);
+  }
+
+  function extractDiagramFromHtmlString(htmlStr, titleHint, context) {
+    const raw = String(htmlStr || "").trim();
+    if (!raw) return "";
+    const styles = [];
+    const styleRe = /<style\b[^>]*>([\s\S]*?)<\/style>/gi;
+    let sm;
+    while ((sm = styleRe.exec(raw)) !== null) {
+      const css = (sm[1] || "").trim();
+      if (css) styles.push(css);
+    }
+    const combinedCss = styles.join("\n");
+
+    const svgMatches = [];
+    const svgRe = /<svg\b[^>]*>[\s\S]*?<\/svg>/gi;
+    let m;
+    while ((m = svgRe.exec(raw)) !== null) {
+      const candidate = m[0];
+      if (isDiagramSvgMarkup(candidate)) {
+        svgMatches.push(candidate);
+      }
+    }
+
+    const parts = [];
+    if (svgMatches.length) {
+      for (const svgRaw of svgMatches) {
+        const needsCss = /\bclass\s*=|var\(--/i.test(svgRaw) ? combinedCss : "";
+        const norm = normalizeStandaloneSvgXml(svgRaw, null, needsCss);
+        if (!norm) continue;
+        const label = extractInlineSvgLabel(norm, titleHint);
+        const enc = encodeUtf8Base64(norm);
+        const mdLink = emitCollectedAsset(context, {
+          prefix: "svg",
+          ext: "svg",
+          label: label || "SVG Diagram",
+          slugLabel: label,
+          contentBase64: enc.contentBase64,
+          fileSize: enc.fileSize,
+          mime: "image/svg+xml",
+          source: "iframe_svg",
+        });
+        if (mdLink) parts.push(mdLink.trim());
+      }
+    } else {
+      const summary = extractTextSummaryFromHtml(raw);
+      if (summary && summary.length >= 16) {
+        const label = (titleHint || summary.split("\n")[0] || "Visual Diagram").slice(0, 60);
+        const enc = encodeUtf8Base64(raw);
+        const htmlLink = emitCollectedAsset(context, {
+          prefix: "visual",
+          ext: "html",
+          label: `Interactive Diagram: ${label}`,
+          slugLabel: label,
+          contentBase64: enc.contentBase64,
+          fileSize: enc.fileSize,
+          mime: "text/html",
+          source: "iframe_html",
+          linkOnly: true,
+        });
+        const quoted = summary
+          .split("\n")
+          .slice(0, 80)
+          .map((l) => `> ${l}`)
+          .join("\n");
+        parts.push(`${quoted}${htmlLink ? "\n\n" + htmlLink.trim() : ""}`);
+      }
+    }
+    return parts.length ? `\n\n${parts.join("\n\n")}\n\n` : "";
+  }
+
   function serializeChildren(el, ctx) {
     let out = "";
-    for (const child of Array.from(el.childNodes || [])) {
+    for (const child of Array.from((el && el.childNodes) || [])) {
       out += serializeNode(child, ctx);
+    }
+    if (el && el.shadowRoot && el.shadowRoot.childNodes && el.shadowRoot.childNodes.length) {
+      for (const sChild of Array.from(el.shadowRoot.childNodes)) {
+        out += serializeNode(sChild, ctx);
+      }
     }
     return out;
   }
@@ -292,6 +666,121 @@
     }
 
     if (isSkippedElement(el)) return "";
+
+    // 2.5 Inline diagram <svg>, <canvas>, and <iframe> visual widgets (ChatGPT / Gemini flowcharts)
+    if (tag === "SVG") {
+      if (!isDiagramSvg(el)) return "";
+      const svgXml = serializeSvgElement(el, "");
+      if (!svgXml) return "";
+      const altHint = findAltHint(el);
+      const label = extractInlineSvgLabel(svgXml, altHint);
+      const enc = encodeUtf8Base64(svgXml);
+      return emitCollectedAsset(context, {
+        prefix: "svg",
+        ext: "svg",
+        label: label || "SVG Diagram",
+        slugLabel: label,
+        contentBase64: enc.contentBase64,
+        fileSize: enc.fileSize,
+        mime: "image/svg+xml",
+        source: "inline_dom_svg",
+      });
+    }
+    if (tag === "CANVAS") {
+      if (isInsideUiChrome(el)) return "";
+      const box = measureElementBox(el);
+      const cw = Number(el.width) || box.w;
+      const ch = Number(el.height) || box.h;
+      if (cw < 120 || ch < 60) return "";
+      if (typeof el.toDataURL === "function") {
+        try {
+          const dataUrl = el.toDataURL("image/png");
+          const m = String(dataUrl || "").match(/^data:image\/png;base64,(.+)$/i);
+          if (m && m[1]) {
+            const b64 = m[1];
+            const byteLen = Math.floor((b64.length * 3) / 4);
+            const label = findAltHint(el) || "Canvas Diagram";
+            return emitCollectedAsset(context, {
+              prefix: "diagram",
+              ext: "png",
+              label,
+              slugLabel: label,
+              contentBase64: b64,
+              fileSize: byteLen,
+              mime: "image/png",
+              source: "inline_canvas_png",
+            });
+          }
+        } catch (_e) {}
+      }
+      return "";
+    }
+    if (tag === "IFRAME") {
+      const src = (el.getAttribute && el.getAttribute("src")) || "";
+      if (/(challenges\.cloudflare\.com|recaptcha|hcaptcha|turnstile|doubleclick|googlesyndication)/i.test(src)) {
+        return "";
+      }
+      const box = measureElementBox(el);
+      if (box.w > 0 && box.h > 0 && (box.w <= 48 || box.h <= 48)) {
+        return "";
+      }
+      const titleHint = findAltHint(el);
+      const srcdoc = (el.getAttribute && el.getAttribute("srcdoc")) || "";
+      if (srcdoc && srcdoc.trim()) {
+        const extracted = extractDiagramFromHtmlString(srcdoc, titleHint, context);
+        if (extracted) return extracted;
+      }
+      try {
+        const doc = el.contentDocument;
+        if (doc && doc.documentElement) {
+          const docStyles = Array.from(doc.querySelectorAll ? doc.querySelectorAll("style") : [])
+            .map((s) => (s.textContent || "").trim())
+            .filter(Boolean)
+            .join("\n");
+          const docSvgs = Array.from(doc.querySelectorAll ? doc.querySelectorAll("svg") : []).filter(isDiagramSvg);
+          if (docSvgs.length) {
+            const parts = [];
+            for (const sEl of docSvgs) {
+              const xml = serializeSvgElement(sEl, docStyles);
+              if (!xml) continue;
+              const label = extractInlineSvgLabel(xml, titleHint || doc.title || "");
+              const enc = encodeUtf8Base64(xml);
+              const mdLink = emitCollectedAsset(context, {
+                prefix: "svg",
+                ext: "svg",
+                label: label || "SVG Diagram",
+                slugLabel: label,
+                contentBase64: enc.contentBase64,
+                fileSize: enc.fileSize,
+                mime: "image/svg+xml",
+                source: "iframe_svg",
+              });
+              if (mdLink) parts.push(mdLink.trim());
+            }
+            if (parts.length) return `\n\n${parts.join("\n\n")}\n\n`;
+          }
+          const htmlOut = doc.documentElement.outerHTML || "";
+          if (htmlOut) {
+            const extracted = extractDiagramFromHtmlString(htmlOut, titleHint || doc.title || "", context);
+            if (extracted) return extracted;
+          }
+        }
+      } catch (_crossOriginErr) {}
+      if (Array.isArray(context.iframeCollector)) {
+        const idx = context.iframeCollector.length + 1;
+        const placeholder = `{{ARIS_IFRAME_VISUAL:${idx}}}`;
+        context.iframeCollector.push({
+          index: idx,
+          placeholder,
+          src,
+          title: titleHint,
+          width: Math.round(box.w),
+          height: Math.round(box.h),
+        });
+        return `\n\n${placeholder}\n\n`;
+      }
+      return "";
+    }
 
     // 3. Code blocks (<pre><code> AND CodeMirror 6 .cm-editor used by 2026 ChatGPT)
     if (/\bcm-editor\b/i.test(cls) || /\bcm-content\b/i.test(cls)) {
@@ -378,7 +867,7 @@
     }
     if (tag === "IMG") {
       const src = (el.getAttribute && el.getAttribute("src")) || "";
-      const altAttr = (el.getAttribute && (el.getAttribute("alt") || el.getAttribute("aria-label") || el.getAttribute("title"))) || "";
+      const altAttr = findAltHint(el);
       if (/^data:image\/svg\+xml\b/i.test(src)) {
         const svgXml = decodeDataSvgUri(src);
         if (svgXml) {
@@ -411,6 +900,53 @@
           return context.inlineOnly ? `![${safeAlt}](${src})` : `\n\n![${safeAlt}](${src})\n\n`;
         }
       }
+      // Inline raster data-URI diagrams (png/jpeg/webp/gif), skipping tiny icons/avatars
+      const rasterMatch = src.match(/^data:image\/(png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=\s]+)$/i);
+      if (rasterMatch && !isInsideUiChrome(el)) {
+        const box = measureElementBox(el);
+        if (!(box.w > 0 && box.h > 0 && (box.w <= 48 || box.h <= 48))) {
+          const fmt = rasterMatch[1].toLowerCase() === "jpg" ? "jpeg" : rasterMatch[1].toLowerCase();
+          const ext = fmt === "jpeg" ? "jpg" : fmt;
+          const b64 = rasterMatch[2].replace(/\s+/g, "");
+          const byteLen = Math.floor((b64.length * 3) / 4);
+          if (byteLen >= 256) {
+            return emitCollectedAsset(context, {
+              prefix: "img",
+              ext,
+              label: altAttr || "Diagram Image",
+              slugLabel: altAttr,
+              contentBase64: b64,
+              fileSize: byteLen,
+              mime: `image/${fmt}`,
+              source: "inline_data_img",
+            });
+          }
+        }
+      }
+      // Remote / blob diagram images (generated charts, flowcharts, visual outputs)
+      if (/^(?:blob:|https?:\/\/)/i.test(src) && !isInsideUiChrome(el)) {
+        const box = measureElementBox(el);
+        const looksAvatar = /\b(avatar|profile|favicon|icon|emoji|logo)\b/i.test(`${altAttr} ${cls} ${src}`);
+        const trustedVisualHost = /(oaiusercontent\.com|googleusercontent\.com|blob\.core\.windows\.net|azureedge\.net|^blob:)/i.test(src);
+        const largeEnough = (box.w >= 100 && box.h >= 60) || (box.w === 0 && box.h === 0 && trustedVisualHost);
+        if (!looksAvatar && largeEnough) {
+          if (Array.isArray(context.imageCollector)) {
+            const idx = context.imageCollector.length + 1;
+            const placeholder = `{{ARIS_IMG_ASSET:${idx}}}`;
+            context.imageCollector.push({
+              index: idx,
+              placeholder,
+              src,
+              alt: altAttr || `Diagram Image ${idx}`,
+              width: Math.round(box.w),
+              height: Math.round(box.h),
+            });
+            return context.inlineOnly ? placeholder : `\n\n${placeholder}\n\n`;
+          }
+          const safeAlt = (altAttr || "Diagram Image").replace(/[\[\]\r\n]+/g, " ").trim();
+          return context.inlineOnly ? `![${safeAlt}](${src})` : `\n\n![${safeAlt}](${src})\n\n`;
+        }
+      }
       return "";
     }
     if (tag === "BR") return "\n";
@@ -433,14 +969,18 @@
   }
 
   function domToMarkdownWithAssets(rootEl, opts) {
-    if (!rootEl) return { markdown: "", inlineSvgs: [] };
+    if (!rootEl) return { markdown: "", inlineSvgs: [], iframeVisuals: [], remoteImages: [] };
     const options = opts || {};
     const svgCollector = Array.isArray(options.svgCollector) ? options.svgCollector : [];
+    const iframeCollector = Array.isArray(options.iframeCollector) ? options.iframeCollector : null;
+    const imageCollector = Array.isArray(options.imageCollector) ? options.imageCollector : null;
     const maxInlineSvgs = Number(options.maxInlineSvgs) || 100;
     const raw = serializeNode(rootEl, {
       depth: 0,
       inlineOnly: false,
       svgCollector,
+      iframeCollector,
+      imageCollector,
       maxInlineSvgs,
     });
     const markdown = raw
@@ -448,12 +988,22 @@
       .replace(/[ \t]+\n/g, "\n")
       .replace(/\n{3,}/g, "\n\n")
       .trim();
-    return { markdown, inlineSvgs: svgCollector };
+    return {
+      markdown,
+      inlineSvgs: svgCollector,
+      iframeVisuals: iframeCollector || [],
+      remoteImages: imageCollector || [],
+    };
   }
 
   function domToMarkdown(rootEl, opts) {
     if (!rootEl) return "";
-    if (opts && Array.isArray(opts.svgCollector)) {
+    if (
+      opts &&
+      (Array.isArray(opts.svgCollector) ||
+        Array.isArray(opts.iframeCollector) ||
+        Array.isArray(opts.imageCollector))
+    ) {
       return domToMarkdownWithAssets(rootEl, opts).markdown;
     }
     const raw = serializeNode(rootEl, { depth: 0, inlineOnly: false });
@@ -464,7 +1014,15 @@
       .trim();
   }
 
-  const api = { domToMarkdown, domToMarkdownWithAssets, decodeDataSvgUri };
+  const api = {
+    domToMarkdown,
+    domToMarkdownWithAssets,
+    decodeDataSvgUri,
+    extractInlineSvgLabel,
+    sanitizeSvgSlug,
+    isDiagramSvg,
+    extractDiagramFromHtmlString,
+  };
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;
   } else {
