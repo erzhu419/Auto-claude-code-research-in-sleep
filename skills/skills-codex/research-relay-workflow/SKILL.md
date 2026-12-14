@@ -655,15 +655,20 @@ Use read-only access for code, tests, experiment ledgers, and evaluation paths.
 Check the handoff's concrete claims against source and raw evidence. Run focused
 checks that leave the audited checkout intact. Paper Loop work is read-only
 verification of reported numbers, citations, and reproducibility evidence.
-On any first-green or target-achieved build (before scale-up or paper writing),
-explicitly audit: (a) Plan-vs-Implementation fidelity (every planned module,
-baseline, benchmark, and compromise/omission accounted for against `ROADMAP.md`),
+On any first-green, target-achieved, OR major code/architecture revision (`>= 300`
+changed code lines or `>= 150` lines touching core/prompt/eval/runner files — before
+scale-up, next milestone, or paper writing), explicitly audit: (a) Plan-vs-Implementation
+fidelity & anti-drift (every planned module, baseline, benchmark, and compromise/omission
+accounted for against `ROADMAP.md`),
 (b) prompt/harness/eval anti-cheating (zero hardcoded answer formulas or
 spoilers in prompts, zero structurally isomorphic re-skins masquerading as a
 second heterogeneous benchmark, zero eval leakage or mock fallbacks), and
 (c) core mechanism non-trivial activation (`activation_count > 0` and positive
 counterfactual contribution — never pass aggregate scores when the claimed
-mechanism fired 0 times). Also flag any verifier pinning external tool-repo SHAs
+mechanism fired 0 times). Handle all code debugging and local bug-fixing directly
+via Codex `gpt-6.3-astra @ ultra` — reserve ChatGPT Web `6.3 Astra Pro` strictly
+for deep research analysis and architectural/methodological solution design.
+Also flag any verifier pinning external tool-repo SHAs
 (`loop_controller.py`, router scripts) instead of the project's own `HEAD`.
 When auditing runners or harnesses destined for large multi-account (`> 1`) or
 multi-CLI-thread (`>= 2`) sweeps, explicitly flag (1) code efficiency / hot-loop

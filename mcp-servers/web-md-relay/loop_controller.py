@@ -914,10 +914,19 @@ def build_round_prompt_injection(
             pf_head = str(pf_rec.get("head_sha") or "")[:9]
             pf_act = pf_rec.get("mechanism_activations")
             pf_web = "web_reviewed=yes" if pf_rec.get("web_reviewed") else "awaiting_web_review"
-            pf_status_line = (
-                f"RECORDED on `{pf_head}` (`{pf_web}`, `mechanism_activations={pf_act}`, "
-                f"`dossier={pf_rec.get('dossier_file')}`) — re-verify if code changed since `{pf_head}`"
-            )
+            pf_diff = _git_code_diff_stats(root, str(pf_rec.get("head_sha") or "")) if pf_rec.get("head_sha") else {"changed_code_lines": 0, "dirty_code_lines": 0}
+            pf_changed = int(pf_diff.get("changed_code_lines") or 0)
+            pf_dirty = int(pf_diff.get("dirty_code_lines") or 0)
+            if pf_changed > 0 or pf_dirty > 0:
+                pf_status_line = (
+                    f"STALE AFTER CODE CHANGE (+{pf_changed} committed / +{pf_dirty} dirty code lines since `{pf_head}`) — "
+                    f"RE-RUN Plan-Fidelity, Anti-Drift & Anti-Cheating Audit + `record-fidelity-audit` on current `HEAD`!"
+                )
+            else:
+                pf_status_line = (
+                    f"VERIFIED on `{pf_head}` (`{pf_web}`, `mechanism_activations={pf_act}`, "
+                    f"`dossier={pf_rec.get('dossier_file')}`)"
+                )
         elif pf_rec:
             pf_status_line = (
                 f"INCOMPLETE/FAILED on `{str(pf_rec.get('head_sha') or '')[:9]}` "
@@ -928,13 +937,14 @@ def build_round_prompt_injection(
             pf_status_line = "NOT YET RECORDED on this loop"
         lines.extend([
             "",
-            "## 4.1 Post-First-Green / Target-Achieved Plan-Fidelity, Mechanism-Activation & Anti-Cheating Gate",
+            "## 4.1 Post-First-Green / Target-Achieved / Post-Major-Change Plan-Fidelity, Anti-Drift & Anti-Cheating Gate",
             f"- **Current Plan-Fidelity Status**: {pf_status_line}",
-            "- **Mandatory Trigger**: Whenever a new architecture/method/pipeline **first runs end-to-end green** OR **first reaches its target headline metrics** — **STRICTLY BEFORE** scaling up (`n=5`), running frozen confirmation sweeps, or starting paper writing:",
-            "  1. **Plan-vs-Implementation Itemized Audit**: Check EVERY planned module, baseline, benchmark, and metric against `workflow/ROADMAP.md` (`EXACT` / `MODIFIED_OR_COMPROMISED` / `DROPPED_OR_DEFERRED` with explicit reason — zero silent omissions).",
+            "- **Strict Role Split (GPT Web = Analysis & Solutions, NOT Debugging)**: Handle ALL code debugging, runtime bugs, test failures, and local P0 fixes via **Neon Harness -> Codex `gpt-6.3-astra @ ultra`** first. Reserve **ChatGPT Web `6.3 Astra Pro` (max)** strictly for **deep research/experimental analysis, failure attribution, compromise judgment, and proposing concrete architectural/methodological solutions**.",
+            "- **Mandatory Trigger**: Whenever a build **(a) first runs end-to-end green**, **(b) first reaches target metrics**, OR **(c) completes ANY major code/architecture revision (`>= 300` changed code lines, or `>= 150` lines touching core/prompt/eval/runner files)** — **STRICTLY BEFORE** scaling up (`n=5`), running frozen confirmation sweeps, or starting paper writing:",
+            "  1. **Plan-vs-Implementation & Anti-Drift Audit**: Check EVERY planned module, baseline, benchmark, and metric against `workflow/ROADMAP.md` (`EXACT` / `MODIFIED_OR_COMPROMISED` / `DROPPED_OR_DEFERRED` with explicit reason — zero silent omissions or drift).",
             "  2. **Prompt / Harness / Eval Anti-Cheating Check (`Codex read-only` + Neon)**: Verify zero hardcoded answer formulas/spoilers in prompts, zero structurally isomorphic Track-2 re-skins, and zero eval leakage or mock fallbacks.",
             "  3. **Core Mechanism Non-Trivial Activation Proof**: Verify `activation_count > 0` AND causal ablation contribution of claimed core mechanism(s) — NEVER celebrate aggregate scores if the core mechanism fired `0` times!",
-            "  4. **Write Dossier -> Record -> Push -> Send to ChatGPT Web `6.3 Astra Pro` (max)**: Synthesize findings into `05_plan_fidelity_and_integrity_audit.md`, commit & push, record via:",
+            "  4. **Write Dossier -> Record -> Push -> Send to ChatGPT Web `6.3 Astra Pro` (max) for Analysis & Solutions**: Synthesize findings into `05_plan_fidelity_and_integrity_audit.md`, commit & push, record via:",
             "     `loop_controller.py record-fidelity-audit <project_root> --plan-compared-ok --no-cheating-ok --mechanism-active-ok --mechanism-activations <N> --dossier-file <dossier.md> [--web-reviewed]`",
             "     and verify `loop_controller.py check-plan-fidelity <project_root>` + `check-pre-experiment <project_root> --experiment-tier confirmation --require-plan-fidelity` exit `0`.",
         ])

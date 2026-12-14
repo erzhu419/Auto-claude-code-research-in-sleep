@@ -5574,7 +5574,7 @@ def test_plan_fidelity_mechanism_activation_and_anti_cheating_gate(tmp_path):
 
     # Prompt injection includes Section 4.1 Plan-Fidelity Gate + live status
     prompt_txt = (batch_dir / "00_round_prompt_injection.md").read_text(encoding="utf-8")
-    assert "## 4.1 Post-First-Green / Target-Achieved Plan-Fidelity" in prompt_txt
+    assert "## 4.1 Post-First-Green / Target-Achieved / Post-Major-Change Plan-Fidelity" in prompt_txt
     assert "record-fidelity-audit" in prompt_txt
     assert "NOT YET RECORDED" in prompt_txt
 
@@ -5696,7 +5696,8 @@ def test_plan_fidelity_mechanism_activation_and_anti_cheating_gate(tmp_path):
     assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "web_verify"]) == 0
     batch2 = next((proj / "workflow" / "03_diagnosis").glob("batch_002_*"))
     prompt2 = (batch2 / "00_round_prompt_injection.md").read_text(encoding="utf-8")
-    assert "RECORDED on" in prompt2
+    assert "VERIFIED on" in prompt2
+    assert "NOT Debugging" in prompt2
     ev2 = batch2 / "01_web.md"
     ev2.write_text("6.3 Astra Pro approved fidelity dossier.\n", encoding="utf-8")
     assert (
@@ -5742,6 +5743,10 @@ def test_plan_fidelity_mechanism_activation_and_anti_cheating_gate(tmp_path):
     res_stale = loop_controller.evaluate_plan_fidelity_gate(proj, require_web_review=False)
     assert res_stale["allowed"] is False
     assert any("stale_plan_fidelity_audit" in r for r in res_stale["reasons"])
+    assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "after_major_edit"]) == 0
+    batch3 = next((proj / "workflow" / "03_diagnosis").glob("batch_003_*"))
+    prompt3 = (batch3 / "00_round_prompt_injection.md").read_text(encoding="utf-8")
+    assert "STALE AFTER CODE CHANGE" in prompt3
 
     # 8. Skill parity assertions
     wf_skill = (REPO_ROOT / "skills" / "research-relay-workflow" / "SKILL.md").read_text(encoding="utf-8")
@@ -5749,9 +5754,12 @@ def test_plan_fidelity_mechanism_activation_and_anti_cheating_gate(tmp_path):
     assert "check-plan-fidelity" in wf_skill
     assert "05_plan_fidelity_and_integrity_audit.md" in wf_skill
     assert "git status --ignored -s" in wf_skill
+    assert "NOT a Code Debugger" in wf_skill
+    assert "每次大改后" in wf_skill
     codex_skill = (REPO_ROOT / "skills" / "skills-codex" / "research-relay-workflow" / "SKILL.md").read_text(encoding="utf-8")
     assert "activation_count > 0" in codex_skill
     assert "git status --ignored -s" in codex_skill
+    assert "major code/architecture revision" in codex_skill
 
 
 
