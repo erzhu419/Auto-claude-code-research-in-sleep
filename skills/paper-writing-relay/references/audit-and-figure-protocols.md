@@ -16,14 +16,15 @@ Send manuscript + attachments with `web_relay_send` (`download_attachments=true`
 ```bash
 wsl -- bash -lc 'python3 "$HOME/.aris/relay-dir/relay_cli.py" poll <job_id> --wait --exit-on-human'
 ```
-> **Gemini Blanket-Refusal Guard & Cross-Profile Failover**:
-> - If a Gemini Web profile returns a short account-level blanket refusal (`refusal_suspected=true`), `daemon.py` automatically marks that profile into 24h `gemini` cooldown (`gemini_cooldown`) and, on fresh/Turn-1 sends, automatically switches to a healthy alternate signed-in Chrome profile and retries (`auto_failover_used=true`).
-> - On Turn-2+ threads where `refusal_suspected=true` and `failover_recommended=true`, NEVER accept the refusal: write a compact context-carryover brief, call `web_relay_rollover(alias=..., site="gemini", expected_model="Neon", switch_profile=true, reason="gemini_refusal_failover")`, and resend on the healthy alternate profile.
-> - You can also proactively cool down or uncool a Chrome profile locally via `relay_cli.py cooldown <client_id> --site gemini [--clear]`. If a newly switched Gemini profile pauses with `waiting_human` on a one-time upload consent dialog, ask the user to click Agree/同意 once in Chrome.
+> **Gemini Web Token-Limit, Blanket-Refusal, Zombie-Stop & Broken-Link Guard**:
+> - **Token-Limit Refusal → Direct ChatGPT `6.3 Astra Pro` (No 24h Gemini Ban)**: Replies like *"我只是一个文本 AI，在这方面没法帮到你。"*, *"I'm having a hard time fulfilling your request..."*, or refusals on oversized payloads (`>= 64 KB`) set `refusal_kind="token_limit_likely"`, `fallback_site="chatgpt"` without 24h-banning Gemini. Turn-1 auto-routes to ChatGPT Web `6.3 Astra Pro` max (`auto_failover=true`); on Turn-2+ threads, package a self-contained handoff and route directly to `6.3 Astra Pro`.
+> - **Account-Level Blanket Refusal**: Small-prompt boilerplate refusals (`refusal_kind="account_blanket_refusal"`) place the Gemini profile into 24h `gemini_cooldown`, switching Turn-1 to an alternate healthy Gemini profile (or ChatGPT `6.3 Astra Pro` if none remain). On Turn-2+ threads, write a compact context-carryover brief and call `web_relay_rollover(alias=..., site="gemini", expected_model="Neon", switch_profile=true, reason="gemini_refusal_failover")`. You may also manually toggle cooldown via `relay_cli.py cooldown <client_id> --site gemini [--clear]`; pause once if a new profile shows an upload consent dialog (*"根据图片和文件生成内容"*).
+> - **Gemini Zombie-Stop Mid-Stream Stall**: If Gemini freezes mid-stream with `Stop` permanently lit (`stream_stalled=true` / `gemini_stream_stalled`), check the rescued tail for truncation and ALWAYS run `web_relay_rollover` to open a fresh thread before resending.
+> - **ChatGPT Broken Attachment-Link Auto Backup-Link Recovery**: On dead `sandbox:/mnt/data/...` links, `web-md-relay` (`auto_retry_broken_downloads=true`) preserves the reply and auto-requests a **backup download link** (`backup_link_requested=true`); if `attachment_download_failed=true` persists (or on `read_last`), send one short follow-up requesting a backup download link before triaging.
 >
-> **Upload & Bandwidth Hygiene Rule (3-Tier Media Policy)**:
-> 1. **Routine Content/Logic/De-AI Rounds (Mode A1 & A2)**: Upload **text-only `.tex` full source** (no image binaries) OR **plain source `.md`** (no images) — NEVER upload heavy image-laden PDFs or raw binary ZIPs on routine prose/structure rounds.
-> 2. **Local Figure / Page Image Audits**: NEVER bulk-`read_file` (`> 3–5`) high-res 300 DPI PNGs inside a long-running main Neon conversation (every subsequent turn re-uploads all historical images!). Always spawn a **short-lived isolated `subagent`** reading **96–110 DPI JPEGs** (`pdftoppm -jpeg -jpegopt quality=75 -r 100 ...`, ~40–80 KB/page) and returning ONLY a plain-text defect report to Neon.
+> **Upload, Text-Only Flattening & Chunked Visual Scan Policy (3-Tier Media Hygiene)**:
+> 1. **Routine Content/Logic/De-AI Rounds (Mode A1 & A2 — Flattened Text-Only `.tex`/`.md`)**: Recursively expand all `\input{...}` / `\include{...}` chapters into ONE image-free source bundle (`paper_full_textonly.txt` + `.bib`, stripping comments & binary images) so no subsection is ever dropped or stale. Never upload heavy image-laden PDFs on routine prose rounds.
+> 2. **Local Figure & Long-Manuscript Page Visual Audit (Chunked Ephemeral Subagents + 100 DPI JPEG)**: NEVER bulk-`read_file` (`> 3–5`) high-res PNGs inside the main Neon thread. Render pages via `pdftoppm -jpeg -jpegopt quality=75 -r 100 paper/main.pdf page` (~40–80 KB/page). For **long manuscripts (`> 25` pages, e.g., 50p OR journals or 250p dissertations)**, split pages into **parallel short-lived isolated visual subagents of 20–25 pages each** (e.g., `01–25`, `26–55`) returning ONLY plain-text defect lists to Neon (preventing context overflow or tail-page skipping!).
 > 3. **Rendered PDF Layout Scan (Mode A3 — 1–2 Times Only: Core Freeze & Final Pre-Submission)**: Downsample the compiled PDF to a **150 DPI lightweight review copy** (~2–4 MB) before uploading once to Gemini Web:
 >    ```bash
 >    gs -sDEVICE=pdfwrite -dCompatibilityLevel=1.4 -dPDFSETTINGS=/ebook -dNOPAUSE -dQUIET -dBATCH -sOutputFile=paper/main_review_150dpi.pdf paper/main.pdf
@@ -71,7 +72,7 @@ Invoke via `loop_controller.py run-codex "<wsl_project_root>" --loop-type paper 
   1. Extract every quantitative claim (table cells, inline percentages, deltas, confidence intervals, speedups, sample/seed counts).
   2. Trace each number to its exact raw source file and recompute deltas/CIs independently.
   3. Catch: rounding inflation, best-seed cherry-picking, mixed timing rounds, mismatched network/random seeds across compared methods, config mismatches, caption-vs-table discrepancies, and scope overclaims.
-  4. If an anonymous reproducibility package exists, verify its scripts/configs match the paper's stated protocol without contradictions.
+  4. If an anonymous reproducibility package or plotting/table scripts exist, verify: (a) scripts reproduce headline claims cleanly without contradictions, (b) **zero hardcoded absolute local paths or hand-typed result arrays** inside figure/table scripts (must read raw JSON/CSV via relative paths), and (c) zero author/username/path identity leaks on blind-review venues.
   5. Output structured verdict: `PASS | WARN | FAIL` + itemized mismatches with exact file:line & raw values.
 
 ### Mode B2 — 3-Layer Citation & Attribution Audit (Codex `read-only` + DBLP/CrossRef/arXiv)
@@ -82,12 +83,13 @@ First run a fast deterministic BibTeX hygiene script (extract all cited keys vs 
 - Per-entry verdict: `KEEP` / `FIX` (metadata only) / `REPLACE` (wrong context) / `REMOVE` (fabricated/unsupportable).
 - **Rule**: `FIX` metadata edits may be applied directly by Neon; `REPLACE` / `REMOVE` affecting scientific claims require explicit verification/user approval if non-trivial.
 
-### Mode B3 — Hostile Kill-Argument & Deep Theory Gate (Optional `ChatGPT Web 6.3 Astra Pro Max`, `tier_s` only)
+### Mode B3 — `tier_s` Independent Blind 3-Referee / Hostile Kill-Argument (`ChatGPT Web 6.3 Astra Pro Max`)
 > **Fix-All-P0-First Precondition (先改好所有已知 P0 再送三审)**: Actively fix & verify all known P0 defects first (Neon direct for prose/LaTeX; **Neon Harness → Codex `gpt-6.3-astra @ ultra`** for code/script P0s) until `P0 = 0` (`loop_controller.py check-three-referee "<wsl_project_root>" --loop-type paper` exits `0`), then immediately run Mode B3.
 
-Run once on a stable near-final `tier_s` draft (push scoped branch commit first if code/repro is linked):
-- **Prompt**: Do NOT ask for a balanced review. Ask `6.3 Astra Pro` to write the **single strongest 200-word rejection paragraph** a senior Area Chair / OR Referee #2 would write to kill this paper (focusing on tautologies, circular assumptions, unproved steps, killer baselines, or headline-vs-evidence gaps), plus list concrete load-bearing theoretical/methodological defects.
-- **Triage**: Neon reads `6.3 Astra Pro`'s attack memo, checks every point against actual manuscript text & raw code/proofs, classifies each as `ANSWERED_IN_TEXT` / `NEEDS_STRENGTHENING` / `TRUE_KILLER_FLAW` / `OVER_CONSERVATIVE_VETO`, and patches cohesively without breaking narrative flow.
+Recommended for `tier_s` final convergence (can run **in parallel** with Gemini Web `Neon` Max Mode A1/A2/A3 — Gemini audits narrative/de-AI/layout while `6.3 Astra Pro` audits theory/methodology/soundness — or seamlessly replace Gemini if long-draft token refusal fires):
+- **Option 1 — Independent Blind 3-Referee & Area-Editor Audit**: Send flattened `paper_full_textonly.txt` on a clean blind ChatGPT `6.3 Astra Pro` thread asking for hostile methodology, baseline, and theorem soundness review (plus sibling-paper PDF/branch if checking non-overlap in a multi-paper repo).
+- **Option 2 — Hostile Kill-Argument Gate (Existing Project Thread)**: Push scoped branch commit first if code/repro is linked; ask `6.3 Astra Pro` to write the **single strongest 200-word rejection paragraph** a senior Area Chair / OR Referee #2 would write to kill this paper (tautologies, circular assumptions, unproved steps, killer baselines, headline-vs-evidence gaps), plus concrete load-bearing defects.
+- **Triage**: Neon reads `6.3 Astra Pro`'s memo, cross-checks every point against actual manuscript text & raw code/proofs, classifies each as `ANSWERED_IN_TEXT` / `NEEDS_STRENGTHENING` / `TRUE_KILLER_FLAW` / `OVER_CONSERVATIVE_VETO`, and patches cohesively without breaking narrative flow.
 
 ---
 
@@ -95,8 +97,8 @@ Run once on a stable near-final `tier_s` draft (push scoped branch commit first 
 
 | Channel | Best For | Generator | Mandatory Self-Check Before Inserting |
 | :--- | :--- | :--- | :--- |
-| **A. Data Plots & Tables** | Training curves, ablations, scatter/bar/box/heatmaps, LaTeX comparison tables | Standalone Python (`matplotlib`/`seaborn`, 300 dpi vector PDF/PNG) reading directly from raw JSON/CSV/logs | Exact numbers match raw logs; excluded rows never silently enter averages; print-size font legible (≥8–10pt); colorblind/grayscale distinguishable; no clipped labels or legend covering curves. |
-| **B. Architecture / Workflow Diagrams** | System pipelines, multi-layer frameworks, causal/algorithmic topologies | Deterministic **JSON→SVG (`figure-spec`)**, clean **TikZ**, or vector SVG→PDF | Concise labels (no walls of text); minimal clean palette (no loud fills if journal/advisor prefers minimalist style); **do NOT duplicate** what an adjacent pseudocode block already says verbatim. |
+| **A. Data Plots & Tables** | Training curves, ablations, scatter/bar/box/heatmaps, LaTeX comparison tables | Standalone Python (`matplotlib`/`seaborn`, 300 dpi vector PDF/PNG) reading directly from raw JSON/CSV/logs via **relative paths** | **Zero hardcoded local paths or hand-typed result arrays**; exact numbers match raw logs; excluded rows never silently enter averages; print-size font legible (≥8–10pt); colorblind/grayscale distinguishable; no clipped labels or legend covering curves. |
+| **B. Architecture / Workflow Diagrams** | System pipelines, multi-layer frameworks, causal/algorithmic topologies | Deterministic **JSON→SVG (`figure-spec`)**, clean **TikZ**, or vector SVG→PDF | **Figure 1 Concept/Overview Check**: `tier_s`/`tier_a` papers should include at least 1 intuitive overview figure letting a referee grasp the core idea in 10 seconds (unless venue anchors are text-only). Concise labels; minimal clean palette; **do NOT duplicate** adjacent pseudocode verbatim. |
 | **C. Concept / Intuition Figures** | Visual abstracts, intuitive metaphors (e.g., causal wormhole graphs, stalactite pruning, phase transitions, conceptual mechanisms) | **Reuse-First + Dual-Prompt A/B**: first check if a strong sketch/SVG/diagram already exists in repo/chat artifacts to polish; otherwise run Neon's grounded prompt + an alternate clean-metaphor prompt through **`gpt-image-2.6`** (reading `GPT_IMAGE_BASE_URL` / `GPT_IMAGE_API_KEY` / `GPT_IMAGE_MODEL` from `~/.aris/image_api.env` — NEVER commit keys to git!) and/or Antigravity `image-generator` → show side-by-side for user pick | Inspect rendered image for gibberish text, wrong arrows, or misleading visual proportions; overlay crisp vector/LaTeX labels if needed before embedding. |
 
 #### Local `gpt-image-2.6` Invocation Snippet (Reads `~/.aris/image_api.env` Safely)
@@ -128,54 +130,24 @@ print(\"SAVED:\", out)
 
 ---
 
-## 4. Large-Scale Experiment Dispatch Playbook (`scheduler` MCP + CLI & Local Multi-Worker)
+## 4. Paper-Stage Supplementary Experiments & Code Hub Handback
 
-Use this playbook in **Stage 2.5** (supplementary experiments for paper completeness or rebuttal) and whenever experiments run in parallel with drafting.
+Use this compact playbook in **Stage 2.5** (full cluster `scheduler` flags and anti-fragile remote ops live in `research-relay-workflow/references/ops-and-cli-reference.md` §2B–2C):
 
-### A. Compute Topology Routing
-1. **Special Local Multi-Agent / CLI Workloads** (e.g., launching a local pool of Codex CLI workers):
-   - Execute locally in WSL via the unified `~/.local/bin/codex` shim (routed automatically across `~/.codex-accounts/*` with 180s quiet-window stickiness; never touches `~/.codex/`).
-   - Respect WSL RAM headroom (keep ≥25% RAM free so Windows host never OOM-freezes).
-2. **Standard GPU / CPU Server Experiments** (training, multi-seed sweeps, ablations, checkpoint evaluation):
-   - Route through **`scheduler`** across your configured Linux GPU/CPU nodes (plus local GPU fallback). **All monitoring-only Windows nodes — never dispatch compute jobs there.**
+### A. Compute Routing & Zero-Turn Wait
+- **Local Multi-Agent / CLI Workloads**: Run locally in WSL via `~/.local/bin/codex` (`~/.codex-accounts/*`, 180s quiet-window stickiness, ≥25% RAM headroom).
+- **Remote GPU / CPU Cluster Sweeps (`scheduler` MCP + CLI)**:
+  - Run `doctor` (`doctor --fix` if safe queued fixes exist) and inspect `~/.claude/scheduler/HEAL_NEEDS_*.md` before submitting.
+  - Pass WSL **POSIX paths** (`/home/...`), `--ckpt-dir` + `--resume-flag`, `tqdm`/`SCHEDULEURM_PROGRESS`, `--result-dir`, and prefer `--preferred-node` (never target monitoring-only Windows nodes; **AVOID unfiltered `queue_dump()`**).
+  - Use **`submit-jsonl`** for 20+ task sweeps and **`wait-for`** for zero-turn background wakeup:
+    ```bash
+    # Launch ONE background run_command (WaitMsBeforeAsync=5000, NotificationTimeoutSeconds=14400) and END TURN:
+    wsl -- bash -lc 'python3 ~/.claude/skills/scheduler/scheduler.py wait-for \
+      --signature "<Project>/<paper_sweep>/*" --poll 30 --timeout 14400'
+    ```
+  - When `wait-for` exits `0`, verify auto-pulled `--result-dir` logs, regenerate Stage 2 plots/tables, replace `<!-- DATA_NEEDED -->` slots, recompile, and run Track B read-only numeric audit.
 
-### B. Pre-Flight Checklist (Mandatory Before Submitting Jobs)
-```bash
-# 1. Check heal inboxes & pending escalations first
-wsl -- bash -lc '
-  test -s ~/.claude/scheduler/HEAL_NEEDS_CLAUDE.md && cat ~/.claude/scheduler/HEAL_NEEDS_CLAUDE.md
-  test -s ~/.claude/scheduler/HEAL_NEEDS_USER.md && cat ~/.claude/scheduler/HEAL_NEEDS_USER.md
-  true
-'
-# 2. Run queue invariant doctor (or call MCP `scheduler.doctor(fix=False)`)
-wsl -- bash -lc 'python3 "$HOME/.claude/skills/scheduler/scheduler.py" doctor --json'
-# If queued-only safe fixes are reported, apply before submitting:
-wsl -- bash -lc 'python3 "$HOME/.claude/skills/scheduler/scheduler.py" doctor --fix --json'
-```
-
-### C. MCP Tools vs. CLI Subcommands (Antigravity Hybrid Contract)
-- **Available via `scheduler` MCP** (fresh Antigravity chats after registering in `%USERPROFILE%\.gemini\config\mcp_config.json`):
-  `submit_task`, `cpu_plan`, `submit_cpu_batch`, `dispatch`, `status`, `doctor`, `show_task`, `cancel_task`, `cancel_tasks`, `history`, `task_log` (and `queue_dump` — **AVOID calling `queue_dump()` unfiltered** because `queue.json` can grow huge and overflow context!).
-- **Use WSL `scheduler.py` CLI directly** in older chats OR whenever you need MCP-uncovered capabilities:
-  - **Zero-turn completion wakeup**: `wait-for --signature '<glob>' --poll 30 --timeout 14400`
-  - **Large sweep bulk submit (20+ jobs under 1 lock)**: `submit-jsonl <specs.jsonl>`
-  - **Node/campaign reservations & anti-eviction**: `submit ... --reserve-node <node> --reserve-signature-prefix '<prefix>' --reserve-until-file <path> --protect-from-auto-eviction` + `release-node --owner-task <tid>`
-  - **Diagnostics & artifact lookup**: `why <tid>`, `results --signature '<glob>'`, `profile-local ...`, `edit <tid> ...`, `priority <tid> high`, `compact` (when `queue.json` grows huge).
-
-### D. Mandatory Submission Rules & Zero-Turn Wakeup Pattern
-1. **Convert Paths**: Always pass WSL POSIX paths (`/home/<user>/...`), NEVER Windows UNC paths (`\\wsl.localhost\...`).
-2. **Checkpoint & Progress**: Real training runs MUST save full-state checkpoints (`--ckpt-dir` + `--resume-flag`, never bypass with `--allow-no-resume`) and emit `tqdm` or `SCHEDULEURM_PROGRESS` JSON lines; pass `--test-log` / `--test-peak-*` when locally preflighted.
-3. **Auto Result Pullback**: Always set `--result-dir` (and optional `--local-result-dir`) on remote jobs so `scheduler.service` automatically rsyncs final logs/metrics back to local on `status=done`.
-4. **Soft Pin Default**: Use `--preferred-node` unless a true node-local dependency requires `--require-node`. Never `--force cancel` a running resumable task without explicit user confirmation.
-5. **Submit → Dispatch → Zero-Turn `wait-for`**:
-   ```bash
-   # Launch ONE background run_command (WaitMsBeforeAsync=5000, NotificationTimeoutSeconds=14400) and END TURN:
-   wsl -- bash -lc 'python3 ~/.claude/skills/scheduler/scheduler.py wait-for \
-     --signature "<Project>/<paper_sweep>/*" --poll 30 --timeout 14400'
-   ```
-   When `wait-for` exits `0`, ingest auto-pulled `--result-dir` logs, regenerate Stage 2 plots/tables, replace `<!-- DATA_NEEDED -->` slots, recompile, and run Track B read-only numeric verification!
-
-### E. Paper Loop ⇄ Code Hub Handback Commands (When Results Require Algorithm Redesign)
+### B. Paper Loop ⇄ Code Hub Handback Commands (When Results Require Algorithm Redesign)
 Because `loop_controller.py` stores `workflow/loop_state_code.json` and `workflow/loop_state_paper.json` **independently**, escalating an unsatisfactory supplementary experiment back to `research-relay-workflow` loses zero paper progress:
 ```bash
 # 1. Pause Paper Loop cleanly (preserves all drafted sections, anchors, and open slots)

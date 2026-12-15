@@ -5876,6 +5876,21 @@ def test_production_skill_size_caps_drift_alert_trace_file_and_sync_tool(tmp_pat
     assert res_bad_trace["allowed"] is False
     assert any("plan_fidelity_trace_modified" in r for r in res_bad_trace["reasons"])
 
+    # 5. Upgraded paper-writing-relay production invariants (compact single-read + new gates)
+    paper_md = (REPO_ROOT / "skills" / "paper-writing-relay" / "SKILL.md").read_text(encoding="utf-8")
+    assert len(paper_md.encode("utf-8")) < 28000
+    assert "check-plan-fidelity" in paper_md
+    assert "paper_full_textonly.txt" in paper_md
+    assert "Pre-Submission Release Checklist" in paper_md
+    assert "Figure 1" in paper_md
+    audit_md = (REPO_ROOT / "skills" / "paper-writing-relay" / "references" / "audit-and-figure-protocols.md").read_text(encoding="utf-8")
+    assert "token_limit_likely" in audit_md
+    assert "gemini_stream_stalled" in audit_md
+    assert "20–25 pages" in audit_md
+    craft_md = (REPO_ROOT / "skills" / "paper-writing-relay" / "references" / "writing-craft-and-de-ai.md").read_text(encoding="utf-8")
+    assert "Human WHY vs. AI HOW" in craft_md
+
+
 
 
 
