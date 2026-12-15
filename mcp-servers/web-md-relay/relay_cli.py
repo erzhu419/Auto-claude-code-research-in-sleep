@@ -299,6 +299,18 @@ def cmd_cooldown(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_map_profile(args: argparse.Namespace) -> int:
+    payload = {
+        "client_id": args.target,
+        "account_alias": args.account_alias,
+        "email": args.email,
+        "clear": args.clear,
+    }
+    payload = {k: v for k, v in payload.items() if v is not None and v is not False}
+    _print(client_lib.api_request("POST", "/api/profile-account", payload=payload, timeout=15.0))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="relay_cli.py", description="Web Markdown Relay CLI")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -439,6 +451,13 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--reason", default="manual_cooldown", help="Reason recorded in local profile_cooldowns.json")
     sp.add_argument("--clear", action="store_true", help="Clear existing cooldown for this client_id (and optional --site)")
     sp.set_defaults(func=cmd_cooldown)
+
+    sp = sub.add_parser("map-profile", help="Map a Chrome profile client_id (or bound tab alias) to a Codex/ChatGPT account alias for tui-top manual routing")
+    sp.add_argument("target", help="Chrome profile client_id from 'status' OR an existing bound tab alias")
+    sp.add_argument("account_alias", nargs="?", help="Account alias from ~/.codex-accounts (e.g. matches tui-top manual_override.json)")
+    sp.add_argument("--email", help="Optional account email for fallback matching")
+    sp.add_argument("--clear", action="store_true", help="Remove the account mapping for this Chrome profile")
+    sp.set_defaults(func=cmd_map_profile)
 
     args = p.parse_args(argv)
     try:

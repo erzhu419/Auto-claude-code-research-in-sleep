@@ -5973,6 +5973,224 @@ def test_production_skill_size_caps_drift_alert_trace_file_and_sync_tool(tmp_pat
     assert "Human WHY vs. AI HOW" in craft_md
 
 
+def test_chatgpt_web_follows_tui_top_manual_override_and_profile_mapping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify ChatGPT Web new threads, fresh sends, standard rollovers, and fallbacks honor tui-top manual_override.json."""
+    state_dir = tmp_path / "relay_state"
+    mo_file = tmp_path / "codex_accounts" / "_router_state" / "manual_override.json"
+    mo_file.parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(daemon, "STATE_DIR", state_dir)
+    monkeypatch.setattr(daemon, "JOBS_DIR", state_dir / "jobs")
+    monkeypatch.setattr(daemon, "BINDINGS_FILE", state_dir / "bindings.json")
+    monkeypatch.setattr(daemon, "PROFILE_COOLDOWNS_FILE", state_dir / "profile_cooldowns.json")
+    monkeypatch.setattr(daemon, "PROFILE_ACCOUNTS_FILE", None)
+    monkeypatch.setattr(daemon, "CODEX_MANUAL_OVERRIDE_FILE", mo_file)
+    daemon.ensure_state_dir()
+
+    class _DummyWS:
+        closed = False
+
+        async def send_json(self, _obj: dict[str, Any]) -> None:
+            return None
+
+    hub = daemon.RelayHub(token="tok-manual-routing")
+    now = time.time()
+    # prof-a: older default Pro profile with 5 ChatGPT tabs, newer last_seen, and known 6.3 Astra Pro
+    prof_a = daemon.ExtClient(
+        client_id="prof-a",
+        ws=_DummyWS(),  # type: ignore[arg-type]
+        info={"version": "1.3.23", "astra_pro_guard": True, "client_id": "prof-a"},
+        connected_at=now - 100,
+        last_seen=now,
+        tabs=[
+            {"tab_id": 101, "site": "chatgpt", "url": "https://chatgpt.com/c/existing-conv-a", "title": "Conv A"},
+            {"tab_id": 102, "site": "chatgpt", "url": "https://chatgpt.com/g/g-p-secret/c/proj-conv-a", "title": "Proj A"},
+            {"tab_id": 103, "site": "chatgpt", "url": "https://chatgpt.com/", "title": "Home A"},
+        ],
+    )
+    # prof-b: newly upgraded second Pro profile with only 1 tab and no known_models yet (affinity=1)
+    prof_b = daemon.ExtClient(
+        client_id="prof-b",
+        ws=_DummyWS(),  # type: ignore[arg-type]
+        info={"version": "1.3.23", "astra_pro_guard": True, "client_id": "prof-b"},
+        connected_at=now - 200,
+        last_seen=now - 50,
+        tabs=[
+            {"tab_id": 201, "site": "chatgpt", "url": "https://chatgpt.com/c/test-b", "title": "Test B"},
+        ],
+    )
+    # prof-gem: Gemini profile (must stay unaffected by ChatGPT manual_override)
+    prof_gem = daemon.ExtClient(
+        client_id="prof-gem",
+        ws=_DummyWS(),  # type: ignore[arg-type]
+        info={"version": "1.3.23", "astra_pro_guard": True, "client_id": "prof-gem"},
+        connected_at=now - 150,
+        last_seen=now - 10,
+        tabs=[
+            {"tab_id": 301, "site": "gemini", "url": "https://gemini.google.com/app/g1", "title": "Gem 1"},
+            {"tab_id": 302, "site": "chatgpt", "url": "https://chatgpt.com/", "title": "No-Pro ChatGPT"},
+        ],
+    )
+    hub.ext_clients = {"prof-a": prof_a, "prof-b": prof_b, "prof-gem": prof_gem}
+    hub._rebuild_tabs()
+    hub._record_profile_model("prof-a", "chatgpt", actual_model="6.3 Astra Pro", requested_model="6.3 Astra Pro", model_matches=True)
+    hub._upsert_binding(
+        "conv-a-alias",
+        site="chatgpt",
+        tab_id=101,
+        thread_url="https://chatgpt.com/c/existing-conv-a",
+        title="Conv A",
+        model_label="6.3 Astra Pro",
+        client_id="prof-a",
+    )
+    hub._upsert_binding(
+        "proj-a-alias",
+        site="chatgpt",
+        tab_id=102,
+        thread_url="https://chatgpt.com/g/g-p-secret/c/proj-conv-a",
+        title="Proj A",
+        model_label="6.3 Astra Pro",
+        client_id="prof-a",
+    )
+    hub._upsert_binding(
+        "acct-b-test",
+        site="chatgpt",
+        tab_id=201,
+        thread_url="https://chatgpt.com/c/test-b",
+        title="Test B",
+        client_id="prof-b",
+    )
+
+    # 1. Map profiles using both direct client_id and bound tab alias; verify persistence & 1:1 uniqueness
+    res_a = hub.set_profile_account("prof-a", "acct-a", email="a@example.com")
+    assert res_a["client_id"] == "prof-a"
+    res_b = hub.set_profile_account("acct-b-test", "acct-b", email="b@example.com")
+    assert res_b["client_id"] == "prof-b"
+    assert (state_dir / "profile_accounts.json").is_file()
+
+    # Reload into a fresh hub to prove persistence
+    hub_reloaded = daemon.RelayHub(token="tok-manual-routing")
+    assert hub_reloaded.profile_accounts["prof-a"]["alias"] == "acct-a"
+    assert hub_reloaded.profile_accounts["prof-b"]["alias"] == "acct-b"
+
+    # Without manual_override.json (AUTO mode), prof-a wins because it has known 6.3 Astra Pro + more tabs
+    assert hub._pick_client(site="chatgpt", preferred_model="6.3 Astra Pro").client_id == "prof-a"
+    assert hub.find_alternate_profiles("chatgpt", preferred_model="6.3 Astra Pro")[0] == "prof-a"
+
+    # 2. Write active tui-top manual_override.json pinning acct-b (mode=priority)
+    mo_file.write_text(
+        json.dumps({
+            "pin_id": "pin-1",
+            "alias": "acct-b",
+            "email": "b@example.com",
+            "mode": "priority",
+            "transition": "next-gap",
+            "set_at": now,
+            "expires_at": None,
+            "note": "Switched from tui-top",
+        }),
+        encoding="utf-8",
+    )
+
+    # Status snapshot must surface manual_override + per-profile account labels
+    snap = hub.status_snapshot()
+    assert snap["manual_override"]["alias"] == "acct-b"
+    assert snap["manual_override"]["matched_client_id"] == "prof-b"
+    assert snap["manual_override"]["active_for_chatgpt_web"] is True
+    by_cid = {p["client_id"]: p for p in snap["connected_profiles"]}
+    assert by_cid["prof-b"]["account_alias"] == "acct-b"
+    assert by_cid["prof-b"]["manual_override_active"] is True
+    assert by_cid["prof-a"]["account_alias"] == "acct-a"
+    assert by_cid["prof-a"]["manual_override_active"] is False
+
+    # Fresh ChatGPT routing + alternate profile ranking MUST prefer prof-b over prof-a
+    assert hub._pick_client(site="chatgpt", preferred_model="6.3 Astra Pro").client_id == "prof-b"
+    assert hub.find_alternate_profiles("chatgpt", preferred_model="6.3 Astra Pro")[0] == "prof-b"
+
+    # Existing bound specific /c/... thread on prof-a MUST stay on prof-a (never cross-account 404!)
+    existing_target = hub.resolve_target({"alias": "conv-a-alias"})
+    assert hub._pick_client(target=existing_target, site="chatgpt", preferred_model="6.3 Astra Pro").client_id == "prof-a"
+
+    # Gemini routing MUST remain completely unaffected by ChatGPT manual_override
+    assert hub._pick_client(site="gemini").client_id == "prof-gem"
+    assert hub.get_active_manual_override("gemini") is None
+
+    # 3. Priority mode spills over cleanly when prof-b is in cooldown OR proven missing 6.3 Astra Pro
+    hub.mark_profile_cooldown("prof-b", "chatgpt", reason="test_cd", duration_sec=600)
+    assert hub._pick_client(site="chatgpt", preferred_model="6.3 Astra Pro").client_id == "prof-a"
+    hub.clear_profile_cooldown("prof-b", "chatgpt")
+    assert hub._pick_client(site="chatgpt", preferred_model="6.3 Astra Pro").client_id == "prof-b"
+
+    hub._record_profile_model("prof-b", "chatgpt", actual_model="6.2 Extra High", requested_model="6.3 Astra Pro", model_matches=False)
+    assert hub._pick_client(site="chatgpt", preferred_model="6.3 Astra Pro").client_id == "prof-a"
+
+    # Re-mapping prof-b clears cached missing-model bit so newly upgraded account gets picked again
+    hub.set_profile_account("prof-b", "acct-b", email="b@example.com")
+    assert hub._pick_client(site="chatgpt", preferred_model="6.3 Astra Pro").client_id == "prof-b"
+
+    # 4. Strict mode keeps prof-b pinned even under cooldown, and refuses silent alternate switch on create_and_bind_thread
+    mo_file.write_text(
+        json.dumps({"alias": "acct-b", "email": "b@example.com", "mode": "strict", "expires_at": None}),
+        encoding="utf-8",
+    )
+    hub.mark_profile_cooldown("prof-b", "chatgpt", reason="strict_test", duration_sec=600)
+    assert hub._pick_client(site="chatgpt", preferred_model="6.3 Astra Pro").client_id == "prof-b"
+    hub.clear_profile_cooldown("prof-b", "chatgpt")
+
+    # 5. Rollover behavior under priority manual_override:
+    #    - Standard /c/... thread shifts cleanly onto manual_override prof-b
+    #    - Private /g/g-p-.../c/... ChatGPT Project stays on owning prof-a (unless switch_profile=True)
+    mo_file.write_text(
+        json.dumps({"alias": "acct-b", "email": "b@example.com", "mode": "priority", "expires_at": None}),
+        encoding="utf-8",
+    )
+    rpc_calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    async def _fake_rpc(action: str, params: dict[str, Any], *, timeout: float = 30.0, client: Any = None) -> dict[str, Any]:
+        cid = client.client_id if client else "?"
+        rpc_calls.append((action, cid, dict(params)))
+        return {
+            "ok": True,
+            "site": params.get("site") or "chatgpt",
+            "tab_id": 900 + len(rpc_calls),
+            "url": params.get("url") or "https://chatgpt.com/",
+            "title": "New Chat",
+            "model_label": "6.3 Astra Pro",
+            "model_matches": True,
+        }
+
+    monkeypatch.setattr(hub, "rpc_extension", _fake_rpc)
+
+    async def _run_rollovers() -> None:
+        r_std = await hub.rollover_alias("conv-a-alias", expected_model="6.3 Astra Pro")
+        assert r_std["ok"] is True and r_std["client_id"] == "prof-b"
+        assert rpc_calls[-1][1] == "prof-b" and rpc_calls[-1][2]["url"] == "https://chatgpt.com/"
+
+        r_proj = await hub.rollover_alias("proj-a-alias", expected_model="6.3 Astra Pro")
+        assert r_proj["ok"] is True and r_proj["client_id"] == "prof-a"
+        assert rpc_calls[-1][1] == "prof-a" and rpc_calls[-1][2]["url"] == "https://chatgpt.com/g/g-p-secret/project"
+
+        # New thread also lands on prof-b
+        r_new = await hub.create_and_bind_thread(site="chatgpt", alias="brand-new-gpt")
+        assert r_new["ok"] is True and r_new["client_id"] == "prof-b"
+
+    asyncio.run(_run_rollovers())
+
+    # 6. Expired manual_override is ignored -> falls back to prof-a (with prof-a having more tabs + newer last_seen)
+    mo_file.write_text(
+        json.dumps({"alias": "acct-b", "email": "b@example.com", "mode": "priority", "expires_at": now - 60}),
+        encoding="utf-8",
+    )
+    assert hub.get_active_manual_override("chatgpt") is None
+    assert hub._pick_client(site="chatgpt", preferred_model="6.3 Astra Pro").client_id == "prof-a"
+
+    # 7. Clear profile mapping removes entry cleanly
+    clr = hub.set_profile_account("prof-b", clear=True)
+    assert clr["cleared"] is True and "prof-b" not in hub.profile_accounts
+
+
+
 
 
 

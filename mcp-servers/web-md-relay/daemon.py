@@ -52,6 +52,8 @@ TOKEN_FILE = STATE_DIR / "token"
 PID_FILE = STATE_DIR / "daemon.pid"
 BINDINGS_FILE = STATE_DIR / "bindings.json"
 PROFILE_COOLDOWNS_FILE = STATE_DIR / "profile_cooldowns.json"
+PROFILE_ACCOUNTS_FILE: Path | None = None
+CODEX_MANUAL_OVERRIDE_FILE: Path | None = None
 DEFAULT_PROFILE_COOLDOWN_SEC = 3 * 3600.0
 GEMINI_REFUSAL_COOLDOWN_SEC = float(
     os.environ.get("WEB_MD_RELAY_GEMINI_REFUSAL_COOLDOWN_SEC", str(24 * 3600.0))
@@ -70,6 +72,59 @@ ALLOWED_WS_ORIGINS_PREFIX = ("chrome-extension://", "extension://")
 
 
 # ─── Path & token helpers ────────────────────────────────────────────────────
+
+def _profile_accounts_file() -> Path:
+    return PROFILE_ACCOUNTS_FILE if PROFILE_ACCOUNTS_FILE is not None else (STATE_DIR / "profile_accounts.json")
+
+
+def _codex_manual_override_file() -> Path:
+    if CODEX_MANUAL_OVERRIDE_FILE is not None:
+        return CODEX_MANUAL_OVERRIDE_FILE
+    env_override = os.environ.get("WEB_MD_RELAY_MANUAL_OVERRIDE_FILE", "").strip()
+    if env_override:
+        return Path(env_override).expanduser()
+    accounts_root = Path(
+        os.environ.get("CODEX_ACCOUNTS_ROOT", str(Path.home() / ".codex-accounts"))
+    ).expanduser()
+    return accounts_root / "_router_state" / "manual_override.json"
+
+
+def read_codex_manual_override(now: float | None = None) -> dict[str, Any] | None:
+    """Read-only view of tui-top / codex_account_router manual_override.json (ignores expired pins)."""
+    path = _codex_manual_override_file()
+    if not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    alias = str(raw.get("alias") or "").strip()
+    if not alias:
+        return None
+    cur_now = time.time() if now is None else float(now)
+    exp_at = raw.get("expires_at")
+    if exp_at is not None:
+        try:
+            if cur_now >= float(exp_at):
+                return None
+        except (TypeError, ValueError):
+            pass
+    mode = str(raw.get("mode") or "priority").strip().lower()
+    trans = str(raw.get("transition") or "next-gap").strip().lower()
+    return {
+        "pin_id": raw.get("pin_id"),
+        "alias": alias,
+        "email": str(raw.get("email") or "").strip() or None,
+        "mode": mode if mode in ("priority", "strict") else "priority",
+        "transition": trans if trans in ("next-gap", "quiet-window") else "next-gap",
+        "until_redeem": bool(raw.get("until_redeem", False)),
+        "set_at": raw.get("set_at"),
+        "expires_at": exp_at,
+        "note": str(raw.get("note") or "").strip(),
+    }
+
 
 def ensure_state_dir() -> None:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -1143,6 +1198,7 @@ class RelayHub:
         self.tabs: list[dict[str, Any]] = []
         self.bindings: dict[str, dict[str, Any]] = self._load_bindings()
         self.profile_cooldowns: dict[str, dict[str, Any]] = self._load_profile_cooldowns()
+        self.profile_accounts: dict[str, dict[str, Any]] = self._load_profile_accounts()
         self.jobs: dict[str, RelayJob] = {}
         self._load_persisted_jobs()
         self._dispatches: dict[str, tuple[RelayJob, asyncio.Event]] = {}
@@ -1262,6 +1318,150 @@ class RelayHub:
             self._save_profile_cooldowns()
         return removed
 
+    def _load_profile_accounts(self) -> dict[str, dict[str, Any]]:
+        path = _profile_accounts_file()
+        if path.is_file():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    out: dict[str, dict[str, Any]] = {}
+                    for cid, rec in data.items():
+                        cid_s = str(cid or "").strip()
+                        if not cid_s or not isinstance(rec, dict):
+                            continue
+                        alias_s = str(rec.get("alias") or "").strip() or None
+                        email_s = str(rec.get("email") or "").strip() or None
+                        if not alias_s and not email_s:
+                            continue
+                        out[cid_s] = {
+                            "alias": alias_s,
+                            "email": email_s,
+                            "updated_at": rec.get("updated_at"),
+                        }
+                    return out
+            except (OSError, ValueError):
+                pass
+        return {}
+
+    def _save_profile_accounts(self) -> None:
+        path = _profile_accounts_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(path, json.dumps(self.profile_accounts, ensure_ascii=False, indent=2) + "\n")
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+    def _resolve_profile_client_id(self, client_id_or_alias: str) -> str:
+        raw = str(client_id_or_alias or "").strip()
+        if not raw:
+            raise ValueError("client_id (or bound tab alias) is required")
+        b = self.bindings.get(raw)
+        if isinstance(b, dict) and str(b.get("client_id") or "").strip():
+            return str(b["client_id"]).strip()
+        return raw
+
+    def set_profile_account(
+        self,
+        client_id_or_alias: str,
+        account_alias: str | None = None,
+        *,
+        email: str | None = None,
+        clear: bool = False,
+    ) -> dict[str, Any]:
+        cid = self._resolve_profile_client_id(client_id_or_alias)
+        if clear:
+            removed = self.profile_accounts.pop(cid, None) is not None
+            if removed:
+                self._save_profile_accounts()
+            return {
+                "ok": True,
+                "cleared": removed,
+                "client_id": cid,
+                "profile_accounts": self.profile_accounts,
+            }
+        alias_s = str(account_alias or "").strip() or None
+        email_s = str(email or "").strip() or None
+        if not alias_s and not email_s:
+            raise ValueError("account_alias or email is required (or pass clear=true)")
+        # Maintain 1:1 mapping per account alias / email across Chrome profiles
+        for other_cid in list(self.profile_accounts.keys()):
+            if other_cid == cid:
+                continue
+            other = self.profile_accounts[other_cid]
+            same_alias = bool(alias_s and other.get("alias") and str(other["alias"]).lower() == alias_s.lower())
+            same_email = bool(email_s and other.get("email") and str(other["email"]).lower() == email_s.lower())
+            if same_alias or same_email:
+                self.profile_accounts.pop(other_cid, None)
+        rec = {
+            "alias": alias_s,
+            "email": email_s,
+            "updated_at": time.time(),
+        }
+        self.profile_accounts[cid] = rec
+        # Re-check ChatGPT Pro model availability on freshly mapped/upgraded profile
+        self._profile_missing_models.pop((cid, "chatgpt"), None)
+        self._save_profile_accounts()
+        return {
+            "ok": True,
+            "client_id": cid,
+            "mapping": rec,
+            "profile_accounts": self.profile_accounts,
+        }
+
+    def match_profile_for_account(
+        self,
+        *,
+        alias: str | None = None,
+        email: str | None = None,
+    ) -> str | None:
+        want_alias = str(alias or "").strip().lower()
+        want_email = str(email or "").strip().lower()
+        if not want_alias and not want_email:
+            return None
+        for cid, rec in self.profile_accounts.items():
+            if not isinstance(rec, dict):
+                continue
+            rec_alias = str(rec.get("alias") or "").strip().lower()
+            rec_email = str(rec.get("email") or "").strip().lower()
+            if want_alias and rec_alias and rec_alias == want_alias:
+                return cid
+            if want_email and rec_email and rec_email == want_email:
+                return cid
+        return None
+
+    def get_active_manual_override(self, site: str = "chatgpt") -> dict[str, Any] | None:
+        """Return active tui-top manual override resolved to a Chrome profile for ChatGPT Web."""
+        if (site or "").strip().lower() != "chatgpt":
+            return None
+        mo = read_codex_manual_override()
+        if not mo:
+            return None
+        matched_cid = self.match_profile_for_account(alias=mo.get("alias"), email=mo.get("email"))
+        client = self.ext_clients.get(matched_cid) if matched_cid else None
+        matched_online = bool(client is not None and not client.ws.closed)
+        matched_has_chatgpt = bool(
+            matched_online and client is not None and any(t.get("site") == "chatgpt" for t in client.tabs)
+        )
+        matched_cooled = bool(
+            matched_cid and self.get_profile_cooldown(matched_cid, "chatgpt") is not None
+        )
+        mode = str(mo.get("mode") or "priority").lower()
+        active_for_web = bool(
+            matched_cid
+            and matched_online
+            and matched_has_chatgpt
+            and (mode == "strict" or not matched_cooled)
+        )
+        return {
+            **mo,
+            "matched_client_id": matched_cid,
+            "matched_online": matched_online,
+            "matched_has_chatgpt_tab": matched_has_chatgpt,
+            "matched_cooled": matched_cooled,
+            "active_for_chatgpt_web": active_for_web,
+        }
+
     @staticmethod
     def _norm_model_key(label: str | None) -> str:
         s = str(label or "").strip().lower()
@@ -1336,7 +1536,10 @@ class RelayHub:
         if eff_pref is None:
             eff_pref, _ = default_model_and_effort_for_site(site)
         excl = set(exclude_client_ids or [])
-        cands: list[tuple[int, int, int, float, str]] = []
+        mo = self.get_active_manual_override(site) if site.lower() == "chatgpt" else None
+        manual_cid = mo.get("matched_client_id") if mo else None
+        manual_mode = str(mo.get("mode") or "priority").lower() if mo else "priority"
+        cands: list[tuple[Any, ...]] = []
         for c in self._active_clients():
             if c.client_id in excl:
                 continue
@@ -1346,10 +1549,16 @@ class RelayHub:
             cooled = self.get_profile_cooldown(c.client_id, site) is not None
             if only_healthy and cooled:
                 continue
+            non_cooled = 0 if cooled else 1
             aff = self._profile_model_affinity(c.client_id, site, eff_pref)
-            cands.append((0 if cooled else 1, aff, len(site_tabs), c.last_seen, c.client_id))
+            model_not_missing = 1 if aff > 0 else 0
+            manual_match = 1 if (manual_cid and c.client_id == manual_cid) else 0
+            if manual_cid and manual_mode == "strict":
+                cands.append((manual_match, non_cooled, aff, len(site_tabs), c.last_seen, c.client_id))
+            else:
+                cands.append((non_cooled, model_not_missing, manual_match, aff, len(site_tabs), c.last_seen, c.client_id))
         cands.sort(reverse=True)
-        return [cid for _, _, _, _, cid in cands]
+        return [row[-1] for row in cands]
 
     @property
     def ext_ws(self) -> WebSocketConnection | None:
@@ -1444,7 +1653,7 @@ class RelayHub:
                 if any(t.get("tab_id") == want_tab_id for t in c.tabs):
                     return c
 
-        # 4. Site affinity (prefer healthy non-cooled profiles AND least in-flight jobs for load-balanced concurrency!)
+        # 4. Site affinity (honors tui-top manual_override on ChatGPT Web, prefers healthy non-cooled profiles & least in-flight jobs)
         if want_site:
             in_flight_by_client: dict[str, int] = {}
             for j in self.jobs.values():
@@ -1453,14 +1662,22 @@ class RelayHub:
                     if cid:
                         in_flight_by_client[cid] = in_flight_by_client.get(cid, 0) + 1
 
-            def _site_score(c: ExtClient) -> tuple[int, int, int, int, int, int, float]:
+            mo = self.get_active_manual_override(want_site) if str(want_site).lower() == "chatgpt" else None
+            manual_cid = mo.get("matched_client_id") if mo else None
+            manual_mode = str(mo.get("mode") or "priority").lower() if mo else "priority"
+
+            def _site_score(c: ExtClient) -> tuple[Any, ...]:
                 site_tabs = [t for t in c.tabs if t.get("site") == want_site]
                 has_site = 1 if site_tabs else 0
                 non_cooled = 1 if (not prefer_non_cooled or self.get_profile_cooldown(c.client_id, want_site) is None) else 0
                 model_aff = self._profile_model_affinity(c.client_id, want_site, preferred_model)
+                model_not_missing = 1 if model_aff > 0 else 0
+                manual_match = 1 if (manual_cid and c.client_id == manual_cid) else 0
                 busy = in_flight_by_client.get(c.client_id, 0)
                 specific = sum(1 for t in site_tabs if is_specific_conversation_url(t.get("url")))
-                return (has_site, non_cooled, model_aff, -busy, specific, len(site_tabs), c.last_seen)
+                if manual_cid and manual_mode == "strict":
+                    return (has_site, manual_match, non_cooled, model_aff, -busy, specific, len(site_tabs), c.last_seen)
+                return (has_site, non_cooled, model_not_missing, manual_match, model_aff, -busy, specific, len(site_tabs), c.last_seen)
 
             ranked = sorted(pool, key=_site_score, reverse=True)
             if _site_score(ranked[0])[0] > 0:
@@ -1949,9 +2166,15 @@ class RelayHub:
 
         # When client_id is not explicitly pinned and the first chosen Chrome profile does not have
         # the requested top-tier model (e.g. one ChatGPT account lacks '6.3 Astra Pro' while another has it),
-        # automatically probe alternate healthy profiles for the same site and clean up unused blank tabs.
+        # automatically probe alternate healthy profiles for the same site and clean up unused blank tabs
+        # (respecting strict tui-top manual override so strict mode never silently switches accounts).
+        mo = self.get_active_manual_override(site) if site == "chatgpt" else None
+        strict_manual_pinned = bool(
+            mo and str(mo.get("mode") or "").lower() == "strict" and mo.get("matched_client_id") == client.client_id
+        )
         if (
             not client_id
+            and not strict_manual_pinned
             and req_model
             and not waiting_human
             and not model_matches
@@ -2101,13 +2324,30 @@ class RelayHub:
             if exp_model == CHATGPT_WEB_MODEL:
                 eff, force_bind = "max", False
 
-        if switch_profile or client_id or excl:
+        # When rolling over a standard ChatGPT conversation (not a private /g/g-p-.../project URL)
+        # without an explicit client_id/open_url, follow an active tui-top manual override seamlessly
+        # (next-gap transition) so fresh rollover threads land on the operator-selected account.
+        mo = self.get_active_manual_override("chatgpt") if target_site == "chatgpt" else None
+        follow_manual_on_rollover = bool(
+            target_site == "chatgpt"
+            and not switch_profile
+            and not client_id
+            and not excl
+            and not open_url
+            and target_url == "https://chatgpt.com/"
+            and mo
+            and mo.get("active_for_chatgpt_web")
+            and mo.get("matched_client_id")
+            and mo.get("matched_client_id") != old_cid
+        )
+
+        if switch_profile or client_id or excl or follow_manual_on_rollover:
             client = self._pick_client(
                 site=target_site,
                 client_id=client_id,
                 exclude_client_ids=excl,
                 prefer_non_cooled=True,
-                require_site_tab=bool(switch_profile or excl),
+                require_site_tab=bool(switch_profile or excl or follow_manual_on_rollover),
                 preferred_model=exp_model,
             )
         else:
@@ -2148,8 +2388,12 @@ class RelayHub:
         # If rollover requested a top-tier model (e.g. '6.3 Astra Pro') absent on the old profile,
         # automatically probe alternate healthy profiles on clean site home URL (never leaking private
         # ChatGPT /g/g-p-... Project URLs across accounts) and close unused blank tabs.
+        strict_manual_pinned = bool(
+            mo and str(mo.get("mode") or "").lower() == "strict" and mo.get("matched_client_id") == client.client_id
+        )
         if (
             not client_id
+            and not strict_manual_pinned
             and exp_model
             and not waiting_human
             and not model_matches
@@ -3898,7 +4142,14 @@ class RelayHub:
                 if job.state == "cancelled":
                     return
                 try:
-                    chosen_client = self._pick_client(target=job.target, site=job.site)
+                    pref_model = job.expected_model or (
+                        CHATGPT_WEB_MODEL if (job.site or "").lower() == "chatgpt" else None
+                    )
+                    chosen_client = self._pick_client(
+                        target=job.target,
+                        site=job.site,
+                        preferred_model=pref_model,
+                    )
                 except RuntimeError:
                     job.state = "error"
                     job.error = "Chrome extension disconnected before job dispatch"
@@ -4308,6 +4559,12 @@ class RelayHub:
                     rec["last_state"] = j.state
 
         recent = sorted(self.jobs.values(), key=lambda j: j.created_at, reverse=True)[:10]
+        manual_override = self.get_active_manual_override("chatgpt")
+        active_mo_cid = (
+            manual_override.get("matched_client_id")
+            if (manual_override and manual_override.get("active_for_chatgpt_web"))
+            else None
+        )
         return {
             "ok": True,
             "host": HOST,
@@ -4316,9 +4573,14 @@ class RelayHub:
             "uptime_sec": round(time.time() - self.started_at, 1),
             "extension_connected": connected,
             "connected_profiles_count": len(active_clients),
+            "manual_override": manual_override,
+            "profile_accounts": self.profile_accounts,
             "connected_profiles": [
                 {
                     "client_id": c.client_id,
+                    "account_alias": (self.profile_accounts.get(c.client_id) or {}).get("alias"),
+                    "account_email": (self.profile_accounts.get(c.client_id) or {}).get("email"),
+                    "manual_override_active": bool(active_mo_cid and c.client_id == active_mo_cid),
                     "astra_pro_guard": c.info.get("astra_pro_guard") is True,
                     "version": c.info.get("version"),
                     "tabs_count": len(c.tabs),
@@ -4747,6 +5009,21 @@ class RelayServer:
                     }
                 )
                 res = await self.hub.rpc_extension("dom_probe", target, timeout=15.0)
+                if isinstance(res, dict) and res.get("ok"):
+                    probe_cid = res.get("client_id") or target.get("client_id")
+                    probe_site = res.get("site") or target.get("site")
+                    probe_model = (
+                        res.get("model_label")
+                        or (res.get("probe") or {}).get("model_label")
+                        if isinstance(res.get("probe"), dict)
+                        else res.get("model_label")
+                    )
+                    if probe_cid and probe_site and probe_model:
+                        self.hub._record_profile_model(
+                            str(probe_cid),
+                            str(probe_site),
+                            actual_model=str(probe_model),
+                        )
                 await write_http_response(writer, 200, "OK", res)
             except Exception as exc:
                 await write_http_response(writer, 400, "Bad Request", {"error": str(exc)})
@@ -4788,6 +5065,23 @@ class RelayServer:
                 await write_http_response(writer, 200, "OK", job.to_public())
             except KeyError as exc:
                 await write_http_response(writer, 404, "Not Found", {"error": str(exc)})
+            return
+
+        if method == "POST" and path == "/api/profile-account":
+            cid_or_alias = str(body.get("client_id") or body.get("target") or "").strip()
+            if not cid_or_alias:
+                await write_http_response(writer, 400, "Bad Request", {"error": "client_id (or bound tab alias) is required"})
+                return
+            try:
+                res = self.hub.set_profile_account(
+                    cid_or_alias,
+                    account_alias=body.get("account_alias") if "account_alias" in body else body.get("alias"),
+                    email=body.get("email"),
+                    clear=bool(body.get("clear", False)),
+                )
+                await write_http_response(writer, 200, "OK", res)
+            except ValueError as exc:
+                await write_http_response(writer, 400, "Bad Request", {"error": str(exc)})
             return
 
         if method == "POST" and path == "/api/cooldown":
