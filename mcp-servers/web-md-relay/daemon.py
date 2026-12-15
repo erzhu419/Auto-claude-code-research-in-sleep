@@ -54,6 +54,7 @@ BINDINGS_FILE = STATE_DIR / "bindings.json"
 PROFILE_COOLDOWNS_FILE = STATE_DIR / "profile_cooldowns.json"
 PROFILE_ACCOUNTS_FILE: Path | None = None
 CODEX_MANUAL_OVERRIDE_FILE: Path | None = None
+CODEX_QUOTA_CACHE_FILE: Path | None = None
 DEFAULT_PROFILE_COOLDOWN_SEC = 3 * 3600.0
 GEMINI_REFUSAL_COOLDOWN_SEC = float(
     os.environ.get("WEB_MD_RELAY_GEMINI_REFUSAL_COOLDOWN_SEC", str(24 * 3600.0))
@@ -87,6 +88,82 @@ def _codex_manual_override_file() -> Path:
         os.environ.get("CODEX_ACCOUNTS_ROOT", str(Path.home() / ".codex-accounts"))
     ).expanduser()
     return accounts_root / "_router_state" / "manual_override.json"
+
+
+def _codex_quota_cache_file() -> Path:
+    if CODEX_QUOTA_CACHE_FILE is not None:
+        return CODEX_QUOTA_CACHE_FILE
+    env_cache = os.environ.get("WEB_MD_RELAY_QUOTA_CACHE_FILE", "").strip()
+    if env_cache:
+        return Path(env_cache).expanduser()
+    accounts_root = Path(
+        os.environ.get("CODEX_ACCOUNTS_ROOT", str(Path.home() / ".codex-accounts"))
+    ).expanduser()
+    return accounts_root / "_router_state" / "quota_cache.json"
+
+
+def _extract_remaining_quota_pct(entry: dict[str, Any]) -> tuple[float | None, float | None]:
+    """Return (remaining_pct, used_pct) from a codex_account_router quota_cache entry."""
+    if not isinstance(entry, dict) or entry.get("error"):
+        return None, None
+    raw_p = entry.get("primary_used_pct")
+    if raw_p is None or isinstance(raw_p, bool):
+        return None, None
+    try:
+        used_p = max(0.0, min(100.0, float(raw_p)))
+    except (TypeError, ValueError):
+        return None, None
+    if not (used_p == used_p and abs(used_p) != float("inf")):
+        return None, None
+    rem_p = max(0.0, 100.0 - used_p)
+    used_eff = used_p
+    rem_eff = rem_p
+    raw_s = entry.get("secondary_used_pct")
+    if raw_s is not None and not isinstance(raw_s, bool):
+        try:
+            used_s = max(0.0, min(100.0, float(raw_s)))
+            if used_s == used_s and abs(used_s) != float("inf"):
+                rem_eff = min(rem_eff, max(0.0, 100.0 - used_s))
+                used_eff = max(used_eff, used_s)
+        except (TypeError, ValueError):
+            pass
+    if entry.get("ordinary_usage_allowed") is False:
+        rem_eff = 0.0
+    return round(rem_eff, 2), round(used_eff, 2)
+
+
+def read_codex_quota_cache() -> dict[str, dict[str, Any]]:
+    """Read-only snapshot of codex_account_router quota_cache.json keyed by lowercase alias & email."""
+    path = _codex_quota_cache_file()
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    entries = raw.get("entries") if isinstance(raw, dict) else None
+    if not isinstance(entries, dict):
+        return {}
+    by_key: dict[str, dict[str, Any]] = {}
+    for key_alias, entry in entries.items():
+        if not isinstance(entry, dict):
+            continue
+        rem_pct, used_pct = _extract_remaining_quota_pct(entry)
+        if rem_pct is None:
+            continue
+        rec = {
+            "alias": str(entry.get("alias") or key_alias or "").strip() or None,
+            "email": str(entry.get("email") or "").strip() or None,
+            "remaining_pct": rem_pct,
+            "used_pct": used_pct,
+            "ordinary_usage_allowed": entry.get("ordinary_usage_allowed"),
+            "fetched_at": entry.get("fetched_at"),
+        }
+        if rec["alias"]:
+            by_key[f"alias:{rec['alias'].lower()}"] = rec
+        if rec["email"]:
+            by_key[f"email:{rec['email'].lower()}"] = rec
+    return by_key
 
 
 def read_codex_manual_override(now: float | None = None) -> dict[str, Any] | None:
@@ -1336,6 +1413,7 @@ class RelayHub:
                         out[cid_s] = {
                             "alias": alias_s,
                             "email": email_s,
+                            "chatgpt_web_enabled": bool(rec.get("chatgpt_web_enabled", True)),
                             "updated_at": rec.get("updated_at"),
                         }
                     return out
@@ -1367,6 +1445,7 @@ class RelayHub:
         account_alias: str | None = None,
         *,
         email: str | None = None,
+        chatgpt_web_enabled: bool = True,
         clear: bool = False,
     ) -> dict[str, Any]:
         cid = self._resolve_profile_client_id(client_id_or_alias)
@@ -1396,6 +1475,7 @@ class RelayHub:
         rec = {
             "alias": alias_s,
             "email": email_s,
+            "chatgpt_web_enabled": bool(chatgpt_web_enabled),
             "updated_at": time.time(),
         }
         self.profile_accounts[cid] = rec
@@ -1409,11 +1489,43 @@ class RelayHub:
             "profile_accounts": self.profile_accounts,
         }
 
+    def is_profile_chatgpt_web_enabled(self, client_id: str) -> bool:
+        rec = self.profile_accounts.get(client_id)
+        if not isinstance(rec, dict):
+            return False
+        return bool(rec.get("chatgpt_web_enabled", True))
+
+    def has_configured_chatgpt_web_pool(self) -> bool:
+        return any(
+            isinstance(rec, dict) and bool(rec.get("chatgpt_web_enabled", True))
+            for rec in self.profile_accounts.values()
+        )
+
+    def get_profile_quota_info(
+        self,
+        client_id: str,
+        quota_cache: dict[str, dict[str, Any]] | None = None,
+    ) -> dict[str, Any] | None:
+        rec = self.profile_accounts.get(client_id)
+        if not isinstance(rec, dict):
+            return None
+        qc = quota_cache if quota_cache is not None else read_codex_quota_cache()
+        if not qc:
+            return None
+        alias_s = str(rec.get("alias") or "").strip().lower()
+        email_s = str(rec.get("email") or "").strip().lower()
+        if alias_s and f"alias:{alias_s}" in qc:
+            return qc[f"alias:{alias_s}"]
+        if email_s and f"email:{email_s}" in qc:
+            return qc[f"email:{email_s}"]
+        return None
+
     def match_profile_for_account(
         self,
         *,
         alias: str | None = None,
         email: str | None = None,
+        require_chatgpt_web_enabled: bool = False,
     ) -> str | None:
         want_alias = str(alias or "").strip().lower()
         want_email = str(email or "").strip().lower()
@@ -1421,6 +1533,8 @@ class RelayHub:
             return None
         for cid, rec in self.profile_accounts.items():
             if not isinstance(rec, dict):
+                continue
+            if require_chatgpt_web_enabled and not bool(rec.get("chatgpt_web_enabled", True)):
                 continue
             rec_alias = str(rec.get("alias") or "").strip().lower()
             rec_email = str(rec.get("email") or "").strip().lower()
@@ -1431,13 +1545,17 @@ class RelayHub:
         return None
 
     def get_active_manual_override(self, site: str = "chatgpt") -> dict[str, Any] | None:
-        """Return active tui-top manual override resolved to a Chrome profile for ChatGPT Web."""
+        """Return active tui-top manual override resolved to a ChatGPT-Web-enabled Chrome profile."""
         if (site or "").strip().lower() != "chatgpt":
             return None
         mo = read_codex_manual_override()
         if not mo:
             return None
-        matched_cid = self.match_profile_for_account(alias=mo.get("alias"), email=mo.get("email"))
+        matched_cid = self.match_profile_for_account(
+            alias=mo.get("alias"),
+            email=mo.get("email"),
+            require_chatgpt_web_enabled=True,
+        )
         client = self.ext_clients.get(matched_cid) if matched_cid else None
         matched_online = bool(client is not None and not client.ws.closed)
         matched_has_chatgpt = bool(
@@ -1461,6 +1579,68 @@ class RelayHub:
             "matched_cooled": matched_cooled,
             "active_for_chatgpt_web": active_for_web,
         }
+
+    def _chatgpt_web_ranking_key(
+        self,
+        c: ExtClient,
+        *,
+        site_tabs: list[dict[str, Any]],
+        non_cooled: int,
+        model_aff: int,
+        busy: int,
+        mo: dict[str, Any] | None,
+        quota_cache: dict[str, dict[str, Any]],
+        pool_configured: bool,
+    ) -> tuple[Any, ...]:
+        """Rank ChatGPT Web profiles:
+        1. Eligible ChatGPT-Web-pool profiles beat unmapped/disabled profiles when a pool is configured.
+        2. Active tui-top manual_override (when the selected account IS in the ChatGPT Web pool) wins first.
+        3. Otherwise (AUTO mode, OR tui-top selected an account not added to ChatGPT Web, OR priority spillover),
+           the account with the HIGHEST remaining free quota in quota_cache.json wins!
+        """
+        has_site = 1 if site_tabs else 0
+        in_web_pool = 1 if (not pool_configured or self.is_profile_chatgpt_web_enabled(c.client_id)) else 0
+        model_not_missing = 1 if model_aff > 0 else 0
+        manual_cid = mo.get("matched_client_id") if mo else None
+        manual_mode = str(mo.get("mode") or "priority").lower() if mo else "priority"
+        manual_active_eligible = bool(
+            manual_cid and in_web_pool and c.client_id == manual_cid
+        )
+        manual_match = 1 if manual_active_eligible else 0
+        qinfo = self.get_profile_quota_info(c.client_id, quota_cache=quota_cache) if in_web_pool else None
+        has_quota = 1 if (qinfo is not None and qinfo.get("remaining_pct") is not None) else 0
+        quota_rem = float(qinfo["remaining_pct"]) if has_quota and qinfo is not None else -1.0
+        specific = sum(1 for t in site_tabs if is_specific_conversation_url(t.get("url")))
+        # Strict manual pin only overrides cooldown/quota when the pinned account is actually in the ChatGPT Web pool
+        if mo and mo.get("active_for_chatgpt_web") and manual_mode == "strict":
+            return (
+                has_site,
+                manual_match,
+                non_cooled,
+                in_web_pool,
+                model_not_missing,
+                has_quota,
+                quota_rem,
+                model_aff,
+                -busy,
+                specific,
+                len(site_tabs),
+                c.last_seen,
+            )
+        return (
+            has_site,
+            non_cooled,
+            in_web_pool,
+            model_not_missing,
+            manual_match,
+            has_quota,
+            quota_rem,
+            model_aff,
+            -busy,
+            specific,
+            len(site_tabs),
+            c.last_seen,
+        )
 
     @staticmethod
     def _norm_model_key(label: str | None) -> str:
@@ -1536,10 +1716,11 @@ class RelayHub:
         if eff_pref is None:
             eff_pref, _ = default_model_and_effort_for_site(site)
         excl = set(exclude_client_ids or [])
-        mo = self.get_active_manual_override(site) if site.lower() == "chatgpt" else None
-        manual_cid = mo.get("matched_client_id") if mo else None
-        manual_mode = str(mo.get("mode") or "priority").lower() if mo else "priority"
-        cands: list[tuple[Any, ...]] = []
+        is_gpt = site.lower() == "chatgpt"
+        mo = self.get_active_manual_override(site) if is_gpt else None
+        quota_cache = read_codex_quota_cache() if is_gpt else {}
+        pool_configured = self.has_configured_chatgpt_web_pool() if is_gpt else False
+        cands: list[tuple[tuple[Any, ...], str]] = []
         for c in self._active_clients():
             if c.client_id in excl:
                 continue
@@ -1551,14 +1732,22 @@ class RelayHub:
                 continue
             non_cooled = 0 if cooled else 1
             aff = self._profile_model_affinity(c.client_id, site, eff_pref)
-            model_not_missing = 1 if aff > 0 else 0
-            manual_match = 1 if (manual_cid and c.client_id == manual_cid) else 0
-            if manual_cid and manual_mode == "strict":
-                cands.append((manual_match, non_cooled, aff, len(site_tabs), c.last_seen, c.client_id))
+            if is_gpt:
+                key = self._chatgpt_web_ranking_key(
+                    c,
+                    site_tabs=site_tabs,
+                    non_cooled=non_cooled,
+                    model_aff=aff,
+                    busy=0,
+                    mo=mo,
+                    quota_cache=quota_cache,
+                    pool_configured=pool_configured,
+                )
             else:
-                cands.append((non_cooled, model_not_missing, manual_match, aff, len(site_tabs), c.last_seen, c.client_id))
-        cands.sort(reverse=True)
-        return [row[-1] for row in cands]
+                key = (non_cooled, aff, len(site_tabs), c.last_seen)
+            cands.append((key, c.client_id))
+        cands.sort(key=lambda item: item[0], reverse=True)
+        return [cid for _, cid in cands]
 
     @property
     def ext_ws(self) -> WebSocketConnection | None:
@@ -1653,7 +1842,7 @@ class RelayHub:
                 if any(t.get("tab_id") == want_tab_id for t in c.tabs):
                     return c
 
-        # 4. Site affinity (honors tui-top manual_override on ChatGPT Web, prefers healthy non-cooled profiles & least in-flight jobs)
+        # 4. Site affinity (ChatGPT Web honors tui-top manual_override when in Web pool, else highest remaining quota)
         if want_site:
             in_flight_by_client: dict[str, int] = {}
             for j in self.jobs.values():
@@ -1662,22 +1851,30 @@ class RelayHub:
                     if cid:
                         in_flight_by_client[cid] = in_flight_by_client.get(cid, 0) + 1
 
-            mo = self.get_active_manual_override(want_site) if str(want_site).lower() == "chatgpt" else None
-            manual_cid = mo.get("matched_client_id") if mo else None
-            manual_mode = str(mo.get("mode") or "priority").lower() if mo else "priority"
+            is_gpt = str(want_site).lower() == "chatgpt"
+            mo = self.get_active_manual_override(want_site) if is_gpt else None
+            quota_cache = read_codex_quota_cache() if is_gpt else {}
+            pool_configured = self.has_configured_chatgpt_web_pool() if is_gpt else False
 
             def _site_score(c: ExtClient) -> tuple[Any, ...]:
                 site_tabs = [t for t in c.tabs if t.get("site") == want_site]
                 has_site = 1 if site_tabs else 0
                 non_cooled = 1 if (not prefer_non_cooled or self.get_profile_cooldown(c.client_id, want_site) is None) else 0
                 model_aff = self._profile_model_affinity(c.client_id, want_site, preferred_model)
-                model_not_missing = 1 if model_aff > 0 else 0
-                manual_match = 1 if (manual_cid and c.client_id == manual_cid) else 0
                 busy = in_flight_by_client.get(c.client_id, 0)
+                if is_gpt:
+                    return self._chatgpt_web_ranking_key(
+                        c,
+                        site_tabs=site_tabs,
+                        non_cooled=non_cooled,
+                        model_aff=model_aff,
+                        busy=busy,
+                        mo=mo,
+                        quota_cache=quota_cache,
+                        pool_configured=pool_configured,
+                    )
                 specific = sum(1 for t in site_tabs if is_specific_conversation_url(t.get("url")))
-                if manual_cid and manual_mode == "strict":
-                    return (has_site, manual_match, non_cooled, model_aff, -busy, specific, len(site_tabs), c.last_seen)
-                return (has_site, non_cooled, model_not_missing, manual_match, model_aff, -busy, specific, len(site_tabs), c.last_seen)
+                return (has_site, non_cooled, model_aff, -busy, specific, len(site_tabs), c.last_seen)
 
             ranked = sorted(pool, key=_site_score, reverse=True)
             if _site_score(ranked[0])[0] > 0:
@@ -2325,29 +2522,27 @@ class RelayHub:
                 eff, force_bind = "max", False
 
         # When rolling over a standard ChatGPT conversation (not a private /g/g-p-.../project URL)
-        # without an explicit client_id/open_url, follow an active tui-top manual override seamlessly
-        # (next-gap transition) so fresh rollover threads land on the operator-selected account.
+        # without an explicit client_id/open_url and a ChatGPT Web pool is configured, route cleanly
+        # via _pick_client so fresh rollover threads follow active tui-top manual_override OR fall back
+        # to the ChatGPT Web account with the highest remaining quota!
         mo = self.get_active_manual_override("chatgpt") if target_site == "chatgpt" else None
-        follow_manual_on_rollover = bool(
+        follow_pool_on_rollover = bool(
             target_site == "chatgpt"
             and not switch_profile
             and not client_id
             and not excl
             and not open_url
             and target_url == "https://chatgpt.com/"
-            and mo
-            and mo.get("active_for_chatgpt_web")
-            and mo.get("matched_client_id")
-            and mo.get("matched_client_id") != old_cid
+            and self.has_configured_chatgpt_web_pool()
         )
 
-        if switch_profile or client_id or excl or follow_manual_on_rollover:
+        if switch_profile or client_id or excl or follow_pool_on_rollover:
             client = self._pick_client(
                 site=target_site,
                 client_id=client_id,
                 exclude_client_ids=excl,
                 prefer_non_cooled=True,
-                require_site_tab=bool(switch_profile or excl or follow_manual_on_rollover),
+                require_site_tab=bool(switch_profile or excl or follow_pool_on_rollover),
                 preferred_model=exp_model,
             )
         else:
@@ -4560,11 +4755,46 @@ class RelayHub:
 
         recent = sorted(self.jobs.values(), key=lambda j: j.created_at, reverse=True)[:10]
         manual_override = self.get_active_manual_override("chatgpt")
+        quota_cache = read_codex_quota_cache()
         active_mo_cid = (
             manual_override.get("matched_client_id")
             if (manual_override and manual_override.get("active_for_chatgpt_web"))
             else None
         )
+        recommended_gpt: dict[str, Any] | None = None
+        try:
+            best_gpt = self._pick_client(
+                site="chatgpt",
+                prefer_non_cooled=True,
+                require_site_tab=True,
+                preferred_model=CHATGPT_WEB_MODEL,
+            )
+            best_map = self.profile_accounts.get(best_gpt.client_id) or {}
+            best_q = self.get_profile_quota_info(best_gpt.client_id, quota_cache=quota_cache)
+            if active_mo_cid and best_gpt.client_id == active_mo_cid:
+                route_reason = f"manual_override ({manual_override.get('mode', 'priority')})"
+            elif manual_override and not manual_override.get("active_for_chatgpt_web"):
+                mo_alias = manual_override.get("alias") or "?"
+                route_reason = (
+                    f"highest_remaining_quota (manual_override '{mo_alias}' not eligible in ChatGPT Web pool)"
+                    if best_q is not None
+                    else f"fallback_pool (manual_override '{mo_alias}' not eligible in ChatGPT Web pool)"
+                )
+            elif best_q is not None:
+                route_reason = "highest_remaining_quota (auto)"
+            else:
+                route_reason = "site_affinity (auto)"
+            recommended_gpt = {
+                "client_id": best_gpt.client_id,
+                "account_alias": best_map.get("alias"),
+                "account_email": best_map.get("email"),
+                "quota_remaining_pct": best_q.get("remaining_pct") if best_q else None,
+                "quota_used_pct": best_q.get("used_pct") if best_q else None,
+                "reason": route_reason,
+            }
+        except RuntimeError:
+            recommended_gpt = None
+
         return {
             "ok": True,
             "host": HOST,
@@ -4574,12 +4804,20 @@ class RelayHub:
             "extension_connected": connected,
             "connected_profiles_count": len(active_clients),
             "manual_override": manual_override,
+            "chatgpt_web_routing": recommended_gpt,
             "profile_accounts": self.profile_accounts,
             "connected_profiles": [
                 {
                     "client_id": c.client_id,
                     "account_alias": (self.profile_accounts.get(c.client_id) or {}).get("alias"),
                     "account_email": (self.profile_accounts.get(c.client_id) or {}).get("email"),
+                    "chatgpt_web_enabled": self.is_profile_chatgpt_web_enabled(c.client_id),
+                    "quota_remaining_pct": (
+                        (self.get_profile_quota_info(c.client_id, quota_cache=quota_cache) or {}).get("remaining_pct")
+                    ),
+                    "quota_used_pct": (
+                        (self.get_profile_quota_info(c.client_id, quota_cache=quota_cache) or {}).get("used_pct")
+                    ),
                     "manual_override_active": bool(active_mo_cid and c.client_id == active_mo_cid),
                     "astra_pro_guard": c.info.get("astra_pro_guard") is True,
                     "version": c.info.get("version"),
@@ -5077,6 +5315,7 @@ class RelayServer:
                     cid_or_alias,
                     account_alias=body.get("account_alias") if "account_alias" in body else body.get("alias"),
                     email=body.get("email"),
+                    chatgpt_web_enabled=bool(body.get("chatgpt_web_enabled", True)),
                     clear=bool(body.get("clear", False)),
                 )
                 await write_http_response(writer, 200, "OK", res)

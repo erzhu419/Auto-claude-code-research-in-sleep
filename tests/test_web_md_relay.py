@@ -5976,9 +5976,10 @@ def test_production_skill_size_caps_drift_alert_trace_file_and_sync_tool(tmp_pat
 def test_chatgpt_web_follows_tui_top_manual_override_and_profile_mapping(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify ChatGPT Web new threads, fresh sends, standard rollovers, and fallbacks honor tui-top manual_override.json."""
+    """Verify ChatGPT Web honors tui-top manual_override when in Web pool, and otherwise picks highest remaining quota."""
     state_dir = tmp_path / "relay_state"
     mo_file = tmp_path / "codex_accounts" / "_router_state" / "manual_override.json"
+    qc_file = tmp_path / "codex_accounts" / "_router_state" / "quota_cache.json"
     mo_file.parent.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(daemon, "STATE_DIR", state_dir)
     monkeypatch.setattr(daemon, "JOBS_DIR", state_dir / "jobs")
@@ -5986,7 +5987,44 @@ def test_chatgpt_web_follows_tui_top_manual_override_and_profile_mapping(
     monkeypatch.setattr(daemon, "PROFILE_COOLDOWNS_FILE", state_dir / "profile_cooldowns.json")
     monkeypatch.setattr(daemon, "PROFILE_ACCOUNTS_FILE", None)
     monkeypatch.setattr(daemon, "CODEX_MANUAL_OVERRIDE_FILE", mo_file)
+    monkeypatch.setattr(daemon, "CODEX_QUOTA_CACHE_FILE", qc_file)
     daemon.ensure_state_dir()
+
+    def _write_quota(a_used: float, b_used: float, c_used: float = 5.0, *, b_ordinary: bool = True) -> None:
+        qc_file.write_text(
+            json.dumps({
+                "entries": {
+                    "acct-a": {
+                        "alias": "acct-a",
+                        "email": "a@example.com",
+                        "ordinary_usage_allowed": True,
+                        "primary_used_pct": a_used,
+                        "secondary_used_pct": None,
+                        "fetched_at": time.time(),
+                        "error": None,
+                    },
+                    "acct-b": {
+                        "alias": "acct-b",
+                        "email": "b@example.com",
+                        "ordinary_usage_allowed": b_ordinary,
+                        "primary_used_pct": b_used,
+                        "secondary_used_pct": None,
+                        "fetched_at": time.time(),
+                        "error": None,
+                    },
+                    "acct-c-nonweb": {
+                        "alias": "acct-c-nonweb",
+                        "email": "c@example.com",
+                        "ordinary_usage_allowed": True,
+                        "primary_used_pct": c_used,
+                        "secondary_used_pct": None,
+                        "fetched_at": time.time(),
+                        "error": None,
+                    },
+                }
+            }),
+            encoding="utf-8",
+        )
 
     class _DummyWS:
         closed = False
@@ -5996,7 +6034,7 @@ def test_chatgpt_web_follows_tui_top_manual_override_and_profile_mapping(
 
     hub = daemon.RelayHub(token="tok-manual-routing")
     now = time.time()
-    # prof-a: older default Pro profile with 5 ChatGPT tabs, newer last_seen, and known 6.3 Astra Pro
+    # prof-a: older default Pro profile with 3 ChatGPT tabs, newer last_seen, and known 6.3 Astra Pro
     prof_a = daemon.ExtClient(
         client_id="prof-a",
         ws=_DummyWS(),  # type: ignore[arg-type]
@@ -6020,7 +6058,7 @@ def test_chatgpt_web_follows_tui_top_manual_override_and_profile_mapping(
             {"tab_id": 201, "site": "chatgpt", "url": "https://chatgpt.com/c/test-b", "title": "Test B"},
         ],
     )
-    # prof-gem: Gemini profile (must stay unaffected by ChatGPT manual_override)
+    # prof-gem: Gemini profile (NOT added to ChatGPT Web pool, even though it has a stray ChatGPT tab)
     prof_gem = daemon.ExtClient(
         client_id="prof-gem",
         ws=_DummyWS(),  # type: ignore[arg-type]
@@ -6062,23 +6100,87 @@ def test_chatgpt_web_follows_tui_top_manual_override_and_profile_mapping(
         client_id="prof-b",
     )
 
-    # 1. Map profiles using both direct client_id and bound tab alias; verify persistence & 1:1 uniqueness
+    # 1. Map the 2 ChatGPT Web Pro profiles (and label prof-gem with chatgpt_web_enabled=False)
     res_a = hub.set_profile_account("prof-a", "acct-a", email="a@example.com")
     assert res_a["client_id"] == "prof-a"
     res_b = hub.set_profile_account("acct-b-test", "acct-b", email="b@example.com")
     assert res_b["client_id"] == "prof-b"
+    hub.set_profile_account("prof-gem", "acct-c-nonweb", email="c@example.com", chatgpt_web_enabled=False)
     assert (state_dir / "profile_accounts.json").is_file()
 
     # Reload into a fresh hub to prove persistence
     hub_reloaded = daemon.RelayHub(token="tok-manual-routing")
     assert hub_reloaded.profile_accounts["prof-a"]["alias"] == "acct-a"
     assert hub_reloaded.profile_accounts["prof-b"]["alias"] == "acct-b"
+    assert hub_reloaded.profile_accounts["prof-gem"]["chatgpt_web_enabled"] is False
 
-    # Without manual_override.json (AUTO mode), prof-a wins because it has known 6.3 Astra Pro + more tabs
+    # Without quota_cache or manual_override, prof-a wins (known 6.3 Astra Pro + more tabs)
     assert hub._pick_client(site="chatgpt", preferred_model="6.3 Astra Pro").client_id == "prof-a"
-    assert hub.find_alternate_profiles("chatgpt", preferred_model="6.3 Astra Pro")[0] == "prof-a"
 
-    # 2. Write active tui-top manual_override.json pinning acct-b (mode=priority)
+    # 2. Core principle: in AUTO mode, whichever eligible ChatGPT Web account has MORE remaining quota wins!
+    #    acct-b has 91% remaining vs acct-a 32% remaining; acct-c has 95% but is NOT in ChatGPT Web pool!
+    _write_quota(a_used=68.0, b_used=9.0, c_used=5.0)
+    assert hub._pick_client(site="chatgpt", preferred_model="6.3 Astra Pro").client_id == "prof-b"
+    assert hub.find_alternate_profiles("chatgpt", preferred_model="6.3 Astra Pro")[0] == "prof-b"
+    snap_auto = hub.status_snapshot()
+    assert snap_auto["chatgpt_web_routing"]["account_alias"] == "acct-b"
+    assert snap_auto["chatgpt_web_routing"]["quota_remaining_pct"] == 91.0
+    assert "highest_remaining_quota" in snap_auto["chatgpt_web_routing"]["reason"]
+
+    # Flip quota: acct-a now has 90% remaining vs acct-b 25% -> prof-a wins immediately!
+    _write_quota(a_used=10.0, b_used=75.0, c_used=5.0)
+    assert hub._pick_client(site="chatgpt", preferred_model="6.3 Astra Pro").client_id == "prof-a"
+
+    # When ordinary_usage_allowed=False on acct-b, its effective remaining drops to 0.0% so acct-a (32%) wins!
+    _write_quota(a_used=68.0, b_used=9.0, b_ordinary=False)
+    assert hub._pick_client(site="chatgpt", preferred_model="6.3 Astra Pro").client_id == "prof-a"
+
+    # 3. Core principle: when tui-top pins an account NOT added to ChatGPT Web (e.g. acct-c-nonweb),
+    #    even in strict mode, ChatGPT Web falls back to the highest-remaining eligible ChatGPT Web account!
+    _write_quota(a_used=68.0, b_used=9.0, c_used=5.0)
+    for mo_mode in ("priority", "strict"):
+        mo_file.write_text(
+            json.dumps({
+                "pin_id": f"pin-nonweb-{mo_mode}",
+                "alias": "acct-c-nonweb",
+                "email": "c@example.com",
+                "mode": mo_mode,
+                "transition": "next-gap",
+                "set_at": now,
+                "expires_at": None,
+            }),
+            encoding="utf-8",
+        )
+        assert hub.get_active_manual_override("chatgpt")["active_for_chatgpt_web"] is False
+        assert hub._pick_client(site="chatgpt", preferred_model="6.3 Astra Pro").client_id == "prof-b"
+        snap_fb = hub.status_snapshot()
+        assert snap_fb["chatgpt_web_routing"]["account_alias"] == "acct-b"
+        assert "highest_remaining_quota" in snap_fb["chatgpt_web_routing"]["reason"]
+
+    # Also test completely unmapped tui-top alias (e.g. brand-new CLI-only account)
+    mo_file.write_text(
+        json.dumps({"alias": "cli-only-acct", "email": "cli@example.com", "mode": "priority", "expires_at": None}),
+        encoding="utf-8",
+    )
+    assert hub._pick_client(site="chatgpt", preferred_model="6.3 Astra Pro").client_id == "prof-b"
+
+    # 4. Active tui-top manual_override pinning an eligible ChatGPT Web account (acct-a with 32% < acct-b 91%)
+    #    STILL honors the operator's explicit manual choice!
+    mo_file.write_text(
+        json.dumps({
+            "pin_id": "pin-a",
+            "alias": "acct-a",
+            "email": "a@example.com",
+            "mode": "priority",
+            "transition": "next-gap",
+            "set_at": now,
+            "expires_at": None,
+        }),
+        encoding="utf-8",
+    )
+    assert hub._pick_client(site="chatgpt", preferred_model="6.3 Astra Pro").client_id == "prof-a"
+
+    # Pin acct-b (mode=priority) and verify status_snapshot + isolation invariants
     mo_file.write_text(
         json.dumps({
             "pin_id": "pin-1",
@@ -6093,20 +6195,17 @@ def test_chatgpt_web_follows_tui_top_manual_override_and_profile_mapping(
         encoding="utf-8",
     )
 
-    # Status snapshot must surface manual_override + per-profile account labels
     snap = hub.status_snapshot()
     assert snap["manual_override"]["alias"] == "acct-b"
     assert snap["manual_override"]["matched_client_id"] == "prof-b"
     assert snap["manual_override"]["active_for_chatgpt_web"] is True
     by_cid = {p["client_id"]: p for p in snap["connected_profiles"]}
     assert by_cid["prof-b"]["account_alias"] == "acct-b"
+    assert by_cid["prof-b"]["quota_remaining_pct"] == 91.0
     assert by_cid["prof-b"]["manual_override_active"] is True
     assert by_cid["prof-a"]["account_alias"] == "acct-a"
+    assert by_cid["prof-a"]["quota_remaining_pct"] == 32.0
     assert by_cid["prof-a"]["manual_override_active"] is False
-
-    # Fresh ChatGPT routing + alternate profile ranking MUST prefer prof-b over prof-a
-    assert hub._pick_client(site="chatgpt", preferred_model="6.3 Astra Pro").client_id == "prof-b"
-    assert hub.find_alternate_profiles("chatgpt", preferred_model="6.3 Astra Pro")[0] == "prof-b"
 
     # Existing bound specific /c/... thread on prof-a MUST stay on prof-a (never cross-account 404!)
     existing_target = hub.resolve_target({"alias": "conv-a-alias"})
@@ -6116,7 +6215,7 @@ def test_chatgpt_web_follows_tui_top_manual_override_and_profile_mapping(
     assert hub._pick_client(site="gemini").client_id == "prof-gem"
     assert hub.get_active_manual_override("gemini") is None
 
-    # 3. Priority mode spills over cleanly when prof-b is in cooldown OR proven missing 6.3 Astra Pro
+    # 5. Priority mode spills over cleanly when prof-b is in cooldown OR proven missing 6.3 Astra Pro
     hub.mark_profile_cooldown("prof-b", "chatgpt", reason="test_cd", duration_sec=600)
     assert hub._pick_client(site="chatgpt", preferred_model="6.3 Astra Pro").client_id == "prof-a"
     hub.clear_profile_cooldown("prof-b", "chatgpt")
@@ -6129,7 +6228,7 @@ def test_chatgpt_web_follows_tui_top_manual_override_and_profile_mapping(
     hub.set_profile_account("prof-b", "acct-b", email="b@example.com")
     assert hub._pick_client(site="chatgpt", preferred_model="6.3 Astra Pro").client_id == "prof-b"
 
-    # 4. Strict mode keeps prof-b pinned even under cooldown, and refuses silent alternate switch on create_and_bind_thread
+    # 6. Strict mode keeps an eligible ChatGPT Web profile pinned even under cooldown
     mo_file.write_text(
         json.dumps({"alias": "acct-b", "email": "b@example.com", "mode": "strict", "expires_at": None}),
         encoding="utf-8",
@@ -6138,11 +6237,11 @@ def test_chatgpt_web_follows_tui_top_manual_override_and_profile_mapping(
     assert hub._pick_client(site="chatgpt", preferred_model="6.3 Astra Pro").client_id == "prof-b"
     hub.clear_profile_cooldown("prof-b", "chatgpt")
 
-    # 5. Rollover behavior under priority manual_override:
-    #    - Standard /c/... thread shifts cleanly onto manual_override prof-b
+    # 7. Rollover behavior when tui-top pins non-web account (falls back to highest remaining quota = prof-b):
+    #    - Standard /c/... thread shifts cleanly onto highest-remaining prof-b
     #    - Private /g/g-p-.../c/... ChatGPT Project stays on owning prof-a (unless switch_profile=True)
     mo_file.write_text(
-        json.dumps({"alias": "acct-b", "email": "b@example.com", "mode": "priority", "expires_at": None}),
+        json.dumps({"alias": "acct-c-nonweb", "email": "c@example.com", "mode": "priority", "expires_at": None}),
         encoding="utf-8",
     )
     rpc_calls: list[tuple[str, str, dict[str, Any]]] = []
@@ -6171,13 +6270,14 @@ def test_chatgpt_web_follows_tui_top_manual_override_and_profile_mapping(
         assert r_proj["ok"] is True and r_proj["client_id"] == "prof-a"
         assert rpc_calls[-1][1] == "prof-a" and rpc_calls[-1][2]["url"] == "https://chatgpt.com/g/g-p-secret/project"
 
-        # New thread also lands on prof-b
+        # New thread also lands on highest-remaining prof-b
         r_new = await hub.create_and_bind_thread(site="chatgpt", alias="brand-new-gpt")
         assert r_new["ok"] is True and r_new["client_id"] == "prof-b"
 
     asyncio.run(_run_rollovers())
 
-    # 6. Expired manual_override is ignored -> falls back to prof-a (with prof-a having more tabs + newer last_seen)
+    # 8. Expired manual_override is ignored -> falls back to highest-remaining quota (flip to acct-a 90% > acct-b 25%)
+    _write_quota(a_used=10.0, b_used=75.0)
     mo_file.write_text(
         json.dumps({"alias": "acct-b", "email": "b@example.com", "mode": "priority", "expires_at": now - 60}),
         encoding="utf-8",
@@ -6185,7 +6285,7 @@ def test_chatgpt_web_follows_tui_top_manual_override_and_profile_mapping(
     assert hub.get_active_manual_override("chatgpt") is None
     assert hub._pick_client(site="chatgpt", preferred_model="6.3 Astra Pro").client_id == "prof-a"
 
-    # 7. Clear profile mapping removes entry cleanly
+    # 9. Clear profile mapping removes entry cleanly
     clr = hub.set_profile_account("prof-b", clear=True)
     assert clr["cleared"] is True and "prof-b" not in hub.profile_accounts
 

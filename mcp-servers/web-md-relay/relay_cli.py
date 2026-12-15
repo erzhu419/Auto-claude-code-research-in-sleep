@@ -300,13 +300,15 @@ def cmd_cooldown(args: argparse.Namespace) -> int:
 
 
 def cmd_map_profile(args: argparse.Namespace) -> int:
-    payload = {
+    payload: dict[str, Any] = {
         "client_id": args.target,
         "account_alias": args.account_alias,
         "email": args.email,
         "clear": args.clear,
     }
-    payload = {k: v for k, v in payload.items() if v is not None and v is not False}
+    if args.disable_chatgpt_web:
+        payload["chatgpt_web_enabled"] = False
+    payload = {k: v for k, v in payload.items() if v is not None and (v is not False or k == "chatgpt_web_enabled")}
     _print(client_lib.api_request("POST", "/api/profile-account", payload=payload, timeout=15.0))
     return 0
 
@@ -456,6 +458,7 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("target", help="Chrome profile client_id from 'status' OR an existing bound tab alias")
     sp.add_argument("account_alias", nargs="?", help="Account alias from ~/.codex-accounts (e.g. matches tui-top manual_override.json)")
     sp.add_argument("--email", help="Optional account email for fallback matching")
+    sp.add_argument("--disable-chatgpt-web", action="store_true", help="Label this profile without enrolling it in the ChatGPT Web routing pool (e.g. Gemini-only profile)")
     sp.add_argument("--clear", action="store_true", help="Remove the account mapping for this Chrome profile")
     sp.set_defaults(func=cmd_map_profile)
 
