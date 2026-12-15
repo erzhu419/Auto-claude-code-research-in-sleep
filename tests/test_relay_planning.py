@@ -96,6 +96,10 @@ def test_fresh_assessment_then_refresh_same_batch(tmp_path, kind):
     relay.call("plan-round", payload=plan, reject=True)
     path = Path(opened["prompt_injection_md"])
     first = path.read_text()
+    skill = "paper-writing-relay" if kind == "paper" else "research-relay-workflow"
+    assert f"${skill}" in first
+    assert "research-status" not in first and "research-apply" not in first
+    assert "Independent Web review" not in first and "review-submit" not in first
     for key in ("findings", "question", "task", "acceptance", "avoid", "budget", "stop"):
         assert plan[key] in first
     batch = relay.state["active_batch"]
@@ -109,6 +113,7 @@ def test_fresh_assessment_then_refresh_same_batch(tmp_path, kind):
     assert refreshed["round"] == 1 and relay.state["active_batch"] == batch
     assert relay.state["rounds"] == []
     current = Path(refreshed["prompt_injection_md"]).read_text()
+    assert f"${skill}" in current and "research-apply" not in current
     assert current != first and update["task"] in current and update["findings"] in current
 
 

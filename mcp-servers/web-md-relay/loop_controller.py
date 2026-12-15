@@ -2460,6 +2460,8 @@ def cmd_configure(args: argparse.Namespace) -> int:
         }
         if keep_history and existing.get("research_program"):
             state["research_program"] = existing["research_program"]
+        if keep_history and existing.get("last_seen_codex_skill_sha256"):
+            state["last_seen_codex_skill_sha256"] = existing["last_seen_codex_skill_sha256"]
         if keep_history and isinstance(existing.get("scale_safety_audit"), dict):
             state["scale_safety_audit"] = existing["scale_safety_audit"]
         if keep_history and isinstance(existing.get("plan_fidelity_audit"), dict):
@@ -2696,10 +2698,50 @@ def cmd_research(args: argparse.Namespace) -> int:
     return 0
 
 
+def _codex_assessment(root: Path, st: dict[str, Any], kind: str) -> tuple[dict[str, Any], str | None]:
+    """Preview skill changes without consuming a notice or invalidating a plan already in flight."""
+    snapshot = relay_planning.assess(root, st, kind)
+    snapshot["skill_updated"] = None
+    if snapshot["action"] not in ("plan", "refresh"):
+        return snapshot, None
+    name = "paper-writing-relay" if kind == "paper" else "research-relay-workflow"
+    path = Path.home() / ".agents" / "skills" / name / "SKILL.md"
+    if not path.is_file():
+        path = Path(__file__).resolve().parents[2] / "skills" / "skills-codex" / name / "SKILL.md"
+    try:
+        raw = path.read_bytes()
+        digest = hashlib.sha256(raw)
+        skills = path.parent.parent
+        candidates = list((path.parent / "references").glob("*.md"))
+        if kind == "paper":
+            shared = skills / "research-relay-workflow" / "references"
+            candidates.extend([shared / "reviews.md", shared / "continuation.md"])
+        references = sorted(p for p in candidates if p.is_file())
+        for ref in references:
+            key = ref.relative_to(skills).as_posix().encode()
+            digest.update(b"\0" + key + b"\0" + hashlib.sha256(ref.read_bytes()).digest())
+    except OSError:
+        # The controller can run standalone or while skills are being synced.
+        # Retry next time without discarding the last successful fingerprint.
+        return snapshot, None
+    current = digest.hexdigest()
+    previous = st.get("last_seen_codex_skill_sha256") or ""
+    # An upgraded ledger already has Codex plans but no fingerprint. A new
+    # ledger silently establishes its baseline on the first successful plan.
+    if previous != current and (
+            previous or st.get("codex_plan") or any(r.get("codex_plan") for r in st["rounds"])):
+        snapshot["skill_updated"] = {
+            "changed": True, "skill_name": name, "skill_path": str(path),
+            "prev_sha": previous, "curr_sha": current, "size_bytes": len(raw),
+            "references": [str(p) for p in references],
+        }
+    return snapshot, current
+
+
 def cmd_assess(args: argparse.Namespace) -> int:
     root = daemon.normalize_local_path(args.project_root)
     st = load_state(root, args.loop_type)
-    snapshot = relay_planning.assess(root, st, args.loop_type)
+    snapshot, _ = _codex_assessment(root, st, args.loop_type)
     print(json.dumps(snapshot, ensure_ascii=False))
     return 0
 
@@ -2711,7 +2753,7 @@ def cmd_plan_round(args: argparse.Namespace) -> int:
     proposal = json.load(sys.stdin)
     with loop_state_lock(root, kind), contextlib.ExitStack() as admission:
         st = load_state(root, kind)
-        snapshot = relay_planning.assess(root, st, kind)
+        snapshot, skill_sha = _codex_assessment(root, st, kind)
         plan = relay_planning.validate(snapshot, proposal)
         campaign = snapshot.get("campaign")
         pending = st.pop("codex_pause_review", None)
@@ -2776,10 +2818,13 @@ def cmd_plan_round(args: argparse.Namespace) -> int:
             plan.update(prompt=prompt.name, prompt_sha256=hashlib.sha256(text.encode()).hexdigest())
             daemon.atomic_write_text(prompt, text)
             st["codex_plan"] = plan
+            if skill_sha:
+                st["last_seen_codex_skill_sha256"] = skill_sha
             st.pop("codex_reassess", None)
             st["last_stop_reasons"] = []
             result = {"ok": True, "status": "running", "round": plan["round"],
                       "action": snapshot["action"], "batch": st["active_batch"],
+                      "skill_updated": snapshot["skill_updated"],
                       "prompt_injection_md": str(prompt), "prompt_sha256": plan["prompt_sha256"],
                       "digest": plan["digest"], "task": plan["task"], "stop": plan["stop"]}
         result["web_review"] = relay_reviews.status(st) if plan["decision"] == "pause" else snapshot["web_review"]

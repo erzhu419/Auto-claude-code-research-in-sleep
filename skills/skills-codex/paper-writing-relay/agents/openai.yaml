@@ -1,0 +1,4 @@
+interface:
+  display_name: "Paper Writing Relay"
+  short_description: "按稿件阶段撰写或修订论文，核查证据、引文、版面与复现包"
+  default_prompt: "用 $paper-writing-relay 根据现有稿件和原始证据处理本次写作或核验任务。Gemini 交接只读，持续任务沿用原目标与预算。"

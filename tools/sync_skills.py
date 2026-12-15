@@ -2,9 +2,9 @@
 """3-way relay skill synchronizer & single-read size guard (Repo -> Antigravity + Codex).
 
 Keeps tracked relay skills in sync across:
-  1. Repo source of truth (`skills/<skill>/` and `skills/skills-codex/research-relay-workflow/`)
+  1. Repo source of truth (`skills/<skill>/` and `skills/skills-codex/<skill>/`)
   2. Antigravity global skills (`%USERPROFILE%/.gemini/config/skills/` or `/mnt/c/Users/*/.gemini/config/skills/`)
-  3. Codex WSL skills (`~/.agents/skills/research-relay-workflow/`)
+  3. Codex WSL research and writing skills (`~/.agents/skills/<skill>/`)
 
 Also enforces the Antigravity single-read byte cap (`< 46,080` bytes) on primary `SKILL.md`
 files so no skill is silently truncated mid-file on first load.
@@ -31,6 +31,7 @@ GEMINI_SKILLS = (
 )
 CODEX_SKILLS = (
     ("skills-codex/research-relay-workflow", "research-relay-workflow"),
+    ("skills-codex/paper-writing-relay", "paper-writing-relay"),
 )
 
 

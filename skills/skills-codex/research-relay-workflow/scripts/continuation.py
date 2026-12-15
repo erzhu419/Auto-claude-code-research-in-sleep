@@ -21,6 +21,11 @@ READ_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, Recursi
 BOUNDARIES = {"completed", "paused", "budget_exhausted"}
 
 
+def relay_skill(kinds):
+    """Keep mixed batches under the shared controller and route paper-only work directly."""
+    return "$paper-writing-relay" if set(kinds) == {"paper"} else "$research-relay-workflow"
+
+
 def receipt_hint(job_id):
     """Observe local completion only. The controller verifies the actual reply."""
     if not re.fullmatch(r"[a-f0-9]{16}", job_id):
@@ -436,12 +441,12 @@ def update_watch(path, command, cwd, paths, args, identity, parent=None, *, stop
         review = "Check review-status first for unresolved receipts. " if web_lanes else ""
         position = f'Current ledger R{lane["round"]} ({lane["action"]}). ' if lane else ""
         return {"decision": "block", "reason": (
-            "Reassess the registered $research-relay-workflow parent campaign. "
+            f"Reassess the registered {relay_skill([parent['kind']])} parent campaign. "
             f"{position}"
-            "Run scripts/continuation.py status and check the current Goal and latest user direction. "
+            "Run research-relay-workflow/scripts/continuation.py status and check the Goal and latest user direction. "
             "A child pause, local round limit or stage report cannot close an active parent. "
             f"{review}Check the authorized parent budget, evidence and blockers. "
-            "Use research-status, assess and plan-round for the next eligible step. "
+            "Use assess and plan-round for the next eligible step. "
             "Reconcile existing jobs and collect ready results. Execute or dispatch the next authorized task "
             "in this conversation without waiting for another chat. Keep an unfinished Goal active. "
             "Respect user stops, human holds "
@@ -455,8 +460,8 @@ def update_watch(path, command, cwd, paths, args, identity, parent=None, *, stop
             + (", invalid record)" if loop["web_review"].get("invalid_ledger") else ")")
             for loop in changed[:8])
         return {"decision": "block", "reason": (
-            f"Check unresolved $research-relay-workflow web reviews for {summary}. "
-            'Run scripts/continuation.py status, then run python3 "$LOOP" review-status "$ROOT" '
+            f"Check unresolved {relay_skill(l['type'] for l in changed)} web reviews for {summary}. "
+            'Run research-relay-workflow/scripts/continuation.py status, then run python3 "$LOOP" review-status "$ROOT" '
             '--loop-type "$TYPE" first for each affected lane. Check the current Goal and '
             "scope. Check receipts for completed replies, verify findings, and handle local fixes. "
             "Verify due rounds and existing jobs before progressing or closing a Goal. "
@@ -514,7 +519,8 @@ def update_watch(path, command, cwd, paths, args, identity, parent=None, *, stop
     save_watch(path, watch)
     if reviews:
         return {"decision": "block", "reason": (
-            "Review the tentative pause in $research-relay-workflow. Run scripts/continuation.py "
+            f"Review the tentative pause in {relay_skill(l['type'] for l in reviews)}. "
+            "Run research-relay-workflow/scripts/continuation.py "
             "status and assess each review-pause lane with fresh evidence. Compare in-scope "
             "alternatives before submitting a new plan-round decision. This reminder grants "
             "no permission to launch or resume work. Preserve human holds, user limits and "
@@ -524,7 +530,8 @@ def update_watch(path, command, cwd, paths, args, identity, parent=None, *, stop
     fixes = ("Verify and address outstanding local fixes within scope before rechecking the new revision. "
              if any(loop["web_review"].get("needs_fix") for loop in changed) else "")
     return {"decision": "block", "reason": (
-        f"Continue $research-relay-workflow ({positions}). Run scripts/continuation.py status. "
+        f"Continue {relay_skill(l['type'] for l in changed)} ({positions}). "
+        "Run research-relay-workflow/scripts/continuation.py status. "
         f"{fixes}"
         "Recheck scope, then run assess and plan-round with fresh evidence before executing "
         "the updated prompt. Resume eligible batches in place. Leave unresolved review-pause "
@@ -557,7 +564,7 @@ def proposal_review(path, event, parent):
         return None
     marker.write_text(parent["digest"])
     return {"decision": "block", "reason": (
-        "Your proposed next direction may be unfinished work in this continuing $research-relay-workflow. "
+        f"Your proposed next direction may be unfinished work in this continuing {relay_skill([parent['kind']])}. "
         "Recheck the original scope, evidence, pending jobs, limits and user direction. If feasible, execute "
         "the best in-scope proposal now. If the parent was closed in error, use relay_campaign.py "
         "continue-proposal with your --thread, current campaign --digest and --question for that same scope. "

@@ -57,6 +57,7 @@ skill	research-review	review-loop	-	研究方案/结果批判性评审
 skill	auto-review-loop	review-loop	result-to-claim,training-check,render-html	外部模型多轮 review→修复循环
 skill	auto-review-loop-llm	review-loop	-	用任意 OpenAI 兼容 API 做 review
 skill	auto-review-loop-minimax	review-loop	-	用 MiniMax API 做 review
+skill	gpt-web-review	review-loop	-	通过网页中继对文稿或方案做单次审查
 skill	kill-argument	review-loop	render-html	对抗性双线程评审(最强拒稿论证)
 skill	formula-derivation	theory	-	公式推导与理论线组织
 skill	proof-writer	theory	-	撰写严格数学证明
@@ -77,10 +78,11 @@ skill	qzcli	experiments	-	启智平台 qzcli 作业管理
 skill	vast-gpu	experiments	-	Vast.ai 租卡跑实验
 skill	serverless-modal	experiments	-	Modal 无服务器 GPU
 skill	experiment-audit	experiments	-	实验诚实度审计(防假结果)
-skill	research-relay-workflow	experiments	-	Gemini 编排研究接力，Codex 接手只读审计和局部修复
+skill	research-relay-workflow	experiments	-	根据证据持续推进研究，处理网页审查、Gemini 交接与局部修复
 skill	result-to-claim	experiments	-	结果能支撑什么 claim 的裁决
 skill	ablation-planner	experiments	-	消融实验规划
 skill	paper-writing	paper-core	paper-plan,paper-write,paper-compile,paper-figure,figure-spec,proof-checker,paper-claim-audit,citation-audit,auto-paper-improvement-loop,integrity-forensics,kill-argument	W3:从报告到投稿级 PDF 全流程
+skill	paper-writing-relay	paper-core	-	从研究证据起草和修订论文，核查图表、引文、审稿回复与交付材料
 skill	paper-plan	paper-core	-	论文大纲生成
 skill	paper-write	paper-core	-	按大纲逐节写 LaTeX
 skill	paper-compile	paper-core	-	LaTeX 编译修错出 PDF
@@ -95,6 +97,7 @@ skill	specification-writing	paper-core	embodiment-description,figure-description
 skill	overleaf-sync	paper-core	-	本地↔Overleaf 双向同步
 skill	render-html	paper-core	-	MD/JSON 工件渲染成 HTML 报告
 skill	paper-illustration	paper-visuals	-	AI 生成论文插图(Gemini)
+skill	gpt-image-figure	paper-visuals	-	从两份备选提示生成论文概念图
 skill	paper-illustration-image2	paper-visuals	-	AI 插图备选(Codex 原生画图)
 skill	figure-spec	paper-visuals	-	确定性矢量架构/流程图(SVG)
 skill	mermaid-diagram	paper-visuals	-	Mermaid 流程/时序/类图

@@ -5788,7 +5788,13 @@ def test_production_skill_size_caps_drift_alert_trace_file_and_sync_tool(tmp_pat
     sync_spec.loader.exec_module(sync_mod)
 
     size_rows = sync_mod.check_skill_sizes(REPO_ROOT)
-    assert len(size_rows) == 4
+    assert {Path(row["path"]).as_posix() for row in size_rows} == {
+        "skills/research-relay-workflow/SKILL.md",
+        "skills/paper-writing-relay/SKILL.md",
+        "skills/gpt-web-review/SKILL.md",
+        "skills/skills-codex/research-relay-workflow/SKILL.md",
+        "skills/skills-codex/paper-writing-relay/SKILL.md",
+    }
     for row in size_rows:
         assert row["exists"] is True and row["ok"] is True, f"Skill cap failed: {row}"
     assert (REPO_ROOT / "skills" / "research-relay-workflow" / "references" / "ops-and-cli-reference.md").is_file()
@@ -5796,31 +5802,39 @@ def test_production_skill_size_caps_drift_alert_trace_file_and_sync_tool(tmp_pat
     # 2. tools/sync_skills.py 3-way check/sync/drift detection in isolated tmp dirs
     fake_gemini = tmp_path / "win_gemini_skills"
     fake_codex = tmp_path / "wsl_codex_skills"
-    assert sync_mod.main([
+    targets = [
         "--repo-root", str(REPO_ROOT),
         "--win-gemini-dir", str(fake_gemini),
         "--wsl-codex-dir", str(fake_codex),
-        "--check",
-    ]) == 2
-    assert sync_mod.main([
-        "--repo-root", str(REPO_ROOT),
-        "--win-gemini-dir", str(fake_gemini),
-        "--wsl-codex-dir", str(fake_codex),
-    ]) == 0
-    assert sync_mod.main([
-        "--repo-root", str(REPO_ROOT),
-        "--win-gemini-dir", str(fake_gemini),
-        "--wsl-codex-dir", str(fake_codex),
-        "--check",
-    ]) == 0
-    # Mutating a mirrored file immediately fails --check with exit 2
-    (fake_codex / "research-relay-workflow" / "SKILL.md").write_text("stale\n", encoding="utf-8")
-    assert sync_mod.main([
-        "--repo-root", str(REPO_ROOT),
-        "--win-gemini-dir", str(fake_gemini),
-        "--wsl-codex-dir", str(fake_codex),
-        "--check",
-    ]) == 2
+    ]
+    assert sync_mod.main([*targets, "--check"]) == 2
+    assert not fake_codex.exists() and not fake_gemini.exists()
+    assert sync_mod.main(targets) == 0
+    assert sync_mod.main([*targets, "--check"]) == 0
+
+    # A Codex-only update must preserve newer edits in the Antigravity install.
+    gemini_paper = fake_gemini / "paper-writing-relay" / "SKILL.md"
+    gemini_paper.write_bytes(b"newer Gemini draft\n")
+    codex_only = [*targets, "--skip-gemini"]
+    assert sync_mod.main([*codex_only, "--check"]) == 0
+    assert sync_mod.main([*targets, "--check"]) == 2
+    for rel in (
+        "research-relay-workflow/SKILL.md",
+        "paper-writing-relay/SKILL.md",
+        "research-relay-workflow/references/continuation.md",
+        "research-relay-workflow/references/reviews.md",
+        "paper-writing-relay/references/manuscript.md",
+    ):
+        mirrored = fake_codex / rel
+        source = REPO_ROOT / "skills" / "skills-codex" / rel
+        assert mirrored.read_bytes() == source.read_bytes()
+        mirrored.write_bytes(b"stale\n")
+        assert sync_mod.main([*codex_only, "--check"]) == 2
+        assert mirrored.read_bytes() == b"stale\n"
+        assert sync_mod.main(codex_only) == 0
+        assert mirrored.read_bytes() == source.read_bytes()
+        assert sync_mod.main([*codex_only, "--check"]) == 0
+        assert gemini_paper.read_bytes() == b"newer Gemini draft\n"
 
     # 3. SKILL.md hot-reload alert in next-round + --trace-file tamper check in record-fidelity-audit
     proj = tmp_path / "prod_loop_proj"

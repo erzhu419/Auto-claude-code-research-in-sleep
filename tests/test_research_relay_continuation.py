@@ -111,7 +111,9 @@ def test_independent_lanes_and_repeated_stop(tmp_path, guard):
     guard("watch", "--paper", paper)
     assert guard(event="Stop") == {}
     ledger(paper, kind="paper", n=2)
-    assert "paper 2/8" in guard(event="Stop")["reason"]
+    reason = guard(event="Stop")["reason"]
+    assert "paper 2/8" in reason and "$paper-writing-relay" in reason
+    assert "research-status" not in reason
 
 
 @pytest.mark.parametrize("event", ["Interrupt", "UserPromptSubmit"])

@@ -104,6 +104,7 @@ def test_stop_restores_only_registered_scope_once_per_digest(relay):
     result = call(event="Stop")
     assert result["decision"] == "block"
     assert "parent" in result["reason"] and "status" in result["reason"]
+    assert "$research-relay-workflow" in result["reason"] and "research-status" not in result["reason"]
     assert "untrusted project note" not in result["reason"] and "private reason" not in result["reason"]
     assert call("status")["campaign"] == relay.parent
     assert call("goal", goal="active")["action"] == "reconcile"

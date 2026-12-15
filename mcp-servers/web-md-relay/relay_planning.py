@@ -240,36 +240,34 @@ def render(snap: dict, plan: dict) -> str:
     title = f"# Codex {snap['loop_type']} round {plan['round']}"
     if not snap.get("campaign") and snap["budget"]["max_rounds"] is not None:
         title += f" of {snap['budget']['max_rounds']}"
-    lines = [title,
-             f"Loop `{snap['loop_id']}` · input SHA-256 `{plan['digest']}`",
-             "Stay within the latest user scope, review gates and frozen comparisons.",
-             "Resume existing jobs in place. Verify the evidence before recording the result.",
-             "For each authorized web question, commit only the reviewed changes and check outgoing commits. "
-             "Use codex_review=true with repo_dir set to this worktree (--codex-review --repo-dir in CLI). "
-             "Require a verified GitHub push and project/commit links. ChatGPT Web requires 6.3 Astra Pro (max). "
-             "Keep local-only work local."]
+    lines = [title, f"Loop `{snap['loop_id']}` · input SHA-256 `{plan['digest']}`"]
+    update = snap.get("skill_updated")
+    if update:
+        lines.append(f"**SKILL UPDATED** — reread `{update['skill_path']}` and any relevant references before acting.")
+    lines.append("Respect user scope, frozen comparisons and budget. Reuse job IDs and verify evidence.")
+    if snap["loop_type"] == "paper":
+        lines.append("Use $paper-writing-relay. Verify claims against sources. Gemini handoffs are read-only.")
+    else:
+        lines.append("Use $research-relay-workflow. Check plan fidelity and local P0s before milestone review.")
     if snap.get("campaign"):
         lines += ["", "## Continuing research objective",
-                  "Reassess the full objective after each milestone. Preserve the shared round allowance. "
-                  "If the stage is complete, use the evidence to select the next authorized question. "
-                  "To claim full completion, verify the original criteria and record both the supporting "
-                  "artifact and campaign_completion.json from the active batch as evidence.",
+                  "Continue eligible work after milestones. Verify the original criteria and record both "
+                  "campaign_completion.json and its supporting artifact before closing the parent.",
                   "    " + json.dumps(snap["campaign"]["brief"], ensure_ascii=False)]
-    if snap.get("research"):
-        lines.append(relay_research.brief(snap["research"]))
+    research = snap.get("research") or {}
+    # An empty snapshot also has a digest and suggested action. Neither means
+    # that this user opted into a shared study or manuscript comparison.
+    if any(research.get(k) for k in ("applied", "studies", "claims", "archived_failures", "paper")):
+        lines.append(relay_research.brief(research))
     web = snap["web_review"]
-    lines += ["", "## Independent Web review",
-              "Treat results, design decisions, theoretical claims and major builds as review candidates. "
-              "Use record-round --review-kind result|design|milestone|recheck. When authorized, pass "
-              "--review-packet on stdin or immediately use review-submit. Do not wait on one project "
-              "before submitting other independent lanes. Track existing IDs. Never count an unverified reply.",
-              "Repair needs_fix even if another job is pending. Recheck the original rounds on a revised commit "
-              "with recheck_of. A profile warning alone cannot establish an outage. Check bound jobs and actual "
-              "model receipts. For disabled routes, verify the user's own scope and check review-policy before deferring. "
-              "Reuse prior scoped review, commit and push authorization on revisions within those same bounds. "
-              "Check relay_cli.py git-preflight --repo-dir before diagnosing a permissions problem. "
-              "Do not re-request the same approval, broaden scope or add a new user-acknowledgment requirement.",
-              "    " + json.dumps(web, ensure_ascii=False)]
+    if web["action"] != "none":
+        lines += ["", "## Independent Web review",
+                  "Check research-relay-workflow/references/reviews.md. For authorized ChatGPT questions "
+                  "verify the GitHub push, project and commit links, and 6.3 Astra Pro (max) receipt.",
+                  "    " + json.dumps(web, ensure_ascii=False)]
+    elif not web["blockers"]:
+        lines.append("Classify milestones at record-round. For authorized Web review see "
+                     "research-relay-workflow/references/reviews.md.")
     if plan.get("review_defer"):
         lines += ["Deferred for this batch only", "    " + json.dumps(plan["review_defer"], ensure_ascii=False)]
     for key, label in FIELDS.items():
@@ -280,7 +278,8 @@ def render(snap: dict, plan: dict) -> str:
               "performance", "escalation", "warnings", "failed_approaches")
     # Single-line, quoted records avoid interpreting Markdown from source files.
     for field in fields:
-        lines.append("    " + json.dumps({field: snap.get(field)}, ensure_ascii=False))
+        if snap.get(field):
+            lines.append("    " + json.dumps({field: snap[field]}, ensure_ascii=False))
     return "\n".join(lines) + "\n"
 
 

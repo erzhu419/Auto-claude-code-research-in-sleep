@@ -1,7 +1,7 @@
 # ARIS Skills Catalog
 
-Every skill that ships with ARIS, grouped by role. **87 skills** as of the
-latest update; new skills land via PR and get added to the table below.
+The main skills tree contains **91 skills**. The table below groups the
+catalogued skills by role.
 
 - Each `Skill` link goes to the canonical `SKILL.md` (the LLM-readable spec).
 - `Role` is a one-line summary — see the `SKILL.md` for the full contract,
@@ -25,14 +25,16 @@ End-to-end pipelines that chain many sub-skills. Most users start here.
 | Skill | Role | Requires |
 |---|---|---|
 | [`/research-pipeline`](../skills/research-pipeline/SKILL.md) | **Full chain** — Workflow 1 → 1.5 → 2 → 3, from research direction to submission-ready paper | Codex MCP, LaTeX, GPU |
-| [`/research-relay-workflow`](../skills/research-relay-workflow/SKILL.md) | Gemini Neon coordinates the relay. The [Codex entry](../skills/skills-codex/research-relay-workflow/SKILL.md) executes one scoped audit or code fix. | Gemini handoff for Codex |
+| [`/research-relay-workflow`](../skills/research-relay-workflow/SKILL.md) | The [Codex entry](../skills/skills-codex/research-relay-workflow/SKILL.md) resumes authorized research from evidence and existing jobs, or handles a scoped Gemini audit or code fix. | Relay controller for persistent runs |
 | [`/idea-discovery`](../skills/idea-discovery/SKILL.md) | **Workflow 1** — research-lit → idea-creator → novelty-check → research-review → research-refine-pipeline | Codex MCP |
 | [`/idea-discovery-robot`](../skills/idea-discovery-robot/SKILL.md) | Workflow 1 adapter for robotics / embodied AI — robotics-aware literature survey + benchmark-anchored ideation | Codex MCP |
 | [`/experiment-bridge`](../skills/experiment-bridge/SKILL.md) | **Workflow 1.5** — read experiment plan → implement code → sanity check → deploy to GPU → collect initial results | GPU (local / remote / Vast / Modal) |
 | [`/auto-review-loop`](../skills/auto-review-loop/SKILL.md) | **Workflow 2** — autonomous review → fix → re-review until positive or max rounds; uses Codex MCP reviewer | Codex MCP |
 | [`/auto-review-loop-llm`](../skills/auto-review-loop-llm/SKILL.md) | Same as Workflow 2 but uses any OpenAI-compatible LLM via [`llm-chat`](../mcp-servers/llm-chat/) MCP server | llm-chat MCP |
 | [`/auto-review-loop-minimax`](../skills/auto-review-loop-minimax/SKILL.md) | Workflow 2 variant pinned to MiniMax API | MiniMax API key |
+| [`/gpt-web-review`](../skills/gpt-web-review/SKILL.md) | Submit a document or plan for one Web review and collect the response. | Web MD Relay |
 | [`/paper-writing`](../skills/paper-writing/SKILL.md) | **Workflow 3** — paper-plan → paper-figure → illustration → paper-write → paper-compile → auto-paper-improvement-loop | Codex MCP, LaTeX |
+| [`/paper-writing-relay`](../skills/paper-writing-relay/SKILL.md) | The [Codex entry](../skills/skills-codex/paper-writing-relay/SKILL.md) supports manuscript drafting and revision on direct request. During a Gemini handoff, Codex audits evidence, citations and reproducibility in read-only mode. | Document toolchain for the selected format |
 | [`/rebuttal`](../skills/rebuttal/SKILL.md) | **Workflow 4** — parse reviews → atomize → strategy → draft → safety check → stress test → 2-version output → follow-ups | Codex MCP |
 | [`/resubmit-pipeline`](../skills/resubmit-pipeline/SKILL.md) | **Workflow 5** — text-only port across venues (no new experiments, no bib edits) — isolation → anonymity → audits `--soft-only` → microedit → kill-argument gate → compile + push | Codex MCP, LaTeX |
 | [`/paper-talk`](../skills/paper-talk/SKILL.md) | **Workflow 6** — paper → slide outline → Beamer + PPTX → per-page polish → assurance audits → final report | Codex MCP, LaTeX, python-pptx |
@@ -125,6 +127,7 @@ LaTeX generation, figure / diagram production, prose polishing.
 | [`/paper-plan`](../skills/paper-plan/SKILL.md) | Generate a structured paper outline from review conclusions + experiment results — claims-evidence matrix, section structure, figure plan, citation scaffolding | None |
 | [`/paper-write`](../skills/paper-write/SKILL.md) | Section-by-section LaTeX generation (ICLR / NeurIPS / ICML / IEEE / ACL / AAAI / CVPR / ACM MM). Anti-hallucination BibTeX via DBLP / CrossRef | None |
 | [`/paper-figure`](../skills/paper-figure/SKILL.md) | Publication-quality matplotlib / seaborn plots + LaTeX comparison tables from experiment results | matplotlib / seaborn |
+| [`/gpt-image-figure`](../skills/gpt-image-figure/SKILL.md) | Render two alternative concepts for a manuscript illustration. | Configured image provider |
 | [`/figure-spec`](../skills/figure-spec/SKILL.md) | Deterministic JSON → SVG renderer for architecture / workflow / pipeline / audit-cascade diagrams. Shape-aware edge clipping, self-loops, CJK width estimation | None |
 | [`/paper-illustration`](../skills/paper-illustration/SKILL.md) | AI architecture + method illustrations via Gemini image generation, with Claude-supervised iterative refinement | `GEMINI_API_KEY` |
 | [`/paper-illustration-image2`](../skills/paper-illustration-image2/SKILL.md) | Codex-native image generation alternative — uses ChatGPT Plus / Pro quota via local Codex app-server bridge (no Gemini key) | Codex app-server + `codex-image2` MCP bridge |

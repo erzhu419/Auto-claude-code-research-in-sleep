@@ -563,9 +563,10 @@ def follow_up(thread, *, digest, authority, question, existing_scope=False):
 
 
 def goal_text(row):
+    skill = "$paper-writing-relay" if row["kind"] == "paper" else "$research-relay-workflow"
     limit = (f'用户授权的组内总上限是 {row["max_rounds"]} 轮，所有分支共用。'
              if row["max_rounds"] else '用户未指定总轮数。严格保留原实验预算。')
-    return (f'$research-relay-workflow 按用户明确授权持续推进原研究，编号 {row["objective_id"][:16]}。'
+    return (f'{skill} 按用户明确授权持续推进原研究，编号 {row["objective_id"][:16]}。'
             f'\n目标 {row["objective"]}\n范围 {row["scope"]}\n验收 {row["criteria"]}\n'
             f'工作目录 {row["root"]}，原账本 {row["loop_id"]}。'
             f'\n先核查原任务、最新证据和未决审查。可检验方向 {row["pivot"]}。'

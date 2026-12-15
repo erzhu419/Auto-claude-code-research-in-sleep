@@ -222,7 +222,7 @@ codex mcp add web-md-relay -- python3 /home/<YOUR_WSL_USER>/<REPO_PATH>/mcp-serv
 
 ### Codex research reviews
 
-For a Codex campaign, the owning agent follows the [review procedure](../../skills/skills-codex/research-relay-workflow/SKILL.md#decide-and-dispatch-reviews-on-every-round-and-wake).
+Use [Research Relay](../../skills/skills-codex/research-relay-workflow/SKILL.md) for research campaigns and [Paper Writing Relay](../../skills/skills-codex/paper-writing-relay/SKILL.md) for manuscripts. For authorized web reviews, follow the [review procedure](../../skills/skills-codex/research-relay-workflow/references/reviews.md).
 Use the same worktree, loop type and loop ID on recovery. The following check only inspects the local queue.
 
 ```bash

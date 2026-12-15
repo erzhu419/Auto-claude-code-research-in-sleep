@@ -50,6 +50,17 @@ def ledger(spec):
     return controller.state_path(Path(spec["root"]), spec["kind"])
 
 
+@pytest.mark.parametrize("kind,skill", [("code", "$research-relay-workflow"), ("paper", "$paper-writing-relay")])
+def test_wake_uses_lane_skill_without_rewriting_existing_goal(tmp_path, kind, skill):
+    fresh = lane(tmp_path, loop_type=kind)
+    prior = lane(tmp_path, "prior", loop_type=kind)
+    fresh["kind"] = prior["kind"] = kind
+    prior["existing_goal"] = "$research-relay-workflow keep the exact original Goal"
+    campaign.register([fresh, prior])
+    assert campaign.for_thread(fresh["thread"])["wake_prompt"].startswith(skill + " ")
+    assert campaign.for_thread(prior["thread"])["wake_prompt"] == prior["existing_goal"]
+
+
 @pytest.mark.parametrize("status,gate", [("completed", None), ("paused", "dependency"), ("paused", "scope")])
 def test_activate_once_from_the_exact_registered_boundary(tmp_path, status, gate):
     spec = lane(tmp_path, status=status, gate=gate)
