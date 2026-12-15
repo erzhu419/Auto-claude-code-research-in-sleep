@@ -1487,7 +1487,7 @@ def _create_reservation_unlocked(
         "created_at": t_now,
         "ttl_sec": float(ttl_sec),
     }
-    if kind in {"desktop_turn", "desktop_child"}:
+    if kind in {"cli", "desktop_turn", "desktop_child"}:
         kept[rid]["kind"] = kind
     if isolated:
         kept[rid]["isolated"] = True
@@ -1900,6 +1900,7 @@ def set_manual_override(
             raise ValueError("expires_hours must be > 0")
         exp_at = now + eh * 3600.0
     rec: Dict[str, Any] = {
+        "pin_id": uuid.uuid4().hex,
         "alias": alias,
         "email": email,
         "codex_home": str(home),
@@ -1922,35 +1923,43 @@ def get_manual_override(
 ) -> Optional[Dict[str, Any]]:
     """Return active global manual override if configured and unexpired, else None."""
     root = accounts_root or get_accounts_root()
-    t_now = time.time() if now is None else float(now)
-    path = _manual_override_path(root)
     with contexts_lock(root):
-        if not path.exists():
-            return None
-        raw = _read_json(path, None)
-        if not isinstance(raw, dict):
-            return None
-        alias = str(raw.get("alias") or "").strip()
-        if not alias:
-            return None
-        exp_at = raw.get("expires_at")
-        if exp_at is not None:
-            try:
-                if t_now >= float(exp_at):
-                    try:
-                        path.unlink()
-                    except OSError:
-                        pass
-                    return None
-            except (TypeError, ValueError):
-                pass
-        out = dict(raw)
-        mode = str(out.get("mode") or "priority").strip().lower()
-        out["mode"] = mode if mode in ("priority", "strict") else "priority"
-        trans = str(out.get("transition") or "next-gap").strip().lower()
-        out["transition"] = trans if trans in ("next-gap", "quiet-window") else "next-gap"
-        out["until_redeem"] = bool(out.get("until_redeem", False))
-        return out
+        return _read_manual_override_unlocked(root, time.time() if now is None else float(now))
+
+
+def _read_manual_override_unlocked(root: Path, now: float) -> Optional[Dict[str, Any]]:
+    path = _manual_override_path(root)
+    raw = _read_json(path, None)
+    if not isinstance(raw, dict) or not str(raw.get("alias") or "").strip():
+        return None
+    exp_at = raw.get("expires_at")
+    if exp_at is not None:
+        try:
+            if now >= float(exp_at):
+                with contextlib.suppress(OSError):
+                    path.unlink()
+                return None
+        except (TypeError, ValueError):
+            pass
+    out = dict(raw)
+    mode = str(out.get("mode") or "priority").strip().lower()
+    out["mode"] = mode if mode in ("priority", "strict") else "priority"
+    trans = str(out.get("transition") or "next-gap").strip().lower()
+    out["transition"] = trans if trans in ("next-gap", "quiet-window") else "next-gap"
+    out["until_redeem"] = bool(out.get("until_redeem", False))
+    return out
+
+
+def _clear_redeemed_override(root: Path, expected: Dict[str, Any]) -> bool:
+    """Compare and remove under the same lock, including for legacy pins without a pin_id."""
+    with contexts_lock(root):
+        if _read_manual_override_unlocked(root, time.time()) != expected:
+            return False
+        try:
+            _manual_override_path(root).unlink()
+        except OSError:
+            return False
+        return True
 
 
 def clear_manual_override(accounts_root: Optional[Path] = None) -> Dict[str, Any]:
@@ -1994,9 +2003,11 @@ def _apply_manual_override_to_ranking(
 
     match_idx: Optional[int] = None
     for idx, item in enumerate(ranked_list):
-        if item.snapshot.alias == pin_alias or (pin_email and (item.snapshot.email or "").lower() == pin_email):
+        if item.snapshot.alias == pin_alias:
             match_idx = idx
             break
+        if match_idx is None and pin_email and (item.snapshot.email or "").lower() == pin_email:
+            match_idx = idx  # Fallback only when the exact alias no longer exists.
 
     if match_idx is not None:
         pin_item = ranked_list[match_idx]
@@ -3202,28 +3213,17 @@ def pick_with_backup_auto_redeem(
         if stale_aliases:
             snaps, snap_gens = _probe_all_with_generations(root, use_cache=False)
 
-        manual_override = get_manual_override(root) if respect_manual_override else None
-        # Operator manual_override (tui-top / `pin`) is strictly the highest-precedence decision:
-        # ignore any lower-layer per-thread desktop_pin, inherited CODEX_ROUTER_ACCOUNT, or workspace pin.
-        effective_desktop_pin = None if manual_override is not None else desktop_pin
-        effective_force_alias = None if manual_override is not None else (
-            effective_desktop_pin if effective_desktop_pin is not None else force_alias
-        )
-        if effective_desktop_pin is not None and effective_desktop_pin in excluded:
-            return None, [], None, None
         # Status reads should continue to show the actual quota for all profiles.
         blocked = _excluded_quota_aliases_unlocked(root, snaps, excluded) if strict_headroom else set()
-        if effective_desktop_pin is not None:
-            if effective_desktop_pin in blocked:
-                return None, [], None, None
-            snaps = [s for s in snaps if s.alias == effective_desktop_pin and s.account_id]
-            if not snaps:
-                return None, [], None, None
-        if (blocked and manual_override and manual_override.get("mode") == "strict"
-                and manual_override.get("alias") in blocked):
-            return None, [], None, None
 
         if backup_policy and backup_policy.enabled:
+            redeem_override = get_manual_override(root) if respect_manual_override else None
+            if redeem_override:
+                if redeem_override.get("mode") == "strict" and redeem_override.get("alias") in blocked:
+                    return None, [], None, None
+                # Don't resurrect a stale inherited alias on this call after an automatic unpin.
+                force_alias = None
+
             def _eval_redeem(
                 cur_snaps: Sequence[AccountSnapshot],
                 cur_txs: Sequence[Dict[str, Any]],
@@ -3234,18 +3234,18 @@ def pick_with_backup_auto_redeem(
                         dataclasses.replace(s, reset_credits=[]) if s.alias in blocked else s
                         for s in cur_snaps
                     ]
-                if effective_force_alias:
+                if force_alias:
                     return evaluate_backup_auto_redeem(
                         cur_snaps,
                         policy=backup_policy,
                         expected_demand_windows=expected_demand_windows,
                         now=time.time(),
                         tx_journal=cur_txs,
-                        allowed_aliases=[effective_force_alias],
+                        allowed_aliases=[force_alias],
                     )
-                if manual_override:
-                    pin_alias = str(manual_override.get("alias") or "")
-                    pin_mode = str(manual_override.get("mode") or "priority")
+                if redeem_override:
+                    pin_alias = str(redeem_override.get("alias") or "")
+                    pin_mode = str(redeem_override.get("mode") or "priority")
                     dec_pin, note_pin = evaluate_backup_auto_redeem(
                         cur_snaps,
                         policy=backup_policy,
@@ -3394,18 +3394,30 @@ def pick_with_backup_auto_redeem(
                                     }
                                     if res.get("ok"):
                                         if (
-                                            manual_override
-                                            and manual_override.get("until_redeem")
-                                            and decision.alias == manual_override.get("alias")
+                                            redeem_override
+                                            and redeem_override.get("until_redeem")
+                                            and decision.alias == redeem_override.get("alias")
+                                            and _clear_redeemed_override(root, redeem_override)
                                         ):
-                                            clear_manual_override(root)
-                                            manual_override = None
                                             auto_redeem_event["manual_override_cleared"] = True
                                         snaps, snap_gens = _probe_all_with_generations(root, use_cache=False)
 
         now = time.time()
         reserved_map = _active_reserved_by_alias_unlocked(root, now)
-        admission_alias = effective_force_alias
+        # Read the operator's choice after all slow probes and redemption RPCs. No
+        # contexts.lock spans those calls. A new pin still wins this admission.
+        manual_override = get_manual_override(root) if respect_manual_override else None
+        effective_desktop_pin = None if manual_override is not None else desktop_pin
+        if effective_desktop_pin is not None:
+            if effective_desktop_pin in blocked:
+                return None, [], None, None
+            snaps = [s for s in snaps if s.alias == effective_desktop_pin and s.account_id]
+            if not snaps:
+                return None, [], None, None
+        if (manual_override and manual_override.get("mode") == "strict"
+                and manual_override.get("alias") in blocked):
+            return None, [], auto_redeem_event, None
+        admission_alias = None if manual_override else (effective_desktop_pin or force_alias)
         if blocked:
             if admission_alias and (admission_alias in blocked or any(
                 s.alias in blocked and s.email == admission_alias for s in snaps

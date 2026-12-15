@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -1820,6 +1821,86 @@ for raw in sys.stdin.buffer:
     assert resps[1].get("result") == {"server": "ok"}
     assert resps[2].get("result", {}).get("account", {}).get("email") == "t@x.com"
     assert resps[3].get("result", {}).get("rateLimits", {}).get("primary", {}).get("usedPercent") == 92
+
+
+def test_manual_override_prefers_exact_alias_over_shared_email():
+    first = _snap("first", used_pct=50)
+    chosen = _snap("chosen", used_pct=10)
+    chosen.email = first.email
+    override = {"alias": "chosen", "email": first.email, "mode": "strict"}
+    ranked = [router.score_accounts([snap], now=T0)[0] for snap in (first, chosen)]
+    best, reordered = router._apply_manual_override_to_ranking(ranked, override, strict_headroom=True)
+    assert best is reordered[0] and best.snapshot.alias == "chosen"
+
+    chosen.primary_used_pct = 100
+    ranked[1] = router.score_accounts([chosen], now=T0)[0]
+    best, _ = router._apply_manual_override_to_ranking(ranked, override, strict_headroom=True)
+    assert best is None
+    best, _ = router._apply_manual_override_to_ranking(ranked[:1], override, strict_headroom=True)
+    assert best is not None and best.snapshot.alias == "first"
+
+
+@pytest.mark.parametrize("when, new_alias", [
+    ("redeem", "acct-c"),
+    ("redeem", "acct-b"),
+    ("reprobe", "acct-c"),
+])
+def test_manual_override_repin_during_redeem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str, new_alias: str
+):
+    """A concurrent next-gap pin survives even an identical re-pin in the same clock tick."""
+    pool, ws = tmp_path / "pool", tmp_path / "ws"
+    _make_fake_pool(pool, ["acct-a", "acct-b", "acct-c"])
+    monkeypatch.setattr(router.time, "time", lambda: T0)
+    epoch = _authorize_ws(pool, ws)
+    live = router.reserve_for_alias(pool, alias="acct-a", kind="cli")
+    old = router.set_manual_override("acct-b", accounts_root=pool, until_redeem=True)
+    redeemed = False
+    replacement = None
+
+    def repin():
+        nonlocal replacement
+        # A separate writer must be able to finish while the RPC or probe is in flight.
+        replacement = writer.submit(
+            router.set_manual_override, new_alias, accounts_root=pool, until_redeem=True
+        ).result(timeout=5)
+
+    def fake_probe(root, **kwargs):
+        if redeemed and when == "reprobe":
+            repin()
+        return [
+            _snap("acct-a", used_pct=55, home_root=str(root)),
+            _snap("acct-b", used_pct=0 if redeemed else 100, home_root=str(root),
+                  voucher_exp_hours=[] if redeemed else [19]),
+            _snap("acct-c", used_pct=2, home_root=str(root)),
+        ], {}
+
+    def fake_redeem(root, *, alias, **kwargs):
+        nonlocal redeemed
+        assert alias == "acct-b" and not redeemed
+        if when == "redeem":
+            repin()
+        redeemed = True
+        return {"ok": True, "tx_state": "CONFIRMED", "alias": alias}
+
+    monkeypatch.setattr(router, "_probe_all_with_generations", fake_probe)
+    monkeypatch.setattr(router, "_execute_redeem_tx_unlocked", fake_redeem)
+    with ThreadPoolExecutor(max_workers=1) as writer:
+        best, _, event, rid = router.pick_with_backup_auto_redeem(
+            pool, force_alias="acct-a", reserve=True, reservation_kind="cli",
+            backup_policy=router.BackupAutoRedeemPolicy(enabled=True),
+            expected_demand_windows=1.0, workspace_cwd=ws, expected_auth_epoch=epoch,
+        )
+    assert redeemed and event["ok"]
+    assert bool(event.get("manual_override_cleared")) == (when == "reprobe")
+    assert replacement and replacement != old and router.get_manual_override(pool) == replacement
+    assert best is not None and best.snapshot.alias == new_alias
+    reservations = json.loads(router._reservations_path(pool).read_text())
+    assert {key: (rec["alias"], rec["kind"]) for key, rec in reservations.items()} == {
+        live: ("acct-a", "cli"), rid: (new_alias, "cli"),
+    }
+    assert router.release_reservation(pool, rid)
+    assert router.release_reservation(pool, live)
 
 
 def test_global_manual_override_pin_priority_strict_and_until_redeem(

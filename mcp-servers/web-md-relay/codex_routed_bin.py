@@ -168,7 +168,7 @@ def resolve_routing_target(
                 f"Pinned codex_home '{home_str}' for {parsed.kind} is missing or lacks auth.json (fail-closed)"
             )
         # Reserve headroom for resumes/forks too (R1-11)
-        res_id = router.reserve_for_alias(root, alias=alias, job_size=job_size) if (reserve and alias) else None
+        res_id = router.reserve_for_alias(root, alias=alias, job_size=job_size, kind="cli") if (reserve and alias) else None
         return (
             "routed",
             alias,
@@ -226,6 +226,7 @@ def resolve_routing_target(
             backup_policy=backup_policy if backup_policy.enabled and not excluded_aliases else None,
             expected_demand_windows=expected_demand,
             reserve=reserve,
+            reservation_kind="cli",
             workspace_cwd=ws_for_auth,
             expected_auth_epoch=int(auth_epoch) if auth_epoch is not None else None,
             require_free=parsed.kind == "service" or bool(excluded_aliases),
