@@ -5646,8 +5646,8 @@ def test_plan_fidelity_mechanism_activation_and_anti_cheating_gate(tmp_path):
     assert res_pre_zero["allowed"] is False
     assert any("zero_mechanism_activation" in r for r in res_pre_zero["reasons"])
 
-    # 4. Complete fidelity audit with mechanism_activations > 0 passes --before-web-review,
-    #    but blocks full check-plan-fidelity until Web 6.3 Astra Pro review completes
+    # 4. Complete fidelity audit WITHOUT --baseline-beat-ok blocks full check-plan-fidelity (passes --dev-only --before-web-review),
+    #    and negative primary-metric gain (e.g. full=28.76 vs horizontal_only=33.35) fails closed immediately!
     dossier.write_text(
         "# Plan Fidelity & Integrity Audit\n- Module A: EXACT\n- Prompt spoilers: 0\n- Core mechanism activations: 17\n",
         encoding="utf-8",
@@ -5657,9 +5657,63 @@ def test_plan_fidelity_mechanism_activation_and_anti_cheating_gate(tmp_path):
             "record-fidelity-audit", str(proj),
             "--plan-compared-ok", "--no-cheating-ok", "--mechanism-active-ok",
             "--mechanism-activations", "17",
+            "--baseline-beat-ok",
+            "--primary-metric", "G_tau",
+            "--method-score", "28.76",
+            "--best-baseline-score", "33.35",
+            "--baseline-arms", "flat_base,horizontal_only,vertical_only,flat_strong",
+            "--dossier-file", str(dossier),
+        ])
+        == 2
+    )
+    res_loss = loop_controller.evaluate_plan_fidelity_gate(proj, require_web_review=False, require_baseline_beat=True)
+    assert res_loss["allowed"] is False
+    assert any("no_primary_metric_gain_over_baselines" in r for r in res_loss["reasons"])
+    # Single-arm baseline subset also fails closed
+    assert (
+        loop_controller.main([
+            "record-fidelity-audit", str(proj),
+            "--plan-compared-ok", "--no-cheating-ok", "--mechanism-active-ok",
+            "--mechanism-activations", "17",
+            "--baseline-beat-ok",
+            "--primary-metric", "G_tau",
+            "--method-score", "35.0",
+            "--best-baseline-score", "30.0",
+            "--baseline-arms", "flat_strong",
+            "--dossier-file", str(dossier),
+        ])
+        == 2
+    )
+    res_sub = loop_controller.evaluate_plan_fidelity_gate(proj, require_web_review=False, require_baseline_beat=True)
+    assert res_sub["allowed"] is False
+    assert any("incomplete_baseline_subset" in r for r in res_sub["reasons"])
+    # Missing --baseline-beat-ok blocks check-plan-fidelity before freeze/confirmation (allowed only with --dev-only)
+    assert (
+        loop_controller.main([
+            "record-fidelity-audit", str(proj),
+            "--plan-compared-ok", "--no-cheating-ok", "--mechanism-active-ok",
+            "--mechanism-activations", "17",
+            "--dossier-file", str(dossier),
+        ])
+        == 0
+    )
+    assert loop_controller.main(["check-plan-fidelity", str(proj), "--before-web-review"]) == 2
+    assert loop_controller.main(["check-plan-fidelity", str(proj), "--before-web-review", "--dev-only"]) == 0
+    # Recording full-baseline dominance with positive gain passes --before-web-review,
+    # while full check-plan-fidelity still waits for ChatGPT Web 6.3 Astra Pro review
+    assert (
+        loop_controller.main([
+            "record-fidelity-audit", str(proj),
+            "--plan-compared-ok", "--no-cheating-ok", "--mechanism-active-ok",
+            "--mechanism-activations", "17",
+            "--baseline-beat-ok",
+            "--primary-metric", "G_tau",
+            "--method-score", "53.10",
+            "--best-baseline-score", "38.00",
+            "--baseline-arms", "flat_base,horizontal_only,vertical_only,flat_strong,random_legal",
             "--omissions-count", "0", "--compromises-count", "1",
             "--dossier-file", str(dossier),
-            "--notes", "Verified zero prompt spoilers, heterogeneous Track 2, 17 core activations.",
+            "--notes", "Verified zero prompt spoilers, heterogeneous Track 2, 17 core activations, beats full baseline matrix.",
         ])
         == 0
     )
@@ -5684,6 +5738,11 @@ def test_plan_fidelity_mechanism_activation_and_anti_cheating_gate(tmp_path):
             "record-fidelity-audit", str(proj),
             "--plan-compared-ok", "--no-cheating-ok", "--mechanism-active-ok",
             "--mechanism-activations", "17",
+            "--baseline-beat-ok",
+            "--primary-metric", "G_tau",
+            "--method-score", "53.10",
+            "--best-baseline-score", "38.00",
+            "--baseline-arms", "flat_base,horizontal_only,vertical_only,flat_strong,random_legal",
             "--dossier-file", str(dossier),
         ])
         == 0
@@ -5769,11 +5828,14 @@ def test_plan_fidelity_mechanism_activation_and_anti_cheating_gate(tmp_path):
     assert "Good Drift" in wf_skill
     assert "Tier-L" in wf_skill
     assert "每次大改后" in wf_skill
+    assert "Full-Baseline Dominance Gate" in wf_skill
+    assert "--baseline-beat-ok" in wf_skill
     codex_skill = (REPO_ROOT / "skills" / "skills-codex" / "research-relay-workflow" / "SKILL.md").read_text(encoding="utf-8")
     assert "activation_count > 0" in codex_skill
     assert "git status --ignored -s" in codex_skill
     assert "Good Drift" in codex_skill
     assert "major code/architecture revision" in codex_skill
+    assert "跑齐全部对照基线" in codex_skill
 
 
 def test_production_skill_size_caps_drift_alert_trace_file_and_sync_tool(tmp_path):
@@ -5881,6 +5943,12 @@ def test_production_skill_size_caps_drift_alert_trace_file_and_sync_tool(tmp_pat
         "record-fidelity-audit", str(proj),
         "--plan-compared-ok", "--no-cheating-ok", "--mechanism-active-ok",
         "--mechanism-activations", "5",
+        "--baseline-beat-ok",
+        "--primary-metric", "loss",
+        "--method-score", "0.18",
+        "--best-baseline-score", "0.25",
+        "--lower-is-better",
+        "--baseline-arms", "base_v1,strong_flat",
         "--dossier-file", str(dossier),
         "--trace-file", str(trace),
     ]) == 0

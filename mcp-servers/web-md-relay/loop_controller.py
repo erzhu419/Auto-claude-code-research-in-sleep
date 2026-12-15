@@ -956,30 +956,32 @@ def build_round_prompt_injection(
                 )
             elif pf_lines > 0:
                 pf_status_line = (
-                    f"VERIFIED on `{pf_head}` (`{pf_web}`, `mechanism_activations={pf_act}`; "
-                    f"+{pf_lines} minor non-core lines tolerated)"
+                    f"VERIFIED on `{pf_head}` (`{pf_web}`, `mechanism_activations={pf_act}`, "
+                    f"`baseline_beat_ok={pf_rec.get('baseline_beat_ok')}`; +{pf_lines} minor non-core lines tolerated)"
                 )
             else:
                 pf_status_line = (
                     f"VERIFIED on `{pf_head}` (`{pf_web}`, `mechanism_activations={pf_act}`, "
-                    f"`dossier={pf_rec.get('dossier_file')}`)"
+                    f"`baseline_beat_ok={pf_rec.get('baseline_beat_ok')}`, `dossier={pf_rec.get('dossier_file')}`)"
                 )
         elif pf_rec:
             pf_status_line = (
                 f"INCOMPLETE/FAILED on `{str(pf_rec.get('head_sha') or '')[:9]}` "
                 f"(`plan_compared_ok={pf_rec.get('plan_compared_ok')}`, `no_cheating_ok={pf_rec.get('no_cheating_ok')}`, "
-                f"`mechanism_active_ok={pf_rec.get('mechanism_active_ok')}`, `mechanism_activations={pf_rec.get('mechanism_activations')}`)"
+                f"`mechanism_active_ok={pf_rec.get('mechanism_active_ok')}`, `mechanism_activations={pf_rec.get('mechanism_activations')}`, "
+                f"`baseline_beat_ok={pf_rec.get('baseline_beat_ok')}`, `primary_gain={pf_rec.get('primary_metric_gain')}`)"
             )
         else:
             pf_status_line = "NOT YET RECORDED on this loop"
         lines.extend([
             "",
-            "## 4.1 Two-Tier Plan-Fidelity, Anti-Cheating & Role-Split Gate",
+            "## 4.1 Two-Tier Plan-Fidelity, Anti-Cheating & Full-Baseline Dominance Gate",
             f"- **Current Plan-Fidelity Status**: {pf_status_line}",
             "- **Calibrated Role Split**: **Codex `gpt-6.3-astra @ ultra`** owns ALL routine code debugging, test/P0 fixes, AND full-repo line-by-line anti-cheating inspection (Web Pro cannot see every local file). **ChatGPT Web `6.3 Astra Pro` (max)** owns deep research/experimental analysis, compromise judgment, and proposing >=2 concrete architectural/methodological solutions (plus Stage-2 escalation ONLY when a conflict survives 2 Codex repair cycles).",
-            "- **Tier-L (Fast 2-Min Local Check — Every Major Change `>= 300` code lines or `>= 150` core/prompt/eval lines)**: Neon + read-only Codex check (1) `ROADMAP.md` alignment (encourage evidence-backed **Good Drift** when logged; ban silent **Bad Drift**), (2) raw Prompt/Harness/Eval code for answer spoilers or Track-2 isomorphism, (3) **at least 1 real raw input prompt + output trace** & core mechanism `activation_count > 0`. Do NOT block 20 min on Web Pro for pure refactors/bugfixes.",
-            "- **Tier-W (Dossier + Push + ChatGPT Web `6.3 Astra Pro` Analysis — True Milestones Only)**: Required at **(a) first-green / initial pilot results**, **(b) first target achievement**, **(c) substantive method/benchmark/scope pivot**, OR **(d) before `n=5`/frozen confirmation sweeps or paper writing**. Write `05_plan_fidelity_and_integrity_audit.md`, commit & push, record via:",
-            "  `loop_controller.py record-fidelity-audit <project_root> --plan-compared-ok --no-cheating-ok --mechanism-active-ok --mechanism-activations <N> --dossier-file <dossier.md> [--web-reviewed]`",
+            "- **Tier-L (Fast 2-Min Local Check — Every Major Change `>= 300` code lines or `>= 150` core/prompt/eval lines, OR suspiciously good results)**: Neon + read-only Codex check (1) `ROADMAP.md` alignment (encourage evidence-backed **Good Drift** when logged; ban silent **Bad Drift**), (2) raw Prompt/Harness/Eval code for answer spoilers or Track-2 isomorphism, (3) **at least 1 real raw input prompt + output trace** & core mechanism `activation_count > 0`. Do NOT block 20 min on Web Pro for pure refactors/bugfixes.",
+            "- **Full-Baseline Dominance Gate (禁子集臂错觉 — 发大规模确认实验/冻结签字前必验全臂净提升)**: Subset-arm dev runs are fine for fast iteration, **BUT BEFORE requesting freeze sign-off (`code_stage_complete`) OR launching ANY `confirmation`/`large_sweep`**, you MUST evaluate the **COMPLETE baseline matrix on the SAME frozen `HEAD` dev split** — including (1) prior-version / ablated parent baseline (e.g. 1D `horizontal_only`), (2) simple/unassisted control (e.g. `flat_base`), (3) trivial/random floor, and (4) strong control — and prove genuine positive improvement on the **primary headline metric** (never celebrate secondary metrics or subset-arm wins while losing on headline net utility to prior-version or simple baselines!).",
+            "- **Tier-W (Dossier + Push + ChatGPT Web `6.3 Astra Pro` Analysis — True Milestones or P0-Clean Poor Results)**: Required at **(a) first-green / initial pilot**, **(b) first target achievement**, **(c) poor/zero-gain results after local code P0s are cleared (`P0=0`)**, **(d) substantive method/benchmark/scope pivot**, OR **(e) before `n=5`/frozen confirmation sweeps or paper writing**. Write `05_plan_fidelity_and_integrity_audit.md`, commit & push, record via:",
+            "  `loop_controller.py record-fidelity-audit <project_root> --plan-compared-ok --no-cheating-ok --mechanism-active-ok --mechanism-activations <N> --baseline-beat-ok --primary-metric <metric> --method-score <M> --best-baseline-score <B> --baseline-arms \"<arm1,arm2,...>\" --dossier-file <dossier.md> [--trace-file <trace.jsonl>] [--web-reviewed]`",
             "  and verify `loop_controller.py check-plan-fidelity <project_root>` exits `0` (minor `<= 50`-line non-core tweaks like timeout/logging do not invalidate a verified Web Pro sign-off, whereas any edit in core/prompt/eval/llm files or `> 50` lines invalidates it).",
         ])
     else:
@@ -3879,6 +3881,13 @@ def record_plan_fidelity_audit(
     plan_compared_ok: bool = False,
     no_cheating_ok: bool = False,
     mechanism_active_ok: bool = False,
+    baseline_beat_ok: bool = False,
+    primary_metric: str = "",
+    method_score: float | None = None,
+    best_baseline_score: float | None = None,
+    lower_is_better: bool = False,
+    baseline_arms: str = "",
+    baseline_waiver_reason: str = "",
     dossier_file: str = "",
     trace_file: str | None = None,
     mechanism_activations: int | None = None,
@@ -3887,7 +3896,7 @@ def record_plan_fidelity_audit(
     web_reviewed: bool = False,
     notes: str = "",
 ) -> dict[str, Any]:
-    """Persist HEAD-bound Post-First-Green Plan-Fidelity, Mechanism-Activation & Anti-Cheating attestation."""
+    """Persist HEAD-bound Post-First-Green Plan-Fidelity, Anti-Cheating & Full-Baseline Dominance attestation."""
     dossier_abs, dossier_rel = _resolve_dossier_path(root, dossier_file)
     if not dossier_abs.is_file():
         raise FileNotFoundError(f"Plan-fidelity dossier file does not exist: {dossier_abs}")
@@ -3917,11 +3926,26 @@ def record_plan_fidelity_audit(
     dirty_lines = int(diff_stats["dirty_code_lines"])
     mech_val = int(mechanism_activations) if mechanism_activations is not None else None
     mech_count_ok = (mech_val is None) or (mech_val > 0)
+
+    arms_list = [a.strip() for a in str(baseline_arms or "").split(",") if a.strip()]
+    waiver = str(baseline_waiver_reason or "").strip()
+    primary_gain: float | None = None
+    score_gain_ok = True
+    if method_score is not None and best_baseline_score is not None:
+        m_val = float(method_score)
+        b_val = float(best_baseline_score)
+        primary_gain = (b_val - m_val) if lower_is_better else (m_val - b_val)
+        score_gain_ok = (primary_gain > 0.0) or bool(waiver)
+    arms_count_ok = (len(arms_list) == 0) or (len(arms_list) >= 2) or bool(waiver)
+    # Note: baseline_beat_ok is enforced on check-plan-fidelity & confirmation/large_sweep;
+    # numeric loss (score_gain_ok=False) or single-arm list always fails closed immediately!
     all_passed = bool(
         plan_compared_ok
         and no_cheating_ok
         and mechanism_active_ok
         and mech_count_ok
+        and score_gain_ok
+        and arms_count_ok
         and dirty_lines == 0
         and bool(head_sha)
     )
@@ -3932,6 +3956,14 @@ def record_plan_fidelity_audit(
         "no_cheating_ok": bool(no_cheating_ok),
         "mechanism_active_ok": bool(mechanism_active_ok),
         "mechanism_activations": mech_val,
+        "baseline_beat_ok": bool(baseline_beat_ok or waiver),
+        "primary_metric": str(primary_metric or "").strip() or None,
+        "method_score": float(method_score) if method_score is not None else None,
+        "best_baseline_score": float(best_baseline_score) if best_baseline_score is not None else None,
+        "lower_is_better": bool(lower_is_better),
+        "primary_metric_gain": round(primary_gain, 6) if primary_gain is not None else None,
+        "baseline_arms": arms_list,
+        "baseline_waiver_reason": waiver or None,
         "omissions_count": max(0, int(omissions_count or 0)),
         "compromises_count": max(0, int(compromises_count or 0)),
         "dossier_file": dossier_rel,
@@ -3962,6 +3994,7 @@ def evaluate_plan_fidelity_gate(
     root: Path,
     *,
     require_web_review: bool = True,
+    require_baseline_beat: bool = True,
     require_audit: bool = True,
 ) -> dict[str, Any]:
     """Fail-closed Post-First-Green / Pre-Scale-Up Plan-Fidelity, Mechanism-Activation & Anti-Cheating Gate.
@@ -4081,6 +4114,28 @@ def evaluate_plan_fidelity_gate(
     if mech_val is not None and int(mech_val) <= 0:
         reasons.append(
             f"zero_mechanism_activation: recorded mechanism_activations={mech_val} (<= 0); claimed core mechanism did NOT fire — fix prompt spoiler / bypass before advancing"
+        )
+
+    waiver_txt = str(rec.get("baseline_waiver_reason") or "").strip()
+    m_score = rec.get("method_score")
+    b_score = rec.get("best_baseline_score")
+    low_better = bool(rec.get("lower_is_better"))
+    if m_score is not None and b_score is not None:
+        gain_val = (float(b_score) - float(m_score)) if low_better else (float(m_score) - float(b_score))
+        if gain_val <= 0.0 and not waiver_txt:
+            metric_lbl = rec.get("primary_metric") or "primary_metric"
+            cmp_lbl = "lower" if low_better else "higher"
+            reasons.append(
+                f"no_primary_metric_gain_over_baselines: {metric_lbl} method={m_score} did NOT beat best baseline={b_score} ({cmp_lbl} is better, gain={gain_val:+.4f}); fix method/pricing on dev BEFORE launching large confirmation sweeps!"
+            )
+    arms_rec = list(rec.get("baseline_arms") or [])
+    if len(arms_rec) == 1 and not waiver_txt:
+        reasons.append(
+            f"incomplete_baseline_subset: only 1 baseline arm recorded ({arms_rec}); must compare full baseline matrix (>=2 arms including prior-version/parent & simple controls) on frozen HEAD"
+        )
+    if require_baseline_beat and not rec.get("baseline_beat_ok") and not waiver_txt:
+        reasons.append(
+            "missing_full_baseline_dominance_proof: before freeze sign-off or confirmation/large_sweep, evaluate ALL required baselines (prior-version/parent baseline e.g. horizontal_only, simple control e.g. flat_base, random floor, and strong control) on the SAME frozen HEAD dev split and record `--baseline-beat-ok --primary-metric <m> --method-score <M> --best-baseline-score <B> --baseline-arms \"a,b,...\"` (or explicit `--baseline-waiver-reason` for Pareto/boundary studies)."
         )
 
     dossier_raw = str(rec.get("dossier_file") or rec.get("dossier_abs_path") or "").strip()
@@ -4453,6 +4508,7 @@ def evaluate_pre_experiment_gate(
     plan_fidelity = evaluate_plan_fidelity_gate(
         root,
         require_web_review=(tier != "pilot"),
+        require_baseline_beat=(tier in ("confirmation", "large_sweep")),
         require_audit=plan_fidelity_required,
     )
     if plan_fidelity["enforced"] and not plan_fidelity["allowed"]:
@@ -4513,6 +4569,7 @@ def cmd_check_plan_fidelity(args: argparse.Namespace) -> int:
     res = evaluate_plan_fidelity_gate(
         root,
         require_web_review=not bool(getattr(args, "before_web_review", False)),
+        require_baseline_beat=not bool(getattr(args, "dev_only", False)),
         require_audit=True,
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -4526,6 +4583,13 @@ def cmd_record_fidelity_audit(args: argparse.Namespace) -> int:
         plan_compared_ok=bool(args.plan_compared_ok),
         no_cheating_ok=bool(args.no_cheating_ok),
         mechanism_active_ok=bool(args.mechanism_active_ok),
+        baseline_beat_ok=bool(getattr(args, "baseline_beat_ok", False)),
+        primary_metric=getattr(args, "primary_metric", "") or "",
+        method_score=getattr(args, "method_score", None),
+        best_baseline_score=getattr(args, "best_baseline_score", None),
+        lower_is_better=bool(getattr(args, "lower_is_better", False)),
+        baseline_arms=getattr(args, "baseline_arms", "") or "",
+        baseline_waiver_reason=getattr(args, "baseline_waiver_reason", "") or "",
         dossier_file=args.dossier_file,
         trace_file=getattr(args, "trace_file", None),
         mechanism_activations=args.mechanism_activations,
@@ -5129,21 +5193,29 @@ def main(argv: list[str] | None = None) -> int:
 
     sp = sub.add_parser(
         "check-plan-fidelity",
-        help="Fail-closed Post-First-Green / Pre-Scale-Up gate verifying Plan-vs-Implementation fidelity, zero cheating, non-zero core mechanism activation, tamper-checked dossier, and Web 6.3 Astra Pro review",
+        help="Fail-closed Post-First-Green / Pre-Scale-Up gate verifying Plan-vs-Implementation fidelity, zero cheating, non-zero core mechanism activation, full-baseline dominance on HEAD, tamper-checked dossier, and Web 6.3 Astra Pro review",
     )
     sp.add_argument("project_root")
-    sp.add_argument("--before-web-review", action="store_true", help="Check items 1-3 + dossier integrity right before sending to ChatGPT Web 6.3 Astra Pro (skip requiring web review yet)")
+    sp.add_argument("--before-web-review", action="store_true", help="Check items 1-3 + full-baseline dominance + dossier integrity right before sending to ChatGPT Web 6.3 Astra Pro (skip requiring web review yet)")
+    sp.add_argument("--dev-only", action="store_true", help="Skip requiring full-baseline dominance (allowed ONLY for early dev pilots, NEVER before confirmation/large_sweep)")
     sp.set_defaults(func=cmd_check_plan_fidelity)
 
     sp = sub.add_parser(
         "record-fidelity-audit",
-        help="Record HEAD-bound Post-First-Green Plan-Fidelity, Mechanism-Activation & Anti-Cheating attestation with tamper-checked dossier SHA-256",
+        help="Record HEAD-bound Post-First-Green Plan-Fidelity, Anti-Cheating & Full-Baseline Dominance attestation with tamper-checked dossier SHA-256",
     )
     sp.add_argument("project_root")
     sp.add_argument("--plan-compared-ok", action="store_true", help="Confirmed itemized Plan-vs-Implementation audit (EXACT / MODIFIED_OR_COMPROMISED / DROPPED_OR_DEFERRED) completed")
     sp.add_argument("--no-cheating-ok", action="store_true", help="Confirmed zero prompt answer formulas/spoilers, zero Track-2 structural isomorphism shortcuts, and zero eval leakage")
     sp.add_argument("--mechanism-active-ok", action="store_true", help="Confirmed claimed core mechanism(s) fired non-trivially and contributed causally")
     sp.add_argument("--mechanism-activations", type=int, help="Measured activation count of core mechanism(s); values <= 0 fail closed")
+    sp.add_argument("--baseline-beat-ok", action="store_true", help="Confirmed full baseline matrix (prior-version/parent, simple control, random floor, strong control) was run on SAME frozen HEAD dev split and beaten on primary metric")
+    sp.add_argument("--primary-metric", help="Name of primary headline metric compared across all baseline arms (e.g. G_tau, Pass@1)")
+    sp.add_argument("--method-score", type=float, help="Measured dev score of the proposed method on HEAD")
+    sp.add_argument("--best-baseline-score", type=float, help="Best dev score among ALL required baseline arms on the same frozen HEAD; if method does not beat this, fails closed unless --baseline-waiver-reason is set")
+    sp.add_argument("--lower-is-better", action="store_true", help="Set when lower values of --primary-metric are better (e.g. loss, cost, latency, error)")
+    sp.add_argument("--baseline-arms", help="Comma-separated list of ALL baseline arms actually evaluated on HEAD (e.g. 'flat_base,horizontal_only,vertical_only,flat_strong,random_legal'; requires >=2 arms)")
+    sp.add_argument("--baseline-waiver-reason", help="Explicit user-approved rationale ONLY for Pareto multi-metric trade-off or honest negative/boundary studies where scalar primary gain is not expected")
     sp.add_argument("--dossier-file", required=True, help="Path to non-empty Plan-Fidelity & Deviation Dossier markdown (e.g. 05_plan_fidelity_and_integrity_audit.md)")
     sp.add_argument("--trace-file", help="Optional path to a non-empty spot-checked raw LLM input/output trace file (SHA-256 tamper-checked)")
     sp.add_argument("--omissions-count", type=int, default=0, help="Number of planned items dropped/deferred and explicitly documented in dossier")
