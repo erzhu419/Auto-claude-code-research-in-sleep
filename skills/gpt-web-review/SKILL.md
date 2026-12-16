@@ -38,7 +38,8 @@ Use this skill for **fast, single-shot web review** of a local document or just-
      - **Upload ONLY key documents (typically 1–3 files)**: Attach the target doc(s) plus at most 1–2 directly referenced core artifacts (e.g., Paper 1 PDF/tex/summary or a single concise distilled `context_brief.md`).
      - **Inline concise factual boundaries**: For everything else (or when a file isn't attached), summarize the prior work's exact scope, core method/theorems, and hard boundary in a few crisp bullet points inside the prompt so the reviewer never has to guess.
    - **Fix-All-P0-First Pre-Check for 3-Referee Panel (三审) / Pre-Submission Reviews**: Before sending a simulated **3-Referee Panel (三审)** or final pre-submission review, actively fix & verify all known/self-discovered `P0` blockers first (Neon direct for prose; **Neon Harness → Codex `gpt-6.3-astra @ ultra`** for code/scripts) until `P0 = 0` (`loop_controller.py check-three-referee` exits `0` in tracked loops), then immediately send.
-3. **Auto-draft the web review prompt (save the user from writing it)**:
+3. **Auto-draft the web review prompt in English (save the user from writing it)**:
+   - **Language Rule**: Direct conversation & final synthesis with the user (Step 4) are in **Chinese**, but the **web review prompt sent to ChatGPT Web / Gemini Web** (and any auto-distilled draft/context brief you create for the web reviewer) MUST ALWAYS be written in **English** and request the web model's critique in **English** (even if the user asked in Chinese or the attached manuscript is a Chinese thesis).
    - Synthesize the background, goal, constraints, and any specific focus areas the user mentioned in the current conversation.
    - Ask the web reviewer for a sharp, structured critique:
      1. **Fatal / High-Priority Blockers** (logic gaps, mathematical/methodological flaws, hidden assumptions, experimental or reviewer-fatal risks);

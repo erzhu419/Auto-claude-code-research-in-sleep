@@ -14,6 +14,7 @@ description: >-
 - **Gemini 交接**。Neon 掌握路线、分诊和签收。按指定版本及问题读取交接材料（如 `00_codex_prompt.md`、`01_handoff.md`、`04_triage_decision.md`），默认只读。代码修复按授权的问题、文件和测试做最小改动，保留已有修改。返回版本、文件与行号、证据、测试结果、未核实项。论文交接只读，见 `$paper-writing-relay`。不替 Gemini 开轮、派单或改稿。
 - **Codex 主持**。用户委托“接手、推进、继续”或已授权的任务唤醒时，接续原目标和预算。优先使用当前会话与原生子代理，独立核验可并行，写入范围互不重叠。不要另开 Codex CLI 抢占会话，或默认启动 Gemini/Claude swarm。
 - **单次请求**。只做所问的诊断、审查、修复或限定的一轮。技能维护和使用咨询不启动研究循环。只读、本地、暂停、冻结、仅一轮等明确限制始终有效。
+- **Language Policy (English Downstream)**。All Codex outputs, audit reports, handoff dossiers, code/commit artifacts, and any prompts dispatched to ChatGPT Web or Gemini Web MUST be written in **English** (only direct User↔Neon chat uses Chinese).
 
 ## 从现有证据选起点
 

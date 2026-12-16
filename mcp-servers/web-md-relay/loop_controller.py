@@ -932,6 +932,7 @@ def build_round_prompt_injection(
             "## 3. PI Triage Constitution (For Antigravity Neon)",
             "- **MUST FIX** all verified `P0` code bugs, data/eval leaks, cheating/shortcuts, numerical mismatches, and premature closures.",
             "- **PI FINAL AUTHORITY**: Antigravity (Gemini) owns breakthrough direction and final triage decisions; GPT's overly conservative scope-shrink suggestions may be overruled with written rationale in `04_triage_decision.md`.",
+            "- **Strict Language Boundary**: Direct User↔Neon chat stays in Chinese, but ALL dispatched subagent tasks, Codex CLI prompts/harnesses, Web Relay prompts & handoff/fidelity dossiers (ChatGPT Web & Gemini Web), and audit outputs MUST be written in **English** (requesting replies in English).",
             "- **Fix All P0s First Before 3-Referee / Tier-2 Review (先解决所有 P0 再送三审)**: Whenever any local/self-discovered/Codex `P0` is open (`P0 > 0`), do NOT send to Tier-2 `6.3 Astra Pro` / 3-Referee Panel yet — actively fix all P0s first directly via **Neon Harness -> Codex `gpt-6.3-astra @ ultra` (`workspace-write`)** (max 2 cycles before Stage-2 architectural escalation), re-verify to `P0 = 0`, and then immediately send to Tier-2 / 3-Referee (only exception: Stage-2 `architectural_escalation` after 2 failed Astra cycles).",
             "",
             "## 4. Pre-Live-Experiment & Post-Build Mandatory Audit Gate (Hard Anti-Bypass Rule)",
@@ -1083,6 +1084,7 @@ def build_round_prompt_injection(
             "   - `verdict`: `paper_stage_complete` | `ready_to_submit` | `minor_revision` | `major_revision` | `strategic_fork`",
             "",
             "## 4. Author Triage Rule (For Antigravity Neon)",
+            "- **Strict Language Boundary**: Direct User↔Neon chat stays in Chinese, but ALL dispatched subagent prompts, Codex read-only verification prompts, and Gemini Web / ChatGPT Web review prompts & handoff briefs MUST be written in **English** (requesting replies in English; only `thesis_cn` manuscript body prose itself remains Chinese).",
             "- Classify every external critique into `TRUE_DEFECT` / `MISSING_EXPOSITION` / `REVIEWER_MISJUDGMENT` / `OVER_CONSERVATIVE_VETO` against primary local code/data before editing.",
             "- Fix all valid `P0` and accepted `P1` items cohesively (never breaking global flow) and log item-by-item closure in `04_revision_log.md`.",
         ])
@@ -3185,7 +3187,8 @@ def cmd_run_cycle(args: argparse.Namespace) -> int:
                     md_files.append(str(cand))
         web_out = batch_dir / ("03_web_diagnosis.md" if lt == "code" else "03_web_review.md")
         web_prompt = args.web_prompt or (
-            f"请严格按附件与 Round {st.get('current_round')} 要求完成审计，并在结尾给出结构化双模型收敛声明与 .md 附件。"
+            f"Please complete the audit strictly following the attached files and Round {st.get('current_round')} requirements, "
+            f"reply in English, and conclude with the structured Dual-Model Convergence Declaration and .md attachment."
         )
         cmd = [
             sys.executable, str(relay_cli), "send",

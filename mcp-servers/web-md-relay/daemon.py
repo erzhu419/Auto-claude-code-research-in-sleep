@@ -3174,9 +3174,10 @@ class RelayHub:
                     "thinking_sec": job.thinking_sec,
                 }
                 job._backup_link_prompt = (
-                    f"刚才回复中提供的附件下载链接有问题，无法正常下载（{missing_names}）。"
-                    f"请不要重复前文的完整正文分析，直接重新生成一个新的备用下载链接"
-                    f"（保持原文件名和完整内容不变；如果沙盒里的临时文件已过期或丢失，请重新写出文件并给出新的可下载链接）。"
+                    f"The attachment download link(s) from your previous reply could not be downloaded ({missing_names}). "
+                    f"Please do NOT repeat the full text analysis from above; simply generate a fresh backup download link "
+                    f"(keeping the exact original filename(s) and full contents unchanged; if the sandbox file expired or was lost, "
+                    f"re-write the file and provide a fresh downloadable link)."
                 )
                 job._backup_link_pending = True
                 job.state = "dispatching"
@@ -3982,7 +3983,10 @@ class RelayHub:
                 raise ValueError("send requires a non-empty prompt and/or at least one file in md_files")
             if not prompt.strip() and attachments:
                 names = ", ".join(a["name"] for a in attachments)
-                prompt = f"请仔细阅读附件（{names}）并给出完整的 Markdown 审查与回复。"
+                prompt = (
+                    f"Please carefully review the attached file(s) ({names}) and provide a complete "
+                    f"structured Markdown review and response in English."
+                )
             candidate_repo_paths: list[str | Path] = []
             if req.get("repo_dir"):
                 candidate_repo_paths.append(str(req["repo_dir"]))

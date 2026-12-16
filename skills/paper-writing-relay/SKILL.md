@@ -20,6 +20,7 @@ description: >-
 > 2. **Gemini Web `Neon` Max (`<project>-paper-gemini` — Narrative, De-AI & PDF Visual Reviewer)**: Primary reviewer for 3-referee narrative panels, exemplar alignment, de-AI / code-agent-scar sweeps, and rendered PDF layout scans. Neon cross-checks critiques against local raw data.
 > 3. **Codex Local (`read-only` ONLY — Zero-Context Ground-Truth Auditor)**: Verifies raw JSON/CSV ledgers, seed pairing, plotting script hygiene, Lean proofs, anonymous repro packages, and 3-layer DBLP/CrossRef citations. **Codex prose review & `workspace-write` on manuscript files are strictly DISABLED.**
 > 4. **ChatGPT Web `6.3 Astra Pro` Max (Tier-S Soundness, Blind 3-Referee & Kill-Argument Gate)**: Deepest theoretical/methodological soundness & hostile Kill-Argument pressure-testing (and seamless fallback if Gemini Web hits token limits; may run **in parallel** with Gemini Web `Neon` Max at `tier_s` final convergence). Neon retains final authority over conservative scope cuts.
+> 5. **Strict Language Boundary**: Direct User↔Neon chat is in **Chinese**; ALL dispatched subagent prompts, Codex read-only truth/citation/script prompts, and Gemini Web / ChatGPT Web review prompts & handoff briefs MUST be written in **English** (requesting replies in **English**). Only `thesis_cn` manuscript body prose itself remains Chinese.
 
 Load supporting protocols **on demand** (keep this main constitution compact & single-read safe):
 - Venue tiers, page limits, `.docx`/LaTeX rules & Anchor Protocol: `references/venue-tiers-and-formats.md`

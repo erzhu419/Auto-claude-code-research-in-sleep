@@ -4029,7 +4029,7 @@ def test_chatgpt_broken_download_link_auto_backup_link_recovery(
                 dispatched.append(msg)
                 kind = msg.get("kind")
                 prompt_text = str(msg.get("prompt") or "")
-                is_backup_prompt = "备用下载链接" in prompt_text
+                is_backup_prompt = "backup download link" in prompt_text.lower()
 
                 if mode_box["case"] == "A":
                     if not is_backup_prompt:
@@ -5933,6 +5933,7 @@ def test_production_skill_size_caps_drift_alert_trace_file_and_sync_tool(tmp_pat
     b2 = next((proj / "workflow" / "03_diagnosis").glob("batch_002_*"))
     p2_txt = (b2 / "00_round_prompt_injection.md").read_text(encoding="utf-8")
     assert "## 0.1 SKILL UPDATED SINCE LAST ROUND" in p2_txt
+    assert "Strict Language Boundary" in p2_txt
 
     # 4. --trace-file verification and tamper detection
     dossier = b2 / "05_plan_fidelity_and_integrity_audit.md"

@@ -11,7 +11,7 @@ description: >-
 
 ## 确定职责和版本
 
-- **Gemini Neon 主持的 Paper Loop 或只读任务**。Codex 独立核实数字、来源、证明、图表和复现性，返回具体位置、依据、影响及更正意见。正文和审稿取舍由 Neon 负责。不改稿、不改账本、不擅自外发。独立委托的绘图或排版代码修复仅改获准文件。
+- **Gemini Neon 主持的 Paper Loop 或只读任务**。Codex 独立核实数字、来源、证明、图表和复现性，返回具体位置、依据、影响及更正意见。正文和审稿取舍由 Neon 负责。不改稿、不改账本、不擅自外发。独立委托的绘图或排版代码修复仅改获准文件。All Codex verification reports, harness outputs, and dispatched Web review prompts MUST be written in **English** (only `thesis_cn` manuscript body prose itself remains Chinese).
 - **用户直接委托 Codex 写作或修改**。在获准的稿件、章节和格式内落笔。检查从哪一版起改、冻结的兄弟论文及初始差异。未授权改稿时只报告发现。没有明确目标期刊时，可先做与期刊无关的工作。
 - 先读有关的路线图、原始动机、代码与论文进度、稿件、审稿意见、数据来源。按需要查相关历史、导师认可的样稿和同类论文。区分原始设想、实际实现与已经证实的结论。复用已有计划、验收约定和术语表，避免为一个小任务新建整套文档。
 
