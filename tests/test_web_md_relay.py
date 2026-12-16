@@ -5934,6 +5934,9 @@ def test_production_skill_size_caps_drift_alert_trace_file_and_sync_tool(tmp_pat
     p2_txt = (b2 / "00_round_prompt_injection.md").read_text(encoding="utf-8")
     assert "## 0.1 SKILL UPDATED SINCE LAST ROUND" in p2_txt
     assert "Strict Language Boundary" in p2_txt
+    assert "Web Thread Reuse-First Decision Gate" in p2_txt
+    gpt_rev_md = (REPO_ROOT / "skills" / "gpt-web-review" / "SKILL.md").read_text(encoding="utf-8")
+    assert "Reuse existing thread (DEFAULT" in gpt_rev_md
 
     # 4. --trace-file verification and tamper detection
     dossier = b2 / "05_plan_fidelity_and_integrity_audit.md"

@@ -152,3 +152,4 @@ Drive polishing as a self-propelled **`while should_continue:`** loop (`max_roun
 4. **Never patch blindly into a "拧巴" Frankenstein** — protect global narrative flow & human readability above local appeasement.
 5. **Never bloat context/traffic** with repeated image PDFs or bulk raw PNG reads in the main Neon thread (use flattened text-only `.tex`, 100 DPI chunked visual subagents, and 1–2 150 DPI PDF gates).
 6. **Fix all known P0s BEFORE 3-Referee Panel (先清零 P0 再送三审)** — verify `loop_controller.py check-three-referee --loop-type paper` exits `0` first.
+7. **Web Thread Reuse-First**: Reuse the existing healthy `<project>-paper-gemini` (and any active `<project>-paper-gpt`) tab across follow-up rounds so the reviewer retains full manuscript context; open a new tab (`new_thread` / `rollover`, stating a 1-line reason) ONLY for true blind 3-referee / Kill-Argument audits, `thread_limit_reached`, `gemini_stream_stalled`, or an intentional one-time account shift.

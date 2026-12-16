@@ -51,15 +51,16 @@ Use this skill for **fast, single-shot web review** of a local document or just-
 
 1. Call `web_relay_status` first.
    - If `ext_connected` is `false` (or daemon unreachable), ask the user to open their Chrome window with the `web-md-relay` extension signed into ChatGPT (no need to keep Chrome in the foreground) and pause.
-2. **Target model & thread**:
-   - Default: `site="chatgpt"`, `model="6.3 Astra Pro"`, `effort="max"`. (If the user explicitly asks for Gemini Web, use `site="gemini"`, `model="Neon"`, `effort="max"`.)
-   - **New clean thread (default)**: Call `web_relay_new_thread` with:
-     - `site`: `"chatgpt"` (or `"gemini"`)
-     - `model`: `"6.3 Astra Pro"` (or `"Neon"`)
-     - `effort`: `"max"`
-     - `alias`: `"<project>-review-gpt"` (or `"<project>-review-gemini"` — distinct from `<project>-code-gpt` / `<project>-paper-gemini` so it never disturbs any active research loop!)
-     - `force_bind`: `true`
-   - **Reuse existing thread** (only when the user explicitly asks to continue/reuse an existing project thread): inspect `web_relay_status` bindings or `web_relay_list_tabs` and reuse the requested alias.
+2. **Target model & Pre-Send Thread Reuse Decision (Reuse-First by Default)**:
+   - Default model: `site="chatgpt"`, `model="6.3 Astra Pro"`, `effort="max"`. (If the user explicitly asks for Gemini Web, use `site="gemini"`, `model="Neon"`, `effort="max"`.)
+   - **Pre-Send Decision Check (Reuse vs. New Tab — NEVER Blindly Spawn a New Tab Every Turn)**:
+     1. **Reuse existing thread (DEFAULT for the same conversation / continuous project line)**: Inspect this conversation's previously used alias and `web_relay_status` bindings first. If a healthy bound tab for the same project/workstream already exists on the target site (and has NOT hit `thread_limit_reached`, stall, or downgrade), **reuse that exact alias/tab** and send a concise delta update (new commit SHA / changes / specific questions) so the reviewer keeps full repository & design context instead of re-reading from scratch.
+     2. **Open a new clean thread (ONLY when explicitly justified — state 1-line reason first)**: Call `web_relay_new_thread` (or `web_relay_rollover` on the canonical alias) ONLY when:
+        - **(a)** No healthy tab exists yet for this project line on the target site/account;
+        - **(b)** The review is for an unrelated project or independent side topic;
+        - **(c)** A genuine **blind / zero-bias audit** (independent 3-referee panel, Kill-Argument, or anti-anchoring critique) is intentionally needed;
+        - **(d)** The prior thread hit `thread_limit_reached`/downgrade/stall, stale turns from an obsolete paradigm would actively mislead, OR you intentionally make a one-time account shift onto a `tui-top`/higher-quota account (then **reuse** that new tab for all subsequent turns!).
+     3. **Anti-Alias-Proliferation**: Stick to ONE canonical alias per continuous line (`<project>-review-gpt` / `<project>-review-gemini`, distinct from `<project>-code-gpt` / `<project>-paper-gemini` unless intentionally continuing a loop thread); do NOT invent throwaway per-milestone aliases (`...-m1-review-gpt`, `...-plan-review-gpt`) on every round. When creating a new thread, call `web_relay_new_thread` with `site`, `model`, `effort="max"`, canonical `alias`, and `force_bind=true`.
 
 ### Step 3 — Silently Send, Poll Until Complete, Save Reply & Auto-Download/Unzip Attachments
 

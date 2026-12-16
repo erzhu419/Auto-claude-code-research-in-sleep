@@ -26,7 +26,7 @@
 1. 复用用户已批准的范围，区分本地、Git 发布、外审和实验预算。核对工作树、分支、GitHub 来源和待推提交。只提交本次已核对的修改，保留用户差异。排除敏感文件、私有材料、原始日志、本地提示和无关提交。不强推。遇到权限报错先查 `relay_cli.py git-preflight --repo-dir "$ROOT"`。
 2. **每次提问、追问、复审都先验证推送**。ChatGPT Web 用 **6.3 Astra Pro，max**。队列会推送并核对远端 HEAD，把项目 URL、分支、完整 SHA 和提交链接放在问题开头。独立提问用 `web_relay_send` 的 `codex_review=true`、`repo_dir`，或 `relay_cli.py send --codex-review --repo-dir "$ROOT" -a "$ALIAS" -p "$QUESTION" -o "$OUT"`。核对 `repo_context.push_verified`、`repo_context_injected`、模型和附件回执。推送或版本校验失败先处理，不能绕过。
 3. `python3 "$LOOP" review-status "$ROOT" --loop-type "$TYPE"` 查看全部 `due`、`jobs`、`needs_fix`。下列队列命令替换 `review-status` 并从 stdin 读 JSON。先核实手工审核的覆盖范围。用 `review-queue` 加入漏审的 `loop_id` 和准确的 `rounds` 数组。只合并同一问题。
-4. 当前轮用 `record-round --review-packet` 传包，历史待审用 `review-submit`，也可随新 `plan-round` 的 `review_packet` 提交。字段为 `loop_id`、`rounds`、`alias`、绝对 `repo_dir`、`branch`、完整 `commit`、`question`（问题、边界及改动摘要）、`files`（至多三个获准文档的绝对路径）。核对授权后才标 `authorized: true`，可附本地 `scope` 记录出处。独立项目用各自绑定的别名，先发获准的独立任务再等待，同一追问沿用原别名。此队列只用于 ChatGPT，Gemini 审稿用独立通道。
+4. 当前轮用 `record-round --review-packet` 传包，历史待审用 `review-submit`，也可随新 `plan-round` 的 `review_packet` 提交。字段为 `loop_id`、`rounds`、`alias`、绝对 `repo_dir`、`branch`、完整 `commit`、`question`（问题、边界及改动摘要）、`files`（至多三个获准文档的绝对路径）。核对授权后才标 `authorized: true`，可附本地 `scope` 记录出处。同一项目连续推进默认复用现有健康别名（不按里程碑反复新建一次性标签），仅在无关主题、确需无偏盲审、上下文满长/降级或一次性切号时才开新标签/rollover 并继续复用。独立项目用各自绑定的别名，先发获准的独立任务再等待，同一追问沿用原别名。此队列只用于 ChatGPT，Gemini 审稿用独立通道。
 
 ## 收件与异常
 
