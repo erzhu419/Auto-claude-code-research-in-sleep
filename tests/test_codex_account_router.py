@@ -865,8 +865,8 @@ def test_r1_11_single_tight_admission_live_pid_ttl_gen_reprobe_and_resume_reserv
         if probe_cnt["n"] == 1:
             router.invalidate_cache(pool_gen, alias)
             return _snap(alias, used_pct=10.0, resets_in_hours=100.0, base_time=now, home_root=str(pool_gen))
-        # Second (fresh in-lock) probe reveals account is actually 98% used!
-        return _snap(alias, used_pct=98.0, resets_in_hours=100.0, base_time=now, home_root=str(pool_gen))
+        # Second (fresh in-lock) probe reveals account is actually 100% exhausted!
+        return _snap(alias, used_pct=100.0, resets_in_hours=100.0, base_time=now, home_root=str(pool_gen))
 
     monkeypatch.setattr(router, "probe_account", gen_bumping_probe)
     best, _, _, res_id = router.pick_with_backup_auto_redeem(pool_gen, use_cache=False, reserve=True)
@@ -1436,10 +1436,10 @@ def test_quiet_window_stickiness_prevents_mid_burst_account_switch(
     assert best_quiet is not None and best_quiet.snapshot.alias == "a2"
     router.release_reservation(pool, rid_quiet)
 
-    # Scenario 3: Hard exhaustion mid-burst (a2 at 99% used, cannot auto-redeem -> tier != 1) MUST still fail over to a1 immediately!
+    # Scenario 3: Hard exhaustion mid-burst (a2 at 100% used, cannot auto-redeem -> tier != 1) MUST still fail over to a1 immediately!
     snaps_a2_dead = [
         _snap("a1", used_pct=10.0, resets_in_hours=140.0, voucher_exp_hours=[51.0], base_time=now_live, home_root=str(pool)),
-        _snap("a2", used_pct=99.0, resets_in_hours=150.0, voucher_exp_hours=[], base_time=now_live, home_root=str(pool)),
+        _snap("a2", used_pct=100.0, resets_in_hours=150.0, voucher_exp_hours=[], base_time=now_live, home_root=str(pool)),
     ]
     monkeypatch.setattr(router, "_probe_all_with_generations", lambda root, **kw: (snaps_a2_dead, {"a1": 0, "a2": 0}))
     with router.pool_lock(pool):
@@ -1462,26 +1462,35 @@ def test_single_flight_voucher_tail_finish_and_e2e_me_then_gmail_sequence(
     monkeypatch.setenv("CODEX_ROUTER_QUIET_SWITCH_SEC", "180")
     now_live = time.time()
 
-    # 1. Classification boundaries in score_accounts:
+    # 1. Classification boundaries in score_accounts (1% single-flight free admission floor):
     #    - gmail at 92% (8% rem < 15% heavy) WITH voucher -> Tier 1 VOUCHER_TAIL_FINISH when reserved == 0
-    #    - nat at 92% WITHOUT voucher -> stays Tier 2 TIGHT_FREE_FINISH (NOT promoted)
-    #    - sec_tight at primary=20%, secondary=92% WITH voucher -> stays Tier 2 (primary < 50% cannot redeem!)
+    #    - nat at 92% (8% rem >= 1%) and nat_99 at 99% (1% rem >= 1%) WITHOUT voucher -> Tier 1 FREE_TAIL_FINISH when reserved == 0
+    #    - nat_100 at 100% (0% rem < 1%) -> Tier 3 CREDITS_FALLBACK (blocked to protect paid credits)
+    #    - sec_tight at primary=20%, secondary=92% (8% rem >= 1%) -> Tier 1 FREE_TAIL_FINISH when reserved == 0
     snaps_cls = [
         _snap("gmail", used_pct=92.0, resets_in_hours=130.0, voucher_exp_hours=[38.0, 62.0], base_time=now_live, home_root=str(pool)),
         _snap("nat", used_pct=92.0, resets_in_hours=130.0, voucher_exp_hours=[], base_time=now_live, home_root=str(pool)),
+        _snap("nat_99", used_pct=99.0, resets_in_hours=130.0, voucher_exp_hours=[], base_time=now_live, home_root=str(pool)),
+        _snap("nat_100", used_pct=100.0, resets_in_hours=130.0, voucher_exp_hours=[], base_time=now_live, home_root=str(pool)),
         _snap("sec_tight", used_pct=20.0, secondary_used_pct=92.0, secondary_resets_in_hours=3.0, resets_in_hours=130.0, voucher_exp_hours=[38.0], base_time=now_live, home_root=str(pool)),
     ]
     ranked_heavy = {r.snapshot.alias: r for r in router.score_accounts(snaps_cls, now=now_live, job_size="heavy")}
     assert ranked_heavy["gmail"].tier == 1 and ranked_heavy["gmail"].tier_label == "VOUCHER_TAIL_FINISH"
-    assert ranked_heavy["nat"].tier == 2 and ranked_heavy["nat"].tier_label == "TIGHT_FREE_FINISH"
-    assert ranked_heavy["sec_tight"].tier == 2 and ranked_heavy["sec_tight"].tier_label == "TIGHT_FREE_FINISH"
+    assert ranked_heavy["nat"].tier == 1 and ranked_heavy["nat"].tier_label == "FREE_TAIL_FINISH"
+    assert ranked_heavy["nat_99"].tier == 1 and ranked_heavy["nat_99"].tier_label == "FREE_TAIL_FINISH"
+    assert ranked_heavy["nat_100"].tier == 3 and ranked_heavy["nat_100"].tier_label == "CREDITS_FALLBACK"
+    assert ranked_heavy["sec_tight"].tier == 1 and ranked_heavy["sec_tight"].tier_label == "FREE_TAIL_FINISH"
 
-    # Once gmail has ANY live reservation (> 0), it must NOT be promoted (no concurrent oversubscription!)
+    # Once any tight account has ANY live reservation (> 0), it must NOT be promoted (no concurrent oversubscription!)
     ranked_conc = {
         r.snapshot.alias: r
-        for r in router.score_accounts(snaps_cls, now=now_live, job_size="heavy", reserved_by_alias={"gmail": 0.02})
+        for r in router.score_accounts(
+            snaps_cls, now=now_live, job_size="heavy", reserved_by_alias={"gmail": 0.02, "nat": 0.02, "sec_tight": 0.02}
+        )
     }
     assert ranked_conc["gmail"].tier == 2 and ranked_conc["gmail"].tier_label == "TIGHT_FREE_FINISH"
+    assert ranked_conc["nat"].tier == 2 and ranked_conc["nat"].tier_label == "TIGHT_FREE_FINISH"
+    assert ranked_conc["sec_tight"].tier == 2 and ranked_conc["sec_tight"].tier_label == "TIGHT_FREE_FINISH"
 
     # 2. E2E sequence: me in-burst hits 90% (10% rem < 15% heavy) -> stays sticky on me via VOUCHER_TAIL_FINISH!
     #    Concurrent 2nd heavy call spills to gmail/zl without hijacking sticky active_account from in-flight me.

@@ -57,7 +57,8 @@ CACHE_TTL_DEFAULT_SEC = 60.0
 # provider time to converge without treating a transient limit as a week-long ban.
 QUOTA_EXHAUSTED_TTL_SEC = 300.0
 RESERVATION_TTL_DEFAULT_SEC = 7200.0
-CREDITS_GUARD_USED_PCT = 97.0
+CREDITS_GUARD_USED_PCT = 99.0
+FREE_SINGLE_FLIGHT_MIN_REMAINING = 0.01  # 1% remaining free-quota floor for single-flight admission
 MANUAL_REDEEM_MIN_USED_PCT = 50.0
 VOUCHER_FULL_ALERT_PCT = 95.0
 VOUCHER_SOON_ALERT_HOURS = 6.0
@@ -2708,12 +2709,24 @@ def score_accounts(
             and has_voucher_unlock
             and raw_used_p >= MANUAL_REDEEM_MIN_USED_PCT
         )
+        # Single-flight free tail-finish: when an account has ZERO concurrent live reservations
+        # (res_pct <= 0) and at least 1% free headroom remaining (r_eff >= 0.01, i.e. used <= 99%),
+        # admit ONE serial job of any size (including heavy/ultra) instead of stranding 1%–14%
+        # free quota. Concurrent 2nd calls see res_pct > 0 and still require full job_cost headroom.
+        is_single_flight_free_tail = (
+            ordinary_ok
+            and res_pct <= 0.0
+            and (r_eff + 1e-9) >= FREE_SINGLE_FLIGHT_MIN_REMAINING
+        )
         if ordinary_ok and effective_used_max < credits_guard_pct and (r_eff + 1e-9) >= job_cost:
             tier = 1
             tier_label = "OPTIMAL_FREE"
         elif is_single_flight_voucher_tail:
             tier = 1
             tier_label = "VOUCHER_TAIL_FINISH"
+        elif is_single_flight_free_tail:
+            tier = 1
+            tier_label = "FREE_TAIL_FINISH"
         elif ordinary_ok and effective_used_max < credits_guard_pct and r_eff > 0.01:
             tier = 2
             tier_label = "TIGHT_FREE_FINISH"
@@ -2850,7 +2863,7 @@ def score_accounts(
 
             if cold_defer:
                 reason = f"cold clock deferred while active windows expire; {reason}"
-            if p["tier_label"] == "VOUCHER_TAIL_FINISH":
+            if p["tier_label"] in ("VOUCHER_TAIL_FINISH", "FREE_TAIL_FINISH"):
                 reason += " [single-flight tail-finish]"
             if p["reserved_pct"] > 0.0:
                 reason += f" [reserved={p['reserved_pct']:.0f}%]"
@@ -3276,7 +3289,7 @@ def pick_with_backup_auto_redeem(
                         and s.ordinary_usage_allowed is not False
                         and s.primary_used_pct is not None
                         and _is_finite_number(s.primary_used_pct)
-                        and float(s.primary_used_pct) < CREDITS_GUARD_USED_PCT
+                        and float(s.primary_used_pct) <= (100.0 - FREE_SINGLE_FLIGHT_MIN_REMAINING * 100.0) + 1e-9
                         for s in cur_snaps
                     )
                     if pin_has_free:
