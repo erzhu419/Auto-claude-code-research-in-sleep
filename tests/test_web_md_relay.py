@@ -2579,8 +2579,7 @@ def test_pre_experiment_audit_gate_blocks_bypass_and_allows_audited_commits(
     assert "check-pre-experiment" in skill_md
     assert "STRICTLY `< 150` changed code lines" in skill_md
     assert "gpt-6.3-astra" in skill_md and "ultra" in skill_md and "Neon Harness" in skill_md
-    assert 'NEVER call `swarm(action="add", ...)`' in skill_md
-    assert "Carbon/Hydrogen/Neon" in skill_md
+    assert "Gemini Carbon (High)" in skill_md and "`<= 3` Carbon workers" in skill_md
     assert "Scheme A" in skill_md
     assert "`IDEA_SEED`" in skill_md
     assert "direction_refuted" in skill_md
@@ -2602,8 +2601,8 @@ def test_pre_experiment_audit_gate_blocks_bypass_and_allows_audited_commits(
     assert any("direction_refuted:" in r for r in ref_out["stop_reasons"])
     for rel_skill in ("skills/paper-writing-relay/SKILL.md", "skills/gpt-web-review/SKILL.md"):
         s_txt = (repo_root / rel_skill).read_text(encoding="utf-8")
-        assert 'NEVER call `swarm(action="add", ...)`' in s_txt
-        assert "Carbon" in s_txt and "Hydrogen" in s_txt and "Neon" in s_txt
+        assert "Gemini Carbon (High)" in s_txt and "`<= 3` Carbon workers" in s_txt
+        assert "Hydrogen" in s_txt and "Neon" in s_txt
 
 
 def test_p0_anti_stuck_escalation_to_neon_harnessed_codex_astra_ultra(

@@ -8,11 +8,13 @@ description: >-
   subscription quota strictly for harness/architecture/triage/prose, dynamically deciding
   BOTH Review Routing (Codex gpt-6.3-astra @ ultra read-only local code/ledger audit vs
   ChatGPT Web 6.3 Astra Pro Max deep analytical review vs both at milestones vs skip) AND
-  Execution/Fan-Out Routing (Scheme A: Neon Harness + single or parallel Codex
+  Execution/Fan-Out Routing (Scheme A default: Neon Harness + single or parallel Codex
   gpt-6.3-astra @ ultra CLI via concurrent background run_command + isolated git worktrees
   for ALL coding, refactoring, optimization, P0 fixes, and parallel read-only codebase/log
-  scouting — ZERO `/swarm` workers of ANY model including Gemini Carbon/Hydrogen/Neon and
-  Claude; Neon direct edits only for roadmap/triage/lightweight changes). Supports Code Hub (<project>-code-gpt) and
+  scouting; automatically falls back to Gemini Carbon (High) `/swarm` (<= 3 workers) when
+  the Codex pool has 0% free quota OR whenever the user explicitly requests `/swarm` — still
+  ZERO unprompted swarm while Codex has quota, and ZERO Claude/Hydrogen/Neon swarm workers;
+  Neon direct edits only for roadmap/triage/lightweight changes). Supports Code Hub (<project>-code-gpt) and
   seamless handoff to the dedicated paper-writing-relay skill for Paper Loop
   (<project>-paper-gemini, prose by Neon/Gemini Web + read-only truth audit by Codex
   gpt-6.3-astra @ ultra), true while-loop execution (no fixed-round checklists), and
@@ -64,8 +66,9 @@ Before acting, Neon inspects:
 3. **ChatGPT Web `6.3 Astra Pro` Max (via `web-md-relay` — Research Analyst & Solution Architect, NOT a Routine Code Debugger)**:
    - Reserved for **deep research/experimental analysis, failure attribution, plan-vs-reality compromise judgment, math proofs, and proposing ≥2 concrete architectural/methodological solutions** — PLUS Stage-2 architectural escalation **ONLY** when an apparent bug survives **2 Codex repair cycles** (signaling a math/design contradiction).
    - Slow (5–25 min), **tends to be overly conservative**, and lacks full local repo access. Send minimal self-contained packages (repo URL + pushed SHA + 1–3 key docs); Neon verifies claims against local code and retains final authority.
-4. **Hard Gemini Quota Conservation Policy (ZERO `/swarm` Workers)**:
-   - Antigravity's `Carbon/Hydrogen/Neon` ALL share the same Gemini quota pool. **NEVER call `swarm(action="add", ...)`** for ANY Gemini (`Carbon/Hydrogen/Neon`) or `Claude` worker — even if the user writes `/swarm`, execute **Scheme A: Neon Parallel Codex `gpt-6.3-astra @ ultra` CLI Fan-Out** unless the user explicitly commands *"force Gemini swarm workers"*.
+4. **Adaptive Quota-Aware Execution & `Carbon` `/swarm` Policy (Codex Primary → Carbon Fallback / Manual `/swarm`)**:
+   - **Default (No `/swarm` requested & Codex pool has free quota)**: Route coding, debugging, P0 fixes, and parallel fan-out via **Scheme A: Neon Parallel Codex `gpt-6.3-astra @ ultra` CLI** to conserve Gemini quota for Neon Hub. Never spawn unprompted `/swarm` workers while Codex has free quota.
+   - **Authorized `Gemini Carbon (High)` `/swarm` (2 Explicit Triggers ONLY)**: You ARE authorized to call `swarm(action="add", model="Gemini Carbon (High)", workspace="share", ...)` (or `workspace="inherit"` for read-only scouts; **capped at `<= 3` Carbon workers**, English briefs only, tagging `--fixer carbon` with the 2-cycle P0 circuit breaker) when: **(1) the user explicitly invokes `/swarm` or asks to use swarm**, OR **(2) ALL Codex accounts have `0%` free quota / no Tier-1 headroom** (in which case Carbon also serves as read-only local audit stand-in alongside ChatGPT Web `6.3 Astra Pro` at milestones). Still NEVER spawn `Claude`, `Hydrogen`, or unprompted `Neon` swarm workers.
 5. **Paper Loop Handoff**: On `code_stage_complete` or writing requests, load **`paper-writing-relay`**.
 
 ## 2. Neon's Dynamic Routing & Core Gates
@@ -113,7 +116,7 @@ Protect scientific integrity **without choking exploration speed**:
 | **ALL coding, features, refactors, runners, optimizations, routine debugging, and P0/P1 fixes** | **Neon Harness → Codex `gpt-6.3-astra` (`ultra`, `workspace-write`)** | Neon writes `neon_astra_harness_prompt.md` (spec/P0 IDs, file whitelist, anti-drift ban, exact tests; on retries include 1st-cycle failure post-mortem), dispatches via `loop_controller.py run-codex --sandbox workspace-write --model gpt-6.3-astra --effort ultra` (tag `--fixer codex_astra_ultra`), then verifies `git diff` + tests + clean `read-only` confirmation. |
 | **P0 surviving 2 Astra cycles** (`architectural_escalation`) | **Stage-2 Circuit Breaker → ChatGPT Web `6.3 Astra Pro` / Human** | Stop brute-force patching (never loop a 3rd time); escalate the underlying design/math conflict to `6.3 Astra Pro` (`max`) or human decision. |
 | **Roadmap, triage, lightweight docs, paper prose** | **Neon Direct Edit** | Single decision authority & cohesion. |
-| **Parallel scouting or multi-hypothesis coding** (replaces `/swarm`) | **Scheme A: Concurrent Codex `gpt-6.3-astra @ ultra` CLI** | 2–4 parallel `read-only` runs OR 2–3 `workspace-write` runs in isolated `git worktree`s (`references/ops-and-cli-reference.md` §1). |
+| **Parallel scouting or multi-hypothesis coding** (default vs. `/swarm` / Codex `0%`) | **Scheme A: Codex `gpt-6.3-astra @ ultra` CLI (default) → `Gemini Carbon (High)` `/swarm` (`<= 3` workers)** | Default: 2–4 parallel Codex `read-only` runs OR 2–3 `workspace-write` runs in isolated `git worktree`s. When user invokes `/swarm` OR Codex pool has `0%` free headroom: use `Gemini Carbon (High)` `/swarm` (`<= 3` workers, `workspace="share"`, `--fixer carbon`, 2-cycle P0 circuit breaker; `references/ops-and-cli-reference.md` §1). |
 
 *(Before fixing any Codex P0, Neon inspects code vs `ROADMAP.md` first and downgrades off-roadmap pedantry to P2 in `04_triage_decision.md`.)*
 

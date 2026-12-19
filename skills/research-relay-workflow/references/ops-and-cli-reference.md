@@ -4,9 +4,9 @@ Load sections of this reference **on demand** when running parallel fan-out, rem
 
 ---
 
-## 1. Scheme A — Parallel Codex `gpt-6.3-astra @ ultra` CLI Fan-Out (ZERO `/swarm` Workers)
+## 1. Scheme A — Parallel Codex `gpt-6.3-astra @ ultra` CLI Fan-Out & Adaptive `Carbon` `/swarm` Fallback
 
-Never spawn `/swarm` workers of ANY Gemini (`Carbon` / `Hydrogen` / `Neon`) or `Claude` model — conserve Gemini quota strictly for the main Neon Hub. All concurrent Codex runs route automatically through `~/.codex-accounts/*` with atomic per-job quota reservations.
+Default to **Scheme A (Codex `gpt-6.3-astra @ ultra` CLI)** whenever the Codex pool has free quota and the user did not request `/swarm` — conserving Gemini quota strictly for the main Neon Hub (all concurrent Codex runs route automatically through `~/.codex-accounts/*` with atomic per-job quota reservations). Switch to **Mode 3 (`Gemini Carbon (High)` `/swarm`)** ONLY when **(a)** the user explicitly invokes `/swarm` / asks to use swarm, OR **(b)** ALL Codex accounts have `0%` free headroom / are saturated on tight reservations (still NEVER spawn `Claude`, `Hydrogen`, or unprompted `Neon` swarm workers).
 
 1. **Mode 1 — Parallel Read-Only Scouting / Log Diagnostics / Independent Audits (No Worktree Needed)**:
    - Write 2–4 non-overlapping prompt files (`<batch_dir>/scout_1.md`, `scout_2.md`, ...) with exact paths/questions and output schema.
@@ -23,7 +23,11 @@ Never spawn `/swarm` workers of ANY Gemini (`Carbon` / `Hydrogen` / `Neon`) or `
      ```
    - Give each branch a dedicated **Neon Surgical Harness Prompt** (exact goal, allowed file whitelist, anti-drift ban, exact test command), launch concurrent background `run_command`s (`--sandbox workspace-write --model gpt-6.3-astra --effort ultra`), and **END THE TURN**.
    - Merge verified winner(s) into main workspace; before removing any temporary worktree, run the **Worktree Deletion Guard** below (`git status --ignored -s`).
-3. **Watchdog & Wait Discipline**: Background `run_command` Codex CLI tasks, `relay_cli.py poll --wait`, and `scheduler.py wait-for` wake Neon automatically — never spin polling loops and never call `swarm_wait`. Only if an ephemeral visual `invoke_subagent` is active (e.g., JPEG inspection in `paper-writing-relay`), arm a 5-min watchdog (`schedule(DurationSeconds=300, TimerCondition="any", ...)`) and inspect via `subagent_watchdog.py --stale-min 5 --alerts-only`.
+3. **Mode 3 — Adaptive `Gemini Carbon (High)` `/swarm` (Explicit `/swarm` OR Codex Pool `0%` Fallback)**:
+   - Triggered ONLY when the user explicitly asks to use `/swarm` OR when `codex_account_router.py status` confirms **0 Tier-1 free Codex accounts available** while Gemini quota remains.
+   - Spawn **`<= 3`** `Gemini Carbon (High)` workers via `swarm(action="add", model="Gemini Carbon (High)", workspace="share", brief=...)` for disjoint coding tracks (or `workspace="inherit"` for read-only scouts/audits), writing every `brief` strictly in **English** with exact file whitelists and test commands.
+   - Tag Carbon P0 repairs with `--fixer carbon`; enforce the **2-cycle Carbon P0 circuit breaker** (stop looping Carbon on the same P0 after 2 failed cycles and escalate to Neon / Codex `gpt-6.3-astra @ ultra` once available / ChatGPT Web `6.3 Astra Pro`). Land verified diffs before calling `swarm(action="kill", ...)`, and return to Scheme A Codex automatically once Codex free quota recovers (unless the user asked to stay on `/swarm`).
+4. **Watchdog & Wait Discipline**: Background `run_command` Codex CLI tasks, `relay_cli.py poll --wait`, and `scheduler.py wait-for` wake Neon automatically — never spin polling loops. Only if an ephemeral visual `invoke_subagent` is active (e.g., JPEG inspection in `paper-writing-relay`), arm a 5-min watchdog (`schedule(DurationSeconds=300, TimerCondition="any", ...)`) and inspect via `subagent_watchdog.py --stale-min 5 --alerts-only`.
 
 ---
 
