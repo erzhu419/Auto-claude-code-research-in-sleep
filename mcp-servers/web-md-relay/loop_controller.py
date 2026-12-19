@@ -639,6 +639,7 @@ def resolve_loop_codex_routing(
     reserve: bool = False,
     accounts_root: Path | None = None,
     allow_paper_truth_audit: bool = False,
+    excluded_aliases: set[str] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Select optimal Codex account for Code Loop (or explicit read-only Paper Truth Audit) with guarded auto-redeem."""
     lt = st.get("loop_type")
@@ -682,12 +683,14 @@ def resolve_loop_codex_routing(
         job_size=ctx["job_size"],
         force_alias=force_alias,
         use_cache=use_cache,
-        backup_policy=backup_policy if (backup_policy.enabled and ctx.get("authorized")) else None,
+        backup_policy=backup_policy if (backup_policy.enabled and ctx.get("authorized") and not excluded_aliases) else None,
         expected_demand_windows=ctx["expected_demand_windows"],
         dry_run_backup=dry_run_backup,
         reserve=reserve,
         workspace_cwd=proj_root,
         expected_auth_epoch=int(auth_epoch) if auth_epoch is not None else None,
+        require_free=bool(excluded_aliases),
+        excluded_aliases=excluded_aliases,
     )
     all_alerts = [{"alias": r.snapshot.alias, "alert": a} for r in ranked for a in r.alerts]
     result = {
@@ -2955,6 +2958,30 @@ def cmd_codex_route(args: argparse.Namespace) -> int:
     return 0
 
 
+def _snapshot_git_worktree_fingerprint(root: Path) -> str | None:
+    """Return a SHA-256 fingerprint of tracked+untracked worktree state, or None outside git."""
+    try:
+        st_r = subprocess.run(
+            ["git", "-C", str(root), "status", "--porcelain=v1", "-uall"],
+            capture_output=True, text=True, timeout=5.0, check=False,
+        )
+        if st_r.returncode != 0:
+            return None
+        diff_r = subprocess.run(
+            ["git", "-C", str(root), "diff", "--no-ext-diff"],
+            capture_output=True, text=True, timeout=5.0, check=False,
+        )
+        if diff_r.returncode != 0:
+            return None
+    except Exception:
+        return None
+    h = hashlib.sha256()
+    h.update(st_r.stdout.encode("utf-8", errors="replace"))
+    h.update(b"\x00")
+    h.update(diff_r.stdout.encode("utf-8", errors="replace"))
+    return h.hexdigest()
+
+
 def cmd_run_codex(args: argparse.Namespace) -> int:
     """Run Codex audit strictly fail-closed with shared thread capture, reservation & supervision.
 
@@ -3072,10 +3099,7 @@ def cmd_run_codex(args: argparse.Namespace) -> int:
             chosen_home = str(home_path)
             chosen_email = sel.get("email")
 
-    env = os.environ.copy()
-    if chosen_home:
-        env["CODEX_HOME"] = chosen_home
-
+    out_md_path = daemon.normalize_local_path(args.out_md) if args.out_md else None
     real_codex = acct_router.resolve_real_codex_bin()
     codex_args: list[str] = ["exec"]
     if args.resume:
@@ -3085,37 +3109,127 @@ def cmd_run_codex(args: argparse.Namespace) -> int:
         codex_args += ["-c", f'sandbox_mode="{sandbox}"']
     else:
         codex_args += ["--cd", str(root), "-s", str(sandbox)]
-    if args.out_md:
-        codex_args += ["-o", str(daemon.normalize_local_path(args.out_md))]
+    if out_md_path is not None:
+        codex_args += ["-o", str(out_md_path)]
     codex_args.append("-")
     cmd = [real_codex, *codex_routed_bin.inject_anti_plugin_leak_flags(codex_args)]
 
-    capture_spec = (
-        (chosen_alias, chosen_home, chosen_email, str(root), accounts_root)
-        if (not args.resume and chosen_alias and chosen_home)
-        else None
-    )
-
-    try:
-        rc, captured_tid = codex_routed_bin.run_supervised_codex(
-            cmd,
-            env=env,
-            capture_thread_for=capture_spec,
-            cwd=str(root),
-            input_bytes=prompt_text.encode("utf-8"),
+    excluded_aliases: set[str] = set()
+    max_failover_attempts = 1 if (args.resume or not routing_enabled) else 3
+    attempt_idx = 0
+    while True:
+        attempt_idx += 1
+        env = os.environ.copy()
+        if chosen_home:
+            env["CODEX_HOME"] = chosen_home
+        capture_spec = (
+            (chosen_alias, chosen_home, chosen_email, str(root), accounts_root)
+            if (not args.resume and chosen_alias and chosen_home)
+            else None
         )
-        if captured_tid and chosen_alias:
-            owner = acct_router.lookup_thread_account(captured_tid, accounts_root=accounts_root) or {}
+        pre_fp = (
+            _snapshot_git_worktree_fingerprint(root)
+            if (not args.resume and routing_enabled and str(sandbox) != "read-only")
+            else None
+        )
+        actual_alias = chosen_alias
+        try:
+            rc, captured_tid = codex_routed_bin.run_supervised_codex(
+                cmd,
+                env=env,
+                capture_thread_for=capture_spec,
+                cwd=str(root),
+                input_bytes=prompt_text.encode("utf-8"),
+            )
+            if captured_tid and chosen_alias:
+                owner = acct_router.lookup_thread_account(captured_tid, accounts_root=accounts_root) or {}
+                actual_alias = str(owner.get("alias") or chosen_alias)
+                print(
+                    f"[loop-codex] thread_id={captured_tid} pinned to alias={actual_alias}",
+                    file=sys.stderr,
+                )
+        finally:
+            if res_id:
+                acct_router.release_reservation(accounts_root, res_id)
+                res_id = None
+            for _al in {chosen_alias, actual_alias}:
+                if _al:
+                    acct_router.invalidate_cache(accounts_root, _al)
+
+        if rc == 0 or attempt_idx >= max_failover_attempts or not chosen_alias:
+            return rc
+
+        # Mid-run quota exhaustion failover: if run_supervised_codex could not replay pre-work
+        # (e.g. account exhausted mid-audit or before editing any file), automatically switch
+        # to another available account when disk state is clean or sandbox is read-only.
+        exhausted_now = (
+            acct_router.is_alias_quota_exhausted(accounts_root, actual_alias)
+            or acct_router.is_alias_quota_exhausted(accounts_root, chosen_alias)
+        )
+        if not exhausted_now:
+            return rc
+        override = acct_router.get_manual_override(accounts_root)
+        if override and str(override.get("mode") or "").lower() == "strict":
+            return rc
+        safe_to_retry = (
+            str(sandbox) == "read-only"
+            or (pre_fp is not None and _snapshot_git_worktree_fingerprint(root) == pre_fp)
+        )
+        if not safe_to_retry:
             print(
-                f"[loop-codex] thread_id={captured_tid} pinned to alias={owner.get('alias') or chosen_alias}",
+                f"[loop-codex] account '{actual_alias}' hit usage limit after modifying workspace files; "
+                f"marked exhausted so the next call automatically switches to another account.",
                 file=sys.stderr,
             )
-        return rc
-    finally:
-        if res_id:
-            acct_router.release_reservation(accounts_root, res_id)
-        if chosen_alias:
-            acct_router.invalidate_cache(accounts_root, chosen_alias)
+            return rc
+
+        excluded_aliases.update(a for a in (chosen_alias, actual_alias) if a)
+        if out_md_path is not None and out_md_path.is_file():
+            try:
+                out_md_path.unlink()
+            except OSError:
+                pass
+        try:
+            routing, res_id = resolve_loop_codex_routing(
+                st_snap,
+                use_cache=True,
+                dry_run_backup=bool(args.dry_run_backup),
+                reserve=True,
+                accounts_root=accounts_root,
+                allow_paper_truth_audit=(lt == "paper"),
+                excluded_aliases=excluded_aliases,
+            )
+        except Exception:
+            return rc
+        sel = (routing or {}).get("selected")
+        if not sel or not sel.get("codex_home") or str(sel.get("alias") or "") in excluded_aliases:
+            if res_id:
+                acct_router.release_reservation(accounts_root, res_id)
+                res_id = None
+            return rc
+        next_home = Path(str(sel["codex_home"]))
+        if not next_home.is_dir() or not (next_home / "auth.json").is_file():
+            if res_id:
+                acct_router.release_reservation(accounts_root, res_id)
+                res_id = None
+            return rc
+        next_alias = str(sel.get("alias") or "")
+        print(
+            f"[loop-codex] account '{chosen_alias}' exhausted mid-run; automatically switching to '{next_alias}'",
+            file=sys.stderr,
+        )
+        if routing is not None and not routing.get("skipped"):
+            merge_codex_routing_state(
+                root,
+                routing,
+                loop_type=lt,
+                expected_round=expected_round,
+                expected_loop_id=expected_loop_id,
+                expected_state_version=expected_ver,
+            )
+        chosen_alias = next_alias
+        chosen_home = str(next_home)
+        chosen_email = sel.get("email")
 
 
 def cmd_run_cycle(args: argparse.Namespace) -> int:

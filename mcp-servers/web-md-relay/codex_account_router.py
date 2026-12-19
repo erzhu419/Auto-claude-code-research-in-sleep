@@ -1217,6 +1217,16 @@ def mark_quota_exhausted(root: Path, alias: str, *, reset_at: Optional[float] = 
         _atomic_write_json(get_state_dir(root) / "quota_exhausted.json", holds)
 
 
+def is_alias_quota_exhausted(root: Path, alias: str, *, now: Optional[float] = None) -> bool:
+    """Return True if alias currently holds an active quota-exhaustion suppression."""
+    clean = str(alias or "").strip()
+    if not clean:
+        return False
+    t_now = time.time() if now is None else float(now)
+    with pool_lock(root):
+        return clean in _quota_holds_unlocked(root, t_now)
+
+
 def _excluded_quota_aliases_unlocked(
     root: Path, snaps: Sequence[AccountSnapshot], excluded: set[str]
 ) -> set[str]:

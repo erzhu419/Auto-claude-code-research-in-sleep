@@ -194,3 +194,123 @@ def test_user_interrupt_never_retries_a_quota_diagnostic(tmp_path):
         proc.send_signal(signal.SIGTERM)
         assert proc.wait(timeout=3) == 128 + signal.SIGTERM
     assert len((tmp_path / "calls").read_text().splitlines()) == 1
+
+
+def test_loop_controller_run_codex_midrun_quota_exhaustion_auto_switches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mid-run usage_limit_reached in loop_controller.run-codex auto-switches to another account when read-only
+    or when workspace files are untouched, and preserves partial edits when workspace-write already modified files."""
+    import loop_controller  # noqa: E402
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    subprocess.run(["git", "-C", str(proj), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(proj), "config", "user.email", "t@example.test"], check=True)
+    subprocess.run(["git", "-C", str(proj), "config", "user.name", "Test"], check=True)
+    (proj / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(proj), "add", "app.py"], check=True)
+    subprocess.run(["git", "-C", str(proj), "commit", "-q", "-m", "init"], check=True)
+
+    pool = tmp_path / "pool"
+    entries = {}
+    now = time.time()
+    for alias in ("acct-a", "acct-b"):
+        home = pool / alias
+        home.mkdir(parents=True)
+        (home / "auth.json").write_text("{}", encoding="utf-8")
+        entries[alias] = router.AccountSnapshot(
+            alias=alias,
+            codex_home=str(home),
+            email=f"{alias}@example.test",
+            account_id=f"aid-{alias}",
+            plan_type="pro",
+            ordinary_usage_allowed=True,
+            primary_used_pct=10.0 if alias == "acct-a" else 20.0,
+            primary_window_mins=10080,
+            primary_resets_at=int(now + 86400),
+            fetched_at=now,
+        ).to_dict()
+    router.set_manual_override("acct-a", accounts_root=pool, mode="priority")
+    state_dir = router.get_state_dir(pool)
+    (state_dir / "quota_cache.json").write_text(json.dumps({"entries": entries, "generations": {}}), encoding="utf-8")
+
+    # Fake codex binary: acct-a emits tool work (so codex_routed_bin cannot pre-work replay),
+    # optionally mutates app.py when MUTATE=1, then hits usage_limit_reached; acct-b succeeds.
+    fake_bin = tmp_path / "fake_codex"
+    fake_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "alias = Path(os.environ['CODEX_HOME']).name\n"
+        "_ = sys.stdin.buffer.read()\n"
+        "out_p = sys.argv[sys.argv.index('-o') + 1] if '-o' in sys.argv else None\n"
+        "with open(os.environ['LOG_FILE'], 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(alias + '\\n')\n"
+        "print(json.dumps({'type': 'thread.started', 'thread_id': 'tid-' + alias}), flush=True)\n"
+        "print(json.dumps({'type': 'turn.started'}), flush=True)\n"
+        "print(json.dumps({'type': 'item.started', 'item': {'type': 'command_execution'}}), flush=True)\n"
+        "if alias == 'acct-a':\n"
+        "    if os.environ.get('MUTATE') == '1':\n"
+        "        Path(os.environ['PROJ_DIR'], 'app.py').write_text('x = 2\\n', encoding='utf-8')\n"
+        "    print(json.dumps({'type': 'error', 'message': \"You've hit your usage limit.\"}), flush=True)\n"
+        "    print(json.dumps({'type': 'turn.failed', 'error': {'code': 'usage_limit_reached'}}), flush=True)\n"
+        "    sys.exit(7)\n"
+        "if out_p:\n"
+        "    Path(out_p).write_text('PASS from ' + alias + '\\n', encoding='utf-8')\n"
+        "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'PASS'}}), flush=True)\n"
+        "print(json.dumps({'type': 'turn.completed'}), flush=True)\n",
+        encoding="utf-8",
+    )
+    fake_bin.chmod(0o700)
+
+    log_file = tmp_path / "invocations.log"
+    prompt_file = tmp_path / "prompt.md"
+    prompt_file.write_text("Audit this repository in English.\n", encoding="utf-8")
+    out_md = tmp_path / "audit_out.md"
+
+    monkeypatch.setenv("CODEX_REAL_BIN", str(fake_bin))
+    monkeypatch.setenv("CODEX_ACCOUNTS_ROOT", str(pool))
+    monkeypatch.setenv("LOG_FILE", str(log_file))
+    monkeypatch.setenv("PROJ_DIR", str(proj))
+    monkeypatch.delenv("CODEX_ROUTER_DISABLED", raising=False)
+    monkeypatch.setattr(router, "probe_account", lambda alias, home, timeout=20.0: router.AccountSnapshot.from_dict(entries[alias]))
+
+    assert loop_controller.main(["configure", str(proj), "--loop-type", "code", "--max-rounds", "5"]) == 0
+    assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "r1"]) == 0
+
+    # 1. Read-only audit: acct-a exhausts mid-run AFTER tool start -> automatically switches to acct-b and succeeds!
+    monkeypatch.setenv("MUTATE", "0")
+    rc_ro = loop_controller.main([
+        "run-codex", str(proj), "--loop-type", "code",
+        "--prompt-file", str(prompt_file), "-o", str(out_md),
+        "--sandbox", "read-only",
+    ])
+    assert rc_ro == 0
+    assert log_file.read_text(encoding="utf-8").splitlines() == ["acct-a", "acct-b"]
+    assert "PASS from acct-b" in out_md.read_text(encoding="utf-8")
+
+    # 2. Workspace-write that already mutated app.py before hitting usage_limit_reached:
+    #    MUST NOT blindly replay over partial edits, and MUST mark acct-a exhausted so next call goes straight to acct-b!
+    (state_dir / "quota_exhausted.json").unlink(missing_ok=True)
+    log_file.unlink()
+    monkeypatch.setenv("MUTATE", "1")
+    rc_ww = loop_controller.main([
+        "run-codex", str(proj), "--loop-type", "code",
+        "--prompt-file", str(prompt_file), "-o", str(out_md),
+        "--sandbox", "workspace-write",
+    ])
+    assert rc_ww == 7
+    assert log_file.read_text(encoding="utf-8").splitlines() == ["acct-a"]
+    assert (proj / "app.py").read_text(encoding="utf-8") == "x = 2\n"
+    assert router.is_alias_quota_exhausted(pool, "acct-a") is True
+
+    # Immediate follow-up call automatically lands on acct-b without touching exhausted acct-a!
+    rc_next = loop_controller.main([
+        "run-codex", str(proj), "--loop-type", "code",
+        "--prompt-file", str(prompt_file), "-o", str(out_md),
+        "--sandbox", "workspace-write",
+    ])
+    assert rc_next == 0
+    assert log_file.read_text(encoding="utf-8").splitlines() == ["acct-a", "acct-b"]
+

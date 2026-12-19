@@ -6169,7 +6169,7 @@ def test_chatgpt_web_follows_tui_top_manual_override_and_profile_mapping(
     assert hub._pick_client(site="chatgpt", preferred_model="6.3 Astra Pro").client_id == "prof-b"
 
     # 4. Active tui-top manual_override pinning an eligible ChatGPT Web account (acct-a with 32% < acct-b 91%)
-    #    STILL honors the operator's explicit manual choice!
+    #    STILL honors the operator's explicit manual choice while acct-a has free quota remaining!
     mo_file.write_text(
         json.dumps({
             "pin_id": "pin-a",
@@ -6182,6 +6182,24 @@ def test_chatgpt_web_follows_tui_top_manual_override_and_profile_mapping(
         }),
         encoding="utf-8",
     )
+    assert hub._pick_client(site="chatgpt", preferred_model="6.3 Astra Pro").client_id == "prof-a"
+
+    # 4b. When pinned acct-a runs out of free quota (0% in quota_cache OR active quota_exhausted.json hold),
+    #     ChatGPT Web in priority mode MUST automatically switch to acct-b!
+    _write_quota(a_used=100.0, b_used=9.0, c_used=5.0)
+    assert hub.get_active_manual_override("chatgpt")["matched_quota_exhausted"] is True
+    assert hub.get_active_manual_override("chatgpt")["active_for_chatgpt_web"] is False
+    assert hub._pick_client(site="chatgpt", preferred_model="6.3 Astra Pro").client_id == "prof-b"
+    snap_ex = hub.status_snapshot()
+    assert snap_ex["chatgpt_web_routing"]["account_alias"] == "acct-b"
+    assert "quota exhausted" in snap_ex["chatgpt_web_routing"]["reason"]
+
+    # Also verify active quota_exhausted.json hold triggers instant spillover even before quota_cache refreshes
+    _write_quota(a_used=68.0, b_used=9.0, c_used=5.0)
+    ex_file = qc_file.parent / "quota_exhausted.json"
+    ex_file.write_text(json.dumps({"acct-a": {"until": time.time() + 180.0}}), encoding="utf-8")
+    assert hub._pick_client(site="chatgpt", preferred_model="6.3 Astra Pro").client_id == "prof-b"
+    ex_file.unlink()
     assert hub._pick_client(site="chatgpt", preferred_model="6.3 Astra Pro").client_id == "prof-a"
 
     # Pin acct-b (mode=priority) and verify status_snapshot + isolation invariants

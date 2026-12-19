@@ -55,6 +55,7 @@ PROFILE_COOLDOWNS_FILE = STATE_DIR / "profile_cooldowns.json"
 PROFILE_ACCOUNTS_FILE: Path | None = None
 CODEX_MANUAL_OVERRIDE_FILE: Path | None = None
 CODEX_QUOTA_CACHE_FILE: Path | None = None
+CODEX_QUOTA_EXHAUSTED_FILE: Path | None = None
 DEFAULT_PROFILE_COOLDOWN_SEC = 3 * 3600.0
 GEMINI_REFUSAL_COOLDOWN_SEC = float(
     os.environ.get("WEB_MD_RELAY_GEMINI_REFUSAL_COOLDOWN_SEC", str(24 * 3600.0))
@@ -100,6 +101,48 @@ def _codex_quota_cache_file() -> Path:
         os.environ.get("CODEX_ACCOUNTS_ROOT", str(Path.home() / ".codex-accounts"))
     ).expanduser()
     return accounts_root / "_router_state" / "quota_cache.json"
+
+
+def _codex_quota_exhausted_file() -> Path:
+    if CODEX_QUOTA_EXHAUSTED_FILE is not None:
+        return CODEX_QUOTA_EXHAUSTED_FILE
+    if CODEX_QUOTA_CACHE_FILE is not None:
+        return CODEX_QUOTA_CACHE_FILE.parent / "quota_exhausted.json"
+    env_ex = os.environ.get("WEB_MD_RELAY_QUOTA_EXHAUSTED_FILE", "").strip()
+    if env_ex:
+        return Path(env_ex).expanduser()
+    accounts_root = Path(
+        os.environ.get("CODEX_ACCOUNTS_ROOT", str(Path.home() / ".codex-accounts"))
+    ).expanduser()
+    return accounts_root / "_router_state" / "quota_exhausted.json"
+
+
+def read_codex_quota_exhausted(now: float | None = None) -> set[str]:
+    """Return lowercase aliases currently holding an unexpired quota_exhausted.json hold."""
+    path = _codex_quota_exhausted_file()
+    if not path.is_file():
+        return set()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(raw, dict):
+        return set()
+    cur_now = time.time() if now is None else float(now)
+    held: set[str] = set()
+    for alias, entry in raw.items():
+        if not isinstance(entry, dict):
+            continue
+        until = entry.get("until")
+        if (
+            isinstance(until, (int, float))
+            and not isinstance(until, bool)
+            and cur_now < float(until) <= cur_now + 3600.0
+        ):
+            clean = str(alias or "").strip().lower()
+            if clean:
+                held.add(clean)
+    return held
 
 
 def _extract_remaining_quota_pct(entry: dict[str, Any]) -> tuple[float | None, float | None]:
@@ -1505,20 +1548,50 @@ class RelayHub:
         self,
         client_id: str,
         quota_cache: dict[str, dict[str, Any]] | None = None,
+        exhausted_holds: set[str] | None = None,
     ) -> dict[str, Any] | None:
         rec = self.profile_accounts.get(client_id)
         if not isinstance(rec, dict):
             return None
         qc = quota_cache if quota_cache is not None else read_codex_quota_cache()
-        if not qc:
-            return None
+        holds = exhausted_holds if exhausted_holds is not None else read_codex_quota_exhausted()
         alias_s = str(rec.get("alias") or "").strip().lower()
         email_s = str(rec.get("email") or "").strip().lower()
+        base: dict[str, Any] | None = None
         if alias_s and f"alias:{alias_s}" in qc:
-            return qc[f"alias:{alias_s}"]
-        if email_s and f"email:{email_s}" in qc:
-            return qc[f"email:{email_s}"]
-        return None
+            base = dict(qc[f"alias:{alias_s}"])
+        elif email_s and f"email:{email_s}" in qc:
+            base = dict(qc[f"email:{email_s}"])
+        if alias_s and alias_s in holds:
+            if base is None:
+                return {
+                    "alias": rec.get("alias"),
+                    "email": rec.get("email"),
+                    "remaining_pct": 0.0,
+                    "used_pct": 100.0,
+                    "ordinary_usage_allowed": False,
+                    "quota_exhausted_hold": True,
+                }
+            base["remaining_pct"] = 0.0
+            base["quota_exhausted_hold"] = True
+        return base
+
+    def is_profile_quota_exhausted(
+        self,
+        client_id: str,
+        *,
+        quota_cache: dict[str, dict[str, Any]] | None = None,
+        exhausted_holds: set[str] | None = None,
+    ) -> bool:
+        qinfo = self.get_profile_quota_info(
+            client_id, quota_cache=quota_cache, exhausted_holds=exhausted_holds
+        )
+        if not qinfo:
+            return False
+        if qinfo.get("quota_exhausted_hold") or qinfo.get("ordinary_usage_allowed") is False:
+            return True
+        rem = qinfo.get("remaining_pct")
+        return rem is not None and float(rem) < 1.0
 
     def match_profile_for_account(
         self,
@@ -1564,12 +1637,15 @@ class RelayHub:
         matched_cooled = bool(
             matched_cid and self.get_profile_cooldown(matched_cid, "chatgpt") is not None
         )
+        matched_quota_exhausted = bool(
+            matched_cid and self.is_profile_quota_exhausted(matched_cid)
+        )
         mode = str(mo.get("mode") or "priority").lower()
         active_for_web = bool(
             matched_cid
             and matched_online
             and matched_has_chatgpt
-            and (mode == "strict" or not matched_cooled)
+            and (mode == "strict" or (not matched_cooled and not matched_quota_exhausted))
         )
         return {
             **mo,
@@ -1577,6 +1653,7 @@ class RelayHub:
             "matched_online": matched_online,
             "matched_has_chatgpt_tab": matched_has_chatgpt,
             "matched_cooled": matched_cooled,
+            "matched_quota_exhausted": matched_quota_exhausted,
             "active_for_chatgpt_web": active_for_web,
         }
 
@@ -1590,13 +1667,14 @@ class RelayHub:
         busy: int,
         mo: dict[str, Any] | None,
         quota_cache: dict[str, dict[str, Any]],
+        exhausted_holds: set[str] | None = None,
         pool_configured: bool,
     ) -> tuple[Any, ...]:
         """Rank ChatGPT Web profiles:
         1. Eligible ChatGPT-Web-pool profiles beat unmapped/disabled profiles when a pool is configured.
-        2. Active tui-top manual_override (when the selected account IS in the ChatGPT Web pool) wins first.
-        3. Otherwise (AUTO mode, OR tui-top selected an account not added to ChatGPT Web, OR priority spillover),
-           the account with the HIGHEST remaining free quota in quota_cache.json wins!
+        2. Profiles with remaining free quota (>= 1%) beat exhausted (0% / held) profiles so an exhausted
+           account automatically switches to another healthy account even in tui-top priority mode.
+        3. Active tui-top manual_override (when enrolled & not exhausted) wins first; otherwise highest remaining quota wins!
         """
         has_site = 1 if site_tabs else 0
         in_web_pool = 1 if (not pool_configured or self.is_profile_chatgpt_web_enabled(c.client_id)) else 0
@@ -1607,7 +1685,20 @@ class RelayHub:
             manual_cid and in_web_pool and c.client_id == manual_cid
         )
         manual_match = 1 if manual_active_eligible else 0
-        qinfo = self.get_profile_quota_info(c.client_id, quota_cache=quota_cache) if in_web_pool else None
+        qinfo = (
+            self.get_profile_quota_info(c.client_id, quota_cache=quota_cache, exhausted_holds=exhausted_holds)
+            if in_web_pool
+            else None
+        )
+        quota_exhausted = bool(
+            qinfo is not None
+            and (
+                qinfo.get("quota_exhausted_hold")
+                or qinfo.get("ordinary_usage_allowed") is False
+                or (qinfo.get("remaining_pct") is not None and float(qinfo["remaining_pct"]) < 1.0)
+            )
+        )
+        quota_available = 0 if quota_exhausted else 1
         has_quota = 1 if (qinfo is not None and qinfo.get("remaining_pct") is not None) else 0
         quota_rem = float(qinfo["remaining_pct"]) if has_quota and qinfo is not None else -1.0
         specific = sum(1 for t in site_tabs if is_specific_conversation_url(t.get("url")))
@@ -1619,6 +1710,7 @@ class RelayHub:
                 non_cooled,
                 in_web_pool,
                 model_not_missing,
+                quota_available,
                 has_quota,
                 quota_rem,
                 model_aff,
@@ -1632,6 +1724,7 @@ class RelayHub:
             non_cooled,
             in_web_pool,
             model_not_missing,
+            quota_available,
             manual_match,
             has_quota,
             quota_rem,
@@ -1719,6 +1812,7 @@ class RelayHub:
         is_gpt = site.lower() == "chatgpt"
         mo = self.get_active_manual_override(site) if is_gpt else None
         quota_cache = read_codex_quota_cache() if is_gpt else {}
+        exhausted_holds = read_codex_quota_exhausted() if is_gpt else set()
         pool_configured = self.has_configured_chatgpt_web_pool() if is_gpt else False
         cands: list[tuple[tuple[Any, ...], str]] = []
         for c in self._active_clients():
@@ -1741,6 +1835,7 @@ class RelayHub:
                     busy=0,
                     mo=mo,
                     quota_cache=quota_cache,
+                    exhausted_holds=exhausted_holds,
                     pool_configured=pool_configured,
                 )
             else:
@@ -1854,6 +1949,7 @@ class RelayHub:
             is_gpt = str(want_site).lower() == "chatgpt"
             mo = self.get_active_manual_override(want_site) if is_gpt else None
             quota_cache = read_codex_quota_cache() if is_gpt else {}
+            exhausted_holds = read_codex_quota_exhausted() if is_gpt else set()
             pool_configured = self.has_configured_chatgpt_web_pool() if is_gpt else False
 
             def _site_score(c: ExtClient) -> tuple[Any, ...]:
@@ -1871,6 +1967,7 @@ class RelayHub:
                         busy=busy,
                         mo=mo,
                         quota_cache=quota_cache,
+                        exhausted_holds=exhausted_holds,
                         pool_configured=pool_configured,
                     )
                 specific = sum(1 for t in site_tabs if is_specific_conversation_url(t.get("url")))
@@ -4760,6 +4857,7 @@ class RelayHub:
         recent = sorted(self.jobs.values(), key=lambda j: j.created_at, reverse=True)[:10]
         manual_override = self.get_active_manual_override("chatgpt")
         quota_cache = read_codex_quota_cache()
+        exhausted_holds = read_codex_quota_exhausted()
         active_mo_cid = (
             manual_override.get("matched_client_id")
             if (manual_override and manual_override.get("active_for_chatgpt_web"))
@@ -4774,15 +4872,24 @@ class RelayHub:
                 preferred_model=CHATGPT_WEB_MODEL,
             )
             best_map = self.profile_accounts.get(best_gpt.client_id) or {}
-            best_q = self.get_profile_quota_info(best_gpt.client_id, quota_cache=quota_cache)
+            best_q = self.get_profile_quota_info(
+                best_gpt.client_id, quota_cache=quota_cache, exhausted_holds=exhausted_holds
+            )
             if active_mo_cid and best_gpt.client_id == active_mo_cid:
                 route_reason = f"manual_override ({manual_override.get('mode', 'priority')})"
             elif manual_override and not manual_override.get("active_for_chatgpt_web"):
                 mo_alias = manual_override.get("alias") or "?"
+                why_skip = (
+                    "quota exhausted"
+                    if manual_override.get("matched_quota_exhausted")
+                    else "cooled down"
+                    if manual_override.get("matched_cooled")
+                    else "not eligible in ChatGPT Web pool"
+                )
                 route_reason = (
-                    f"highest_remaining_quota (manual_override '{mo_alias}' not eligible in ChatGPT Web pool)"
+                    f"highest_remaining_quota (manual_override '{mo_alias}' {why_skip})"
                     if best_q is not None
-                    else f"fallback_pool (manual_override '{mo_alias}' not eligible in ChatGPT Web pool)"
+                    else f"fallback_pool (manual_override '{mo_alias}' {why_skip})"
                 )
             elif best_q is not None:
                 route_reason = "highest_remaining_quota (auto)"
@@ -4817,10 +4924,20 @@ class RelayHub:
                     "account_email": (self.profile_accounts.get(c.client_id) or {}).get("email"),
                     "chatgpt_web_enabled": self.is_profile_chatgpt_web_enabled(c.client_id),
                     "quota_remaining_pct": (
-                        (self.get_profile_quota_info(c.client_id, quota_cache=quota_cache) or {}).get("remaining_pct")
+                        (
+                            self.get_profile_quota_info(
+                                c.client_id, quota_cache=quota_cache, exhausted_holds=exhausted_holds
+                            )
+                            or {}
+                        ).get("remaining_pct")
                     ),
                     "quota_used_pct": (
-                        (self.get_profile_quota_info(c.client_id, quota_cache=quota_cache) or {}).get("used_pct")
+                        (
+                            self.get_profile_quota_info(
+                                c.client_id, quota_cache=quota_cache, exhausted_holds=exhausted_holds
+                            )
+                            or {}
+                        ).get("used_pct")
                     ),
                     "manual_override_active": bool(active_mo_cid and c.client_id == active_mo_cid),
                     "astra_pro_guard": c.info.get("astra_pro_guard") is True,
