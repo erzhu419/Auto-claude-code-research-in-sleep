@@ -1121,6 +1121,97 @@ def maybe_prepend_repo_context(
     return new_prompt, ctx, True
 
 
+_TEXT_ATTACHMENT_SUFFIXES = {
+    ".md", ".markdown", ".txt", ".rst", ".tex", ".json", ".yaml", ".yml", ".toml", ".py", ".sh",
+}
+
+
+def _is_skipped_artifact_path(raw: str | Path | None) -> bool:
+    """Return True if raw points inside an Antigravity brain/ or .aris/ scratch directory."""
+    if not raw:
+        return False
+    try:
+        p_posix = normalize_local_path(str(raw)).as_posix().lower()
+    except Exception:
+        p_posix = str(raw).replace("\\", "/").lower()
+    return any(marker in p_posix for marker in _SKIP_REPO_DISCOVERY_MARKERS)
+
+
+def _attachments_contain_repo_url(md_files: list[str], *, max_bytes_per_file: int = 262144) -> bool:
+    """Inspect attached text/Markdown files for an explicit Git repository URL."""
+    for raw in md_files:
+        if not raw:
+            continue
+        try:
+            p = normalize_local_path(str(raw))
+        except Exception:
+            continue
+        if p.suffix.lower() not in _TEXT_ATTACHMENT_SUFFIXES or not p.is_file():
+            continue
+        try:
+            with p.open("rb") as fh:
+                chunk = fh.read(max_bytes_per_file)
+            text = chunk.decode("utf-8", errors="ignore")
+        except Exception:
+            continue
+        if _PROMPT_REPO_URL_RE.search(text):
+            return True
+    return False
+
+
+def validate_repo_context_guard(
+    *,
+    prompt: str,
+    md_files: list[str],
+    output_md: str | None,
+    explicit_repo_dir: str | None,
+    repo_context: dict[str, Any] | None,
+    include_repo_context: bool,
+    has_attachments: bool,
+    review_root: Path | None,
+) -> str | None:
+    """Fail closed when sending scratch/brain artifacts without repo_dir or any repo URL.
+
+    Returns an optional non-blocking warning string (e.g. when local HEAD is ahead of origin),
+    or raises ``ValueError`` before queuing/sending when repo context would otherwise be silently dropped.
+    """
+    if not include_repo_context or review_root is not None:
+        return None
+    stripped = (prompt or "").strip()
+    has_explicit_url = bool(_PROMPT_REPO_URL_RE.search(stripped)) or _attachments_contain_repo_url(md_files)
+    if explicit_repo_dir and repo_context is None and not has_explicit_url:
+        raise ValueError(
+            f"Explicit repo_dir={explicit_repo_dir!r} did not resolve to a Git repository with a valid "
+            "origin remote, and neither prompt nor attached files contain a repository URL. "
+            "Pass the project Git root in repo_dir, include the GitHub/GitLab URL explicitly, "
+            "or pass include_repo_context=false for non-repository documents."
+        )
+    if repo_context is not None:
+        if repo_context.get("unpushed_hint"):
+            branch = repo_context.get("branch") or "HEAD"
+            commit = repo_context.get("commit") or ""
+            return (
+                f"Local HEAD ({branch}@{commit}) appears ahead of origin/{branch}; "
+                "push committed changes so the web reviewer can inspect the latest remote commits."
+            )
+        return None
+    if has_explicit_url:
+        return None
+    has_skipped_artifact = any(_is_skipped_artifact_path(p) for p in [*md_files, output_md] if p)
+    if has_skipped_artifact and not explicit_repo_dir and (has_attachments or len(stripped) >= 120):
+        raise ValueError(
+            "Refusing to send artifact/scratch document(s) without repository context: "
+            "input/output files live under a skipped artifact directory (e.g. .gemini/antigravity/brain/), "
+            "repo_dir was omitted, and neither prompt nor attached files contain a Git repository URL. "
+            "Fix by: (1) saving project plans inside your project Git repo and pushing HEAD, "
+            "(2) passing repo_dir='<project_root>', "
+            "(3) including the GitHub/GitLab repo URL + branch + pushed commit SHA (plus original conception, "
+            "verbatim external data/video URLs, and concrete prior-work contrasts for fresh-thread plans), OR "
+            "(4) passing include_repo_context=false explicitly ONLY for genuinely non-repository documents."
+        )
+    return None
+
+
 # ─── Relay State & Job Manager ───────────────────────────────────────────────
 
 @dataclass
@@ -1182,6 +1273,7 @@ class RelayJob:
     backup_link_requested: bool = False
     repo_context: dict[str, Any] | None = None
     repo_context_injected: bool = False
+    repo_context_warning: str | None = None
     in_place_model_upgraded: bool = False
     delivery_mode: str | None = None
     phase_detail: str = ""
@@ -1259,6 +1351,7 @@ class RelayJob:
             "backup_link_requested": self.backup_link_requested,
             "repo_context": self.repo_context,
             "repo_context_injected": self.repo_context_injected,
+            "repo_context_warning": self.repo_context_warning,
             "in_place_model_upgraded": self.in_place_model_upgraded,
             "target": self.target,
             "mode": self.mode,
@@ -2080,6 +2173,7 @@ class RelayHub:
                     backup_link_requested=bool(d.get("backup_link_requested", False)),
                     repo_context=d.get("repo_context"),
                     repo_context_injected=bool(d.get("repo_context_injected", False)),
+                    repo_context_warning=d.get("repo_context_warning"),
                     in_place_model_upgraded=bool(d.get("in_place_model_upgraded", False)),
                     delivery_mode=d.get("delivery_mode"),
                     phase_detail=d.get("phase_detail", ""),
@@ -3943,6 +4037,7 @@ class RelayHub:
             "backup_link_requested": job.backup_link_requested,
             "repo_context": job.repo_context,
             "repo_context_injected": job.repo_context_injected,
+            "repo_context_warning": job.repo_context_warning,
             "thread_limit_reached": job.thread_limit_reached,
             "suggested_new_thread_url": job.suggested_new_thread_url,
             "target": job.target,
@@ -4069,6 +4164,7 @@ class RelayHub:
         prompt = str(req.get("prompt") or "")
         repo_context: dict[str, Any] | None = None
         repo_context_injected = False
+        repo_context_warning: str | None = None
         review_root = None
         if kind == "send":
             attachments = load_attachments(
@@ -4100,11 +4196,22 @@ class RelayHub:
                 alias=target.get("alias"),
             )
             if review_root is None:
+                include_repo_ctx = bool(req.get("include_repo_context", True))
                 prompt, repo_context, repo_context_injected = maybe_prepend_repo_context(
                     prompt,
                     candidate_paths=candidate_repo_paths,
                     has_attachments=bool(attachments),
-                    enabled=bool(req.get("include_repo_context", True)),
+                    enabled=include_repo_ctx,
+                )
+                repo_context_warning = validate_repo_context_guard(
+                    prompt=prompt,
+                    md_files=md_files,
+                    output_md=resolved_out,
+                    explicit_repo_dir=(str(req["repo_dir"]).strip() if req.get("repo_dir") else None),
+                    repo_context=repo_context,
+                    include_repo_context=include_repo_ctx,
+                    has_attachments=bool(attachments),
+                    review_root=review_root,
                 )
             if mode == "inline" and attachments:
                 prompt = build_inline_bundle(prompt, attachments)
@@ -4182,6 +4289,7 @@ class RelayHub:
             auto_retry_broken_downloads=bool(req.get("auto_retry_broken_downloads", True)),
             repo_context=repo_context,
             repo_context_injected=repo_context_injected,
+            repo_context_warning=repo_context_warning,
             _payload_attachments=attachments,
             _payload_bytes=payload_bytes,
             _review_root=review_root, _review_pin=pin,

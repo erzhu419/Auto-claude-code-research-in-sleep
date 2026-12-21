@@ -89,7 +89,10 @@ TOOLS: list[dict[str, Any]] = [
             "Gemini Web tab without stealing window focus or clipboard, and save the full "
             "Markdown reply (preserving LaTeX math, tables, code fences) to output_md. "
             "Async-safe for up to 40-minute Pro/Deep-Think runs: returns job_id immediately "
-            "(or after optional short wait_seconds), then use web_relay_poll until done=true."
+            "(or after optional short wait_seconds), then use web_relay_poll until done=true. "
+            "IMPORTANT: When sending files stored in a scratch/artifact folder (e.g. .gemini/antigravity/brain/), "
+            "pass repo_dir='<project_root>' (or include the GitHub/GitLab URL explicitly); otherwise sends are "
+            "refused unless include_repo_context=false is explicitly set for genuinely non-repository documents."
         ),
         "inputSchema": {
             "type": "object",
@@ -170,11 +173,11 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "include_repo_context": {
                     "type": "boolean",
-                    "description": "Optional automatic repository header outside Codex reviews. Codex reviews always include the verified GitHub URL and commit.",
+                    "description": "Default true. Auto-prepends [Repository Context: Repo | branch | commit] outside Codex reviews when prompt omits a repo URL. Codex reviews always include the verified GitHub URL and commit. Set include_repo_context=false explicitly ONLY for genuinely non-repository/personal documents when sending from brain/scratch folders without repo_dir.",
                 },
                 "repo_dir": {
                     "type": "string",
-                    "description": "Optional local Git repository directory path for automatic repository context header discovery (useful when sending files staged in a temporary/scratch directory).",
+                    "description": "Local Git repository root directory for automatic repository context header discovery. REQUIRED whenever md_files/output_md live in a scratch/artifact folder (e.g. .gemini/antigravity/brain/ or /tmp/) and the prompt/attachments omit a repository URL.",
                 },
                 "wait_seconds": {
                     "type": "number",

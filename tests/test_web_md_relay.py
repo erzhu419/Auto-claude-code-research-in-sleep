@@ -6311,6 +6311,231 @@ def test_chatgpt_web_follows_tui_top_manual_override_and_profile_mapping(
     assert clr["cleared"] is True and "prof-b" not in hub.profile_accounts
 
 
+def test_brain_artifact_repo_context_fail_closed_and_provenance_gates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify daemon fails closed on brain/ artifact sends lacking repo_dir & repo URL,
+    and verify ROADMAP provenance + check-web-package catch all 4 compaction-amnesia omissions."""
+    import subprocess
+
+    # 1. Prepare a demo Git project with origin remote + ORIGIN_GENESIS.md + early notes
+    proj = tmp_path / "demo_project"
+    proj.mkdir()
+    (proj / "md").mkdir()
+    (proj / "md" / "initial_notes.md").write_text("# Early brainstorm\n", encoding="utf-8")
+    (proj / "paper").mkdir()
+    genesis = proj / "paper" / "ORIGIN_GENESIS.md"
+    genesis.write_text("# Origin Genesis\nSparks 1-4 from initial conception.\n", encoding="utf-8")
+
+    def _git(*args: str) -> str:
+        r = subprocess.run(["git", "-C", str(proj), *args], capture_output=True, text=True, check=True)
+        return r.stdout.strip()
+
+    _git("init", "-q")
+    _git("config", "user.email", "tester@example.com")
+    _git("config", "user.name", "Tester")
+    _git("remote", "add", "origin", "https://github.com/demo-org/demo-research.git")
+    _git("add", ".")
+    _git("commit", "-q", "-m", "initial commit")
+    branch = _git("rev-parse", "--abbrev-ref", "HEAD")
+    head_full = _git("rev-parse", "HEAD")
+
+    # 2. Fake Antigravity brain/ artifact directory containing a plan with ZERO repo URL
+    brain_dir = tmp_path / ".gemini" / "antigravity" / "brain" / "conv-1234"
+    brain_dir.mkdir(parents=True)
+    brain_plan = brain_dir / "new_plan.md"
+    brain_plan.write_text(
+        "# Decoupled Plan\n\nWe mine Bilibili dashcam clips (Bilibili source) and compare against BaselineX.\n",
+        encoding="utf-8",
+    )
+    brain_out = brain_dir / "reviews" / "reply.md"
+
+    # 2a. Daemon fail-closed guard MUST reject brain/ artifact send with omitted repo_dir and no repo URL
+    with pytest.raises(ValueError, match="Refusing to send artifact/scratch document"):
+        daemon.validate_repo_context_guard(
+            prompt="Please critique this fresh research plan in extreme detail.",
+            md_files=[str(brain_plan)],
+            output_md=str(brain_out),
+            explicit_repo_dir=None,
+            repo_context=None,
+            include_repo_context=True,
+            has_attachments=True,
+            review_root=None,
+        )
+
+    # 2b. Explicit invalid non-git repo_dir without repo URL MUST also fail closed
+    not_git = tmp_path / "plain_dir"
+    not_git.mkdir()
+    with pytest.raises(ValueError, match="Explicit repo_dir="):
+        daemon.validate_repo_context_guard(
+            prompt="Please critique this plan.",
+            md_files=[str(brain_plan)],
+            output_md=str(brain_out),
+            explicit_repo_dir=str(not_git),
+            repo_context=None,
+            include_repo_context=True,
+            has_attachments=True,
+            review_root=None,
+        )
+
+    # 2c. Explicit opt-out (include_repo_context=False) allows genuinely non-repository brain/ docs
+    assert (
+        daemon.validate_repo_context_guard(
+            prompt="Personal note review.",
+            md_files=[str(brain_plan)],
+            output_md=str(brain_out),
+            explicit_repo_dir=None,
+            repo_context=None,
+            include_repo_context=False,
+            has_attachments=True,
+            review_root=None,
+        )
+        is None
+    )
+
+    # 2d. Passing valid repo_dir injects repo context and returns unpushed warning until pushed
+    p_inj, ctx_inj, did_inj = daemon.maybe_prepend_repo_context(
+        "Please critique this fresh research plan.",
+        candidate_paths=[str(proj), str(brain_plan), str(brain_out)],
+        has_attachments=True,
+        enabled=True,
+    )
+    assert did_inj is True and ctx_inj and ctx_inj["repo_url"] == "https://github.com/demo-org/demo-research"
+    warn_unpushed = daemon.validate_repo_context_guard(
+        prompt=p_inj,
+        md_files=[str(brain_plan)],
+        output_md=str(brain_out),
+        explicit_repo_dir=str(proj),
+        repo_context=ctx_inj,
+        include_repo_context=True,
+        has_attachments=True,
+        review_root=None,
+    )
+    assert warn_unpushed and "ahead of origin" in warn_unpushed
+
+    # Sync remote tracking ref -> warning clears
+    _git("update-ref", f"refs/remotes/origin/{branch}", head_full)
+    p_inj2, ctx_inj2, _ = daemon.maybe_prepend_repo_context(
+        "Please critique this fresh research plan.",
+        candidate_paths=[str(proj), str(brain_plan)],
+        has_attachments=True,
+        enabled=True,
+    )
+    assert (
+        daemon.validate_repo_context_guard(
+            prompt=p_inj2,
+            md_files=[str(brain_plan)],
+            output_md=str(brain_out),
+            explicit_repo_dir=str(proj),
+            repo_context=ctx_inj2,
+            include_repo_context=True,
+            has_attachments=True,
+            review_root=None,
+        )
+        is None
+    )
+
+    # 2e. Brain/ doc that explicitly contains a GitHub URL inside the attached Markdown is allowed
+    brain_plan_with_url = brain_dir / "plan_with_url.md"
+    brain_plan_with_url.write_text(
+        "# Plan\nRepo: https://github.com/demo-org/demo-research\n",
+        encoding="utf-8",
+    )
+    assert (
+        daemon.validate_repo_context_guard(
+            prompt="Please critique the attached plan.",
+            md_files=[str(brain_plan_with_url)],
+            output_md=str(brain_out),
+            explicit_repo_dir=None,
+            repo_context=None,
+            include_repo_context=True,
+            has_attachments=True,
+            review_root=None,
+        )
+        is None
+    )
+
+    # 3. workflow_init auto-populates ROADMAP.md with GitHub repo URL + discovered ORIGIN_GENESIS.md
+    import loop_controller
+    import workflow_init
+
+    discovered = workflow_init.discover_origin_docs(proj)
+    assert discovered and discovered[0] == "paper/ORIGIN_GENESIS.md"
+    assert "md/initial_notes.md" in discovered
+
+    rc_init = workflow_init.main(["init", str(proj)])
+    assert rc_init == 0
+    roadmap_text = (proj / "workflow" / "ROADMAP.md").read_text(encoding="utf-8")
+    assert "https://github.com/demo-org/demo-research" in roadmap_text
+    assert "paper/ORIGIN_GENESIS.md" in roadmap_text
+    assert "External Data / Video / Benchmark URLs" in roadmap_text
+
+    # 4. loop_controller.inspect_roadmap_provenance flags unfilled placeholders & injects Section 0.2
+    prov = loop_controller.inspect_roadmap_provenance(proj)
+    assert prov["exists"] is True and prov["has_repo_url"] is True
+    assert prov["ok"] is False and len(prov["unfilled_placeholders"]) >= 3
+
+    rc_cfg = loop_controller.main(["configure", str(proj), "--loop-type", "code", "--max-rounds", "5"])
+    assert rc_cfg == 0
+    st = json.loads((proj / "workflow" / "loop_state_code.json").read_text(encoding="utf-8"))
+    inj_md = loop_controller.build_round_prompt_injection(
+        proj,
+        st,
+        round_num=1,
+        batch_info={"stage": "03_diagnosis", "batch_name": "batch_001_test", "paths": {"batch_dir": str(proj / "workflow")}},
+    )
+    assert "ACTION REQUIRED — Populate Missing `workflow/ROADMAP.md` Provenance Anchors" in inj_md
+
+    # 5. check-web-package catches all 4 omissions on the bad brain/ plan (exit 2)
+    bad_res = loop_controller.evaluate_web_package_preflight(
+        proj,
+        docs=[str(brain_plan)],
+        fresh_thread=True,
+        require_pushed=True,
+    )
+    assert bad_res["allowed"] is False
+    joined_bad = "\n".join(bad_res["blocking_issues"])
+    assert "doc_in_scratch_artifact_dir" in joined_bad
+    assert "missing_repo_url_in_package" in joined_bad
+    assert "external_source_missing_url (bilibili)" in joined_bad
+    assert "missing_origin_conception_arc" in joined_bad
+
+    # 6. Once plan is saved inside the Git repo with all verbatim anchors, check-web-package passes (exit 0)
+    good_dir = proj / "workflow" / "02_plan"
+    good_dir.mkdir(parents=True, exist_ok=True)
+    good_plan = good_dir / "complete_plan.md"
+    good_plan.write_text(
+        "# Complete Research Plan\n\n"
+        "- Repo: https://github.com/demo-org/demo-research (branch main)\n"
+        "- Video source: Bilibili channel https://space.bilibili.com/123456 (Bilibili dashcam clips)\n\n"
+        "## Original Conception & Evolution Arc\n"
+        "Evolved from Sparks 1-4 in paper/ORIGIN_GENESIS.md.\n\n"
+        "## Prior-Work Contrasts\n"
+        "- BaselineX (https://arxiv.org/abs/2501.00001): mechanism X; limitation Y; our delta Z.\n",
+        encoding="utf-8",
+    )
+    good_res = loop_controller.evaluate_web_package_preflight(
+        proj,
+        docs=[str(good_plan)],
+        fresh_thread=True,
+        require_pushed=True,
+    )
+    assert good_res["allowed"] is True, good_res
+    assert loop_controller.main(["check-web-package", str(proj), "--doc", str(good_plan), "--fresh-thread"]) == 0
+    assert loop_controller.main(["check-web-package", str(proj), "--doc", str(brain_plan), "--fresh-thread"]) == 2
+
+    # 7. Verify skill docs & MCP tool schema carry the provenance & brain/ guardrails
+    gpt_skill = (REPO_ROOT / "skills" / "gpt-web-review" / "SKILL.md").read_text(encoding="utf-8")
+    assert "Compaction-Recovery" in gpt_skill and "Anti-Name-Drop" in gpt_skill and "check-web-package" in gpt_skill
+    wf_skill = (REPO_ROOT / "skills" / "research-relay-workflow" / "SKILL.md").read_text(encoding="utf-8")
+    assert "Fresh-Thread & Major-Plan Provenance Gate" in wf_skill and "check-web-package" in wf_skill
+    codex_reviews = (REPO_ROOT / "skills" / "skills-codex" / "research-relay-workflow" / "references" / "reviews.md").read_text(encoding="utf-8")
+    assert "check-web-package" in codex_reviews
+    mcp_src = (REPO_ROOT / "mcp-servers" / "web-md-relay" / "mcp_server.py").read_text(encoding="utf-8")
+    assert "include_repo_context=false" in mcp_src and ".gemini/antigravity/brain/" in mcp_src
+
+
+
 
 
 

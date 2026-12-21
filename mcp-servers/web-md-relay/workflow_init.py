@@ -102,6 +102,62 @@ def sanitize_slug(raw: str) -> str:
     return s[:48] or "round"
 
 
+_ORIGIN_SCAN_SKIP_DIRS = {
+    ".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache",
+    ".worktrees", "workflow", "results", "runs", "outputs", "logs", "checkpoints",
+    "dist", "build", ".mypy_cache", ".ruff_cache",
+}
+
+
+def discover_origin_docs(root: Path, *, max_depth: int = 4, limit: int = 12) -> list[str]:
+    """Bounded, fast scan for project origin/genesis/initial-thought docs under root."""
+    if not root.is_dir():
+        return []
+    genesis_hits: list[str] = []
+    other_hits: list[str] = []
+    root_str = str(root)
+    base_depth = root_str.rstrip("/\\").count(os.sep)
+    try:
+        for dirpath, dirnames, filenames in os.walk(root):
+            cur_depth = dirpath.rstrip("/\\").count(os.sep) - base_depth
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if d not in _ORIGIN_SCAN_SKIP_DIRS and not d.startswith(".")
+            )
+            if cur_depth >= max_depth:
+                dirnames[:] = []
+            rel_dir = Path(dirpath).relative_to(root)
+            rel_dir_parts = [part.lower() for part in rel_dir.parts]
+            in_origin_dir = bool(rel_dir_parts) and rel_dir_parts[0] in {"initial thought", "initial_thought", "md", "markdown"}
+            for fname in sorted(filenames):
+                fl = fname.lower()
+                if not fl.endswith((".md", ".txt")):
+                    continue
+                rel_posix = (rel_dir / fname).as_posix() if rel_dir != Path(".") else fname
+                if fl == "origin_genesis.md":
+                    genesis_hits.append(rel_posix)
+                elif in_origin_dir:
+                    other_hits.append(rel_posix)
+                elif cur_depth == 0 and (
+                    fl in {"gemini.md", "claude.md"}
+                    or "plan" in fl
+                    or "roadmap" in fl
+                    or "brainstorm" in fl
+                ):
+                    other_hits.append(rel_posix)
+    except OSError:
+        return []
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for p in [*genesis_hits, *other_hits]:
+        if p not in seen:
+            seen.add(p)
+            ordered.append(p)
+        if len(ordered) >= limit:
+            break
+    return ordered
+
+
 def lookup_codex_project(wsl_root: Path) -> dict[str, Any] | None:
     db = Path.home() / ".codex" / "state_5.sqlite"
     if not db.is_file():
@@ -230,19 +286,34 @@ def cmd_init(args: argparse.Namespace) -> int:
 
     roadmap_md = wf / "ROADMAP.md"
     if not roadmap_md.exists():
+        repo_ctx = daemon.detect_git_repo_context([root])
+        if repo_ctx and repo_ctx.get("repo_url"):
+            repo_anchor = f"`{repo_ctx['repo_url']}` (branch `{repo_ctx.get('branch') or 'main'}`)"
+        else:
+            repo_anchor = "_(Record GitHub/GitLab URL & active branch once remote is configured)_"
+        origin_docs = discover_origin_docs(root)
+        if origin_docs:
+            origin_anchor = ", ".join(f"`{p}`" for p in origin_docs[:8])
+        else:
+            origin_anchor = "_(Paths to ORIGIN_GENESIS.md / initial brainstorm / early design docs)_"
         roadmap_md.write_text(
             f"# {root.name} — North-Star Research Roadmap & Architecture Anchor\n\n"
             f"> **Purpose**: Every code/paper loop round cross-checks progress against this living blueprint\n"
             f"> to prevent drift into local micro-fixes, shortcutting, or chasing an outdated architecture.\n"
+            f"> Keep Section 1's verbatim source anchors populated so long-chat context compaction NEVER drops\n"
+            f"> the repo URL, original user conception, external data/video links, or key prior-work contrasts.\n"
             f"> When empirical evidence reveals that an early idea was too vague or flawed, explicitly\n"
             f"> record a `ROADMAP_UPDATE` below instead of silently drifting.\n"
             f"> For a registered continuing project, treat stage completion as a checkpoint. "
             f"Reassess the original research objective and the remaining shared budget. "
             f"Continue with the next authorized question until the full objective or a genuine stop condition is reached.\n\n"
-            f"## 1. Original Research Thesis & Problem Framing\n"
+            f"## 1. Original Research Thesis, Origin Provenance & Source Anchors\n"
+            f"- **Repository & Active Branch**: {repo_anchor}\n"
             f"- **Core Claim / Hypothesis**: _(Fill from initial thought / preregistration / initial web chat)_\n"
             f"- **Primary Architecture & Mechanisms**: _(Core modules and why each is hypothesized to matter)_\n"
-            f"- **Source Reference Docs**: _(Paths to initial brainstorm / design docs)_\n\n"
+            f"- **Original Conception & Genesis Docs**: {origin_anchor}\n"
+            f"- **External Data / Video / Benchmark URLs (Verbatim)**: _(Record exact verbatim URLs for every external dataset, video channel, simulator, or benchmark so context compaction never drops them)_\n"
+            f"- **Key Prior-Work / Baseline Anchors (URL + Contrast)**: _(Record exact arXiv/GitHub URL + 1-2 line concrete mechanism/limitation contrast for every named competitor/baseline — zero bare name-drops)_\n\n"
             f"## 2. Code-Stage Completion Standard (Dual-Model Convergence Gate)\n"
             f"Code stage is complete ONLY when ALL of the following hold:\n"
             f"1. Experimental results have converged and main-contribution ablations hold cleanly (zero cheating/leakage/shortcuts, `P0 = 0`, all previous issues resolved).\n"

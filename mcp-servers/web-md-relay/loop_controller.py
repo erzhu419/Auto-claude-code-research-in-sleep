@@ -804,6 +804,30 @@ def build_round_prompt_injection(
         "2. If empirical results reveal that an early roadmap assumption was overly vague or flawed, explicitly propose a `ROADMAP_UPDATE` (with evidence) and update `workflow/ROADMAP.md` instead of silently drifting.",
         "",
     ])
+    rm_prov = inspect_roadmap_provenance(root)
+    if rm_prov.get("exists") and not rm_prov.get("ok"):
+        prov_issues: list[str] = []
+        if rm_prov.get("unfilled_placeholders"):
+            prov_issues.append(
+                f"unfilled template placeholders ({len(rm_prov['unfilled_placeholders'])}): "
+                + "; ".join(f"`{m}`" for m in rm_prov["unfilled_placeholders"][:4])
+            )
+        if not rm_prov.get("has_repo_url") and rm_prov.get("repo_context"):
+            prov_issues.append(
+                f"missing Git repo URL (`{rm_prov['repo_context'].get('repo_url')}`)"
+            )
+        if rm_prov.get("unlinked_genesis_docs"):
+            prov_issues.append(
+                "unlinked genesis doc(s) on disk: "
+                + ", ".join(f"`{p}`" for p in rm_prov["unlinked_genesis_docs"][:4])
+            )
+        if prov_issues:
+            lines.extend([
+                "## 0.2 ACTION REQUIRED — Populate Missing `workflow/ROADMAP.md` Provenance Anchors (Anti-Compaction Guard)",
+                f"- **Detected Gaps in `{roadmap_path}`**: {' | '.join(prov_issues)}.",
+                "- **Required Action**: Populate Section 1 of `workflow/ROADMAP.md` with verbatim Repo URL & branch, original user conception / `ORIGIN_GENESIS.md` link, exact external data/video/benchmark URLs, and concrete prior-work contrasts (no bare name-drops) so context compaction NEVER drops them.",
+                "",
+            ])
 
     if loop_type == "code":
         p0_esc = evaluate_p0_escalation(st)
@@ -4691,6 +4715,7 @@ def cmd_check_plan_fidelity(args: argparse.Namespace) -> int:
         require_baseline_beat=not bool(getattr(args, "dev_only", False)),
         require_audit=True,
     )
+    res["roadmap_provenance"] = inspect_roadmap_provenance(root)
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0 if res["allowed"] else 2
 
@@ -5004,6 +5029,215 @@ def cmd_check_three_referee(args: argparse.Namespace) -> int:
         loop_type=lt,
         manuscript_paths=list(args.manuscript or []) or None,
         audit_files=list(args.audit_file or []) or None,
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res["allowed"] else 2
+
+
+_ROADMAP_UNFILLED_PLACEHOLDER_RE = re.compile(
+    r"_\((?:Fill from|Core modules|Paths to|Record exact|Record GitHub/)[^)\n]*\)_",
+    re.IGNORECASE,
+)
+_ORIGIN_SECTION_RE = re.compile(
+    r"\b(?:origin(?:al)?\s+(?:conception|motivation|idea|spark|genesis|framing)|"
+    r"genesis|evolution\s+(?:arc|history|from)|initial\s+(?:conception|motivation|spark))\b|"
+    r"原始构想|研究起源|演进脉络",
+    re.IGNORECASE,
+)
+_EXTERNAL_SOURCE_URL_CHECKS: tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...] = (
+    (
+        "bilibili",
+        re.compile(r"\bbilibili\b", re.IGNORECASE),
+        re.compile(r"https?://(?:www\.|space\.|m\.)?bilibili\.com/[^\s)\]>]+", re.IGNORECASE),
+    ),
+    (
+        "youtube",
+        re.compile(r"\byoutube\b", re.IGNORECASE),
+        re.compile(r"https?://(?:www\.|m\.)?(?:youtube\.com|youtu\.be)/[^\s)\]>]+", re.IGNORECASE),
+    ),
+    (
+        "kaggle",
+        re.compile(r"\bkaggle\b", re.IGNORECASE),
+        re.compile(r"https?://(?:www\.)?kaggle\.com/[^\s)\]>]+", re.IGNORECASE),
+    ),
+    (
+        "zenodo",
+        re.compile(r"\bzenodo\b", re.IGNORECASE),
+        re.compile(r"https?://(?:www\.)?zenodo\.org/[^\s)\]>]+", re.IGNORECASE),
+    ),
+)
+
+
+def inspect_roadmap_provenance(root: Path) -> dict[str, Any]:
+    """Inspect workflow/ROADMAP.md for unfilled scaffold placeholders and missing source anchors."""
+    roadmap_path = root / "workflow" / "ROADMAP.md"
+    repo_ctx = daemon.detect_git_repo_context([root])
+    origin_docs = workflow_init.discover_origin_docs(root)
+    genesis_docs = [p for p in origin_docs if Path(p).name.lower() == "origin_genesis.md"]
+    if not roadmap_path.is_file():
+        return {
+            "exists": False,
+            "roadmap_path": str(roadmap_path),
+            "unfilled_placeholders": [],
+            "has_repo_url": False,
+            "repo_context": repo_ctx,
+            "discovered_origin_docs": origin_docs,
+            "unlinked_genesis_docs": genesis_docs,
+            "ok": False,
+        }
+    try:
+        text = roadmap_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        text = ""
+    placeholders = [m.group(0) for m in _ROADMAP_UNFILLED_PLACEHOLDER_RE.finditer(text)]
+    has_repo_url = bool(daemon._PROMPT_REPO_URL_RE.search(text))
+    text_lower = text.lower()
+    unlinked_genesis = [
+        p for p in genesis_docs
+        if p.lower() not in text_lower and Path(p).name.lower() not in text_lower
+    ]
+    needs_repo = bool(repo_ctx and repo_ctx.get("repo_url")) and not has_repo_url
+    return {
+        "exists": True,
+        "roadmap_path": str(roadmap_path),
+        "unfilled_placeholders": placeholders,
+        "has_repo_url": has_repo_url,
+        "repo_context": repo_ctx,
+        "discovered_origin_docs": origin_docs,
+        "unlinked_genesis_docs": unlinked_genesis,
+        "ok": (len(placeholders) == 0) and (not needs_repo) and (len(unlinked_genesis) == 0),
+    }
+
+
+def evaluate_web_package_preflight(
+    root: Path,
+    *,
+    docs: list[str] | None = None,
+    prompt_file: str | None = None,
+    fresh_thread: bool = False,
+    require_pushed: bool = False,
+) -> dict[str, Any]:
+    """Pre-send self-containment & provenance gate for plans/dossiers sent to ChatGPT/Gemini Web."""
+    blocking: list[str] = []
+    warnings: list[str] = []
+
+    resolved_docs: list[Path] = []
+    for raw in docs or []:
+        p = daemon.normalize_local_path(raw)
+        if not p.is_absolute():
+            p = (root / p).resolve()
+        if not p.is_file():
+            blocking.append(f"missing_doc: file not found on disk: {p}")
+            continue
+        resolved_docs.append(p)
+        if daemon._is_skipped_artifact_path(p):
+            blocking.append(
+                f"doc_in_scratch_artifact_dir: `{p}` lives under a skipped artifact directory (brain/.aris); "
+                "save project plans inside the project Git repository (e.g. workflow/01_plan/ or reviews/) and commit/push"
+            )
+
+    prompt_text = ""
+    if prompt_file:
+        pf = daemon.normalize_local_path(prompt_file)
+        if not pf.is_absolute():
+            pf = (root / pf).resolve()
+        if not pf.is_file():
+            blocking.append(f"missing_prompt_file: prompt file not found on disk: {pf}")
+        else:
+            prompt_text = pf.read_text(encoding="utf-8", errors="ignore")
+
+    doc_texts: list[tuple[Path, str]] = []
+    for p in resolved_docs:
+        if p.suffix.lower() in daemon._TEXT_ATTACHMENT_SUFFIXES:
+            doc_texts.append((p, p.read_text(encoding="utf-8", errors="ignore")))
+
+    combined = "\n\n".join([prompt_text, *(txt for _, txt in doc_texts)])
+    repo_ctx = daemon.detect_git_repo_context([root])
+    rm_prov = inspect_roadmap_provenance(root)
+
+    # 1. Repository URL & push status
+    has_repo_url = bool(daemon._PROMPT_REPO_URL_RE.search(combined))
+    if repo_ctx and repo_ctx.get("repo_url"):
+        if not has_repo_url:
+            blocking.append(
+                f"missing_repo_url_in_package: project Git remote is `{repo_ctx['repo_url']}` "
+                f"(branch `{repo_ctx.get('branch')}`, commit `{repo_ctx.get('commit')}`), "
+                "yet neither prompt nor attached doc(s) include any repository URL"
+            )
+        if repo_ctx.get("unpushed_hint"):
+            msg = (
+                f"unpushed_head: local HEAD (`{repo_ctx.get('branch')}@{repo_ctx.get('commit')}`) "
+                "appears ahead of origin; push before sending so the web reviewer can inspect live commits"
+            )
+            if require_pushed:
+                blocking.append(msg)
+            else:
+                warnings.append(msg)
+
+    # 2. Unresolved template / P0 placeholders inside outgoing docs
+    for p, txt in doc_texts:
+        rm_hits = _ROADMAP_UNFILLED_PLACEHOLDER_RE.findall(txt)
+        p0_hits = _MANUSCRIPT_P0_PLACEHOLDER_RE.findall(txt)
+        if rm_hits or p0_hits:
+            sample = ", ".join((rm_hits + p0_hits)[:4])
+            blocking.append(f"unresolved_placeholders_in_doc: `{p.name}` contains template/P0 placeholders ({sample})")
+
+    # 3. External source mentioned repeatedly without a verbatim URL
+    for platform, mention_re, url_re in _EXTERNAL_SOURCE_URL_CHECKS:
+        hits = mention_re.findall(combined)
+        if hits and not url_re.search(combined):
+            msg = (
+                f"external_source_missing_url ({platform}): package mentions `{platform}` {len(hits)} time(s) "
+                f"with ZERO verbatim `{platform}` URL — recover the exact URL from ROADMAP.md or transcript.jsonl"
+            )
+            if len(hits) >= 2:
+                blocking.append(msg)
+            else:
+                warnings.append(msg)
+
+    # 4. Fresh-thread original conception / ORIGIN_GENESIS.md check
+    genesis_docs = [p for p in rm_prov.get("discovered_origin_docs") or [] if Path(p).name.lower() == "origin_genesis.md"]
+    attached_names = {p.name.lower() for p in resolved_docs}
+    has_origin_arc = ("origin_genesis.md" in attached_names) or bool(_ORIGIN_SECTION_RE.search(combined))
+    if fresh_thread:
+        if genesis_docs and not has_origin_arc:
+            blocking.append(
+                f"missing_origin_conception_arc: `{genesis_docs[0]}` exists on disk, yet this fresh-thread "
+                "package neither attaches it nor includes an Original Conception & Evolution section"
+            )
+        elif not has_origin_arc:
+            warnings.append(
+                "no_origin_conception_section_detected: fresh-thread plans should include a brief Original Conception & Evolution Arc section"
+            )
+
+    if rm_prov.get("exists") and rm_prov.get("unfilled_placeholders"):
+        warnings.append(
+            f"roadmap_has_unfilled_placeholders: workflow/ROADMAP.md still has "
+            f"{len(rm_prov['unfilled_placeholders'])} unfilled template placeholder(s)"
+        )
+
+    allowed = len(blocking) == 0
+    return {
+        "ok": allowed,
+        "allowed": allowed,
+        "fresh_thread": fresh_thread,
+        "docs_checked": [str(p) for p in resolved_docs],
+        "has_repo_url": has_repo_url,
+        "repo_context": repo_ctx,
+        "roadmap_provenance": rm_prov,
+        "blocking_issues": blocking,
+        "warnings": warnings,
+    }
+
+
+def cmd_check_web_package(args: argparse.Namespace) -> int:
+    root = daemon.normalize_local_path(args.project_root)
+    res = evaluate_web_package_preflight(
+        root,
+        docs=list(args.doc or []),
+        prompt_file=args.prompt_file,
+        fresh_thread=bool(args.fresh_thread),
+        require_pushed=bool(args.require_pushed),
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0 if res["allowed"] else 2
@@ -5383,6 +5617,17 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--manuscript", action="append", help="Optional manuscript .tex/.md file or directory to scan for unresolved P0 placeholders")
     sp.add_argument("--audit-file", action="append", help="Optional extra audit .md report path(s) to verify P0=0")
     sp.set_defaults(func=cmd_check_three_referee)
+
+    sp = sub.add_parser(
+        "check-web-package",
+        help="Pre-send provenance & self-containment gate for web review plans/dossiers (repo URL, push status, brain/ scratch guard, origin arc, bare external platform mentions)",
+    )
+    sp.add_argument("project_root")
+    sp.add_argument("--doc", action="append", help="Absolute or repo-relative path to outgoing .md plan/dossier (repeatable)")
+    sp.add_argument("--prompt-file", help="Optional path to outgoing web prompt file")
+    sp.add_argument("--fresh-thread", action="store_true", help="Enforce fresh zero-memory thread checks (origin conception / ORIGIN_GENESIS.md coverage)")
+    sp.add_argument("--require-pushed", action="store_true", help="Treat unpushed local HEAD as a blocking error instead of a warning")
+    sp.set_defaults(func=cmd_check_web_package)
 
     sp = sub.add_parser("profile-summary", help="Summarize a Python cProfile .prof file into Top-N cumtime & tottime hotspot tables")
     sp.add_argument("prof_file", help="Path to .prof file generated by python3 -m cProfile -o ...")

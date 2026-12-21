@@ -110,6 +110,9 @@ python3 "$LOOP_CLI" record-round "<wsl_project_root>" \
   [--commit-sha <sha>] [--evidence-file <path> ...] [--verify-sha256 <path=hex> ...] \
   [--tests-passed | --tests-failed] [--tier1-verdict <v>] [--tier2-verdict <v>]
 
+# Pre-send web package & ROADMAP provenance preflight (catches missing repo URL, unpushed HEAD, brain/ artifacts, unfilled ROADMAP placeholders, missing origin arc):
+python3 "$LOOP_CLI" check-web-package "<wsl_project_root>" --doc "<plan_or_dossier.md>" [--prompt-file "<prompt.md>"] [--fresh-thread]
+
 # Web relay CLI (default timeout 2400s = 40 min):
 python3 "$RELAY_DIR/relay_cli.py" new-thread --site chatgpt --project "<workspace>" --task-type code --model "6.3 Astra Pro" --effort max
 python3 "$RELAY_DIR/relay_cli.py" new-thread --site gemini  --project "<workspace>" --task-type paper --model "Neon"  --effort max
