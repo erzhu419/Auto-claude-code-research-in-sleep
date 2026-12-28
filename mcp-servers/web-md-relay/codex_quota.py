@@ -10,6 +10,14 @@ _LIMIT = re.compile(
     r"(?:your |codex )?usage limit (?:reached|exceeded)\b|usage_limit_(?:reached|exceeded)\b)",
     re.IGNORECASE,
 )
+_MODEL_UNSUPPORTED = re.compile(
+    r"(?:model\s+is\s+not\s+supported\b|"
+    r"is\s+not\s+supported\s+when\s+using\s+codex\b|"
+    r"model_not_found\b|"
+    r"does\s+not\s+have\s+access\s+to\s+(?:the\s+)?model\b|"
+    r"not\s+available\s+on\s+your\s+(?:current\s+)?(?:plan|account)\b)",
+    re.IGNORECASE,
+)
 
 
 def is_quota_exhausted(error: object) -> bool:
@@ -27,6 +35,18 @@ def is_quota_exhausted(error: object) -> bool:
         if str(error.get(key)).lower() in _CODES:
             return True
     return any(is_quota_exhausted(error.get(k)) for k in ("data", "error", "message"))
+
+
+def is_model_unsupported(error: object) -> bool:
+    """Identify account/plan model-ineligibility errors (e.g. free plan rejecting gpt-6.3-astra)."""
+    if isinstance(error, str):
+        return bool(_MODEL_UNSUPPORTED.search(error.strip()))
+    if not isinstance(error, dict) or error.get("willRetry") is True:
+        return False
+    for key in ("message", "error", "data", "code", "type"):
+        if is_model_unsupported(error.get(key)):
+            return True
+    return False
 
 
 def reset_at(error: object) -> float | None:

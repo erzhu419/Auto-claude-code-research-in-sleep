@@ -471,6 +471,7 @@ class ParsedCodexArgv:
     reasoning_effort: Optional[str] = None
     job_size: str = "medium"
     subcommand: Optional[str] = None
+    model: Optional[str] = None
 
 
 @dataclasses.dataclass
@@ -540,6 +541,38 @@ class AutoRedeemDecision:
 def _extract_effort_from_config_arg(val: str) -> Optional[str]:
     m = re.match(r"^\s*model_reasoning_effort\s*=\s*['\"]?([A-Za-z0-9_-]+)['\"]?\s*$", val)
     return m.group(1).lower() if m else None
+
+
+def _extract_model_from_config_arg(val: str) -> Optional[str]:
+    m = re.match(r"^\s*model\s*=\s*['\"]?([A-Za-z0-9_.:/-]+)['\"]?\s*$", val)
+    return m.group(1).strip() if m else None
+
+
+_PAID_ONLY_MODEL_RE = re.compile(
+    r"(?:^|[-_])(?:astra|pro|sol|terra|codex-max)(?:$|[-_0-9])|^gpt-6(?:\.\d+)?(?:$|[-_])",
+    re.IGNORECASE,
+)
+
+
+def model_requires_paid_plan(model: Optional[str]) -> bool:
+    """Return True when the requested Codex model is unsupported on ChatGPT free accounts."""
+    clean = str(model or "").strip()
+    if not clean:
+        return False
+    return bool(_PAID_ONLY_MODEL_RE.search(clean))
+
+
+def is_plan_compatible_with_model(plan_type: Optional[str], model: Optional[str]) -> bool:
+    """Check whether an account's ChatGPT plan_type can serve the requested model.
+
+    Unknown/None plan_type fails open so synthetic profiles or unprobed auth are not
+    falsely rejected; explicit ``plan_type == 'free'`` is rejected for paid-only models.
+    """
+    if not model_requires_paid_plan(model):
+        return True
+    if not plan_type:
+        return True
+    return str(plan_type).strip().lower() != "free"
 
 
 def effort_to_job_size(effort: Optional[str]) -> str:
@@ -653,6 +686,7 @@ def parse_codex_argv(argv: Sequence[str]) -> ParsedCodexArgv:
 
     effective_cwd: Optional[str] = None
     effort: Optional[str] = None
+    model: Optional[str] = None
     i = 0
     subcmd: Optional[str] = None
 
@@ -670,10 +704,15 @@ def parse_codex_argv(argv: Sequence[str]) -> ParsedCodexArgv:
                 val = tok.split("=", 1)[1] if has_eq else (args[i + 1] if i + 1 < len(args) else "")
                 if opt_name in ("-C", "--cd") and val:
                     effective_cwd = val
+                elif opt_name in ("-m", "--model") and val:
+                    model = val.strip()
                 elif opt_name in ("-c", "--config") and val:
                     eff = _extract_effort_from_config_arg(val)
                     if eff:
                         effort = eff
+                    mdl = _extract_model_from_config_arg(val)
+                    if mdl:
+                        model = mdl
                 i += 1 if has_eq else 2
                 continue
             i += 1
@@ -690,6 +729,7 @@ def parse_codex_argv(argv: Sequence[str]) -> ParsedCodexArgv:
             effective_cwd=effective_cwd,
             reasoning_effort=effort,
             job_size=effort_to_job_size(effort),
+            model=model,
         )
 
     if subcmd in PASSTHROUGH_SUBCOMMANDS:
@@ -702,26 +742,50 @@ def parse_codex_argv(argv: Sequence[str]) -> ParsedCodexArgv:
             reasoning_effort=effort,
             job_size=effort_to_job_size(effort),
             subcommand=subcmd,
+            model=model,
         )
 
     if subcmd in THREAD_BOUND_SUBCOMMANDS:
-        return _parse_thread_bound_tail(
+        parsed_tb = _parse_thread_bound_tail(
             args, i, kind=subcmd, effective_cwd=effective_cwd, effort=effort
         )
+        if parsed_tb.model is None and model:
+            parsed_tb.model = model
+        return parsed_tb
 
     if subcmd in ("exec", "e", "review"):
         if subcmd == "review":
-            for tok in args[i:]:
+            j = i
+            while j < len(args):
+                tok = args[j]
                 if tok == "--":
                     break
                 if tok in ("-h", "--help"):
                     return ParsedCodexArgv(kind="passthrough", subcommand="review")
+                if tok.startswith("-") and tok != "-":
+                    opt_name = tok.split("=", 1)[0]
+                    has_eq = "=" in tok
+                    if opt_name in EXEC_VALUE_OPTS:
+                        val = tok.split("=", 1)[1] if has_eq else (args[j + 1] if j + 1 < len(args) else "")
+                        if opt_name in ("-m", "--model") and val:
+                            model = val.strip()
+                        elif opt_name in ("-c", "--config") and val:
+                            eff = _extract_effort_from_config_arg(val)
+                            if eff:
+                                effort = eff
+                            mdl = _extract_model_from_config_arg(val)
+                            if mdl:
+                                model = mdl
+                        j += 1 if has_eq else 2
+                        continue
+                j += 1
             return ParsedCodexArgv(
                 kind="exec_new",
                 effective_cwd=effective_cwd,
                 reasoning_effort=effort,
                 job_size=effort_to_job_size(effort),
                 subcommand="review",
+                model=model,
             )
         after_ddash = False
         is_ephemeral = False
@@ -744,10 +808,15 @@ def parse_codex_argv(argv: Sequence[str]) -> ParsedCodexArgv:
                     val = tok.split("=", 1)[1] if has_eq else (args[i + 1] if i + 1 < len(args) else "")
                     if opt_name in ("-C", "--cd") and val:
                         effective_cwd = val
+                    elif opt_name in ("-m", "--model") and val:
+                        model = val.strip()
                     elif opt_name in ("-c", "--config") and val:
                         eff = _extract_effort_from_config_arg(val)
                         if eff:
                             effort = eff
+                        mdl = _extract_model_from_config_arg(val)
+                        if mdl:
+                            model = mdl
                     i += 1 if has_eq else 2
                     continue
                 i += 1
@@ -757,12 +826,15 @@ def parse_codex_argv(argv: Sequence[str]) -> ParsedCodexArgv:
                 if tok == "help":
                     return ParsedCodexArgv(kind="passthrough", subcommand="exec_help")
                 if tok in THREAD_BOUND_SUBCOMMANDS:
-                    return _parse_thread_bound_tail(
+                    parsed_tb = _parse_thread_bound_tail(
                         args, i + 1, kind=tok, effective_cwd=effective_cwd, effort=effort
                     )
+                    if parsed_tb.model is None and model:
+                        parsed_tb.model = model
+                    return parsed_tb
             break
 
-        # Scan remaining flags for -C / -c effort / --ephemeral without scanning prompt text
+        # Scan remaining flags for -C / -m / -c effort / --ephemeral without scanning prompt text
         j = i
         while j < len(args):
             tok = args[j]
@@ -779,10 +851,15 @@ def parse_codex_argv(argv: Sequence[str]) -> ParsedCodexArgv:
                     val = tok.split("=", 1)[1] if has_eq else (args[j + 1] if j + 1 < len(args) else "")
                     if opt_name in ("-C", "--cd") and val:
                         effective_cwd = val
+                    elif opt_name in ("-m", "--model") and val:
+                        model = val.strip()
                     elif opt_name in ("-c", "--config") and val:
                         eff = _extract_effort_from_config_arg(val)
                         if eff:
                             effort = eff
+                        mdl = _extract_model_from_config_arg(val)
+                        if mdl:
+                            model = mdl
                     j += 1 if has_eq else 2
                     continue
             j += 1
@@ -795,6 +872,7 @@ def parse_codex_argv(argv: Sequence[str]) -> ParsedCodexArgv:
             reasoning_effort=effort,
             job_size=eff_job_size,
             subcommand="exec",
+            model=model,
         )
 
     # Unrecognized top-level token -> fail-closed unknown_subcmd in routed mode (R1-08)
@@ -804,6 +882,7 @@ def parse_codex_argv(argv: Sequence[str]) -> ParsedCodexArgv:
         reasoning_effort=effort,
         job_size=effort_to_job_size(effort),
         subcommand=subcmd,
+        model=model,
     )
 
 
@@ -3203,6 +3282,7 @@ def pick_with_backup_auto_redeem(
     excluded_aliases: Optional[set[str]] = None,
     desktop_pin: Optional[str] = None,
     reservation_kind: Optional[str] = None,
+    requested_model: Optional[str] = None,
 ) -> Tuple[Optional[ScoredAccount], List[ScoredAccount], Optional[Dict[str, Any]], Optional[str]]:
     """Select an account. Retries exclude rejected identities and never consume vouchers."""
     if excluded_aliases is not None and (
@@ -3238,6 +3318,13 @@ def pick_with_backup_auto_redeem(
 
         # Status reads should continue to show the actual quota for all profiles.
         blocked = _excluded_quota_aliases_unlocked(root, snaps, excluded) if strict_headroom else set()
+        if requested_model and model_requires_paid_plan(requested_model):
+            # Exclude ChatGPT free-plan profiles for paid-only models (e.g. gpt-6.3-astra)
+            # unless the caller explicitly pinned that exact profile via force_alias.
+            for s in snaps:
+                if not is_plan_compatible_with_model(s.plan_type, requested_model):
+                    if not force_alias or (force_alias != s.alias and force_alias != s.email):
+                        blocked.add(s.alias)
 
         if backup_policy and backup_policy.enabled:
             redeem_override = get_manual_override(root) if respect_manual_override else None

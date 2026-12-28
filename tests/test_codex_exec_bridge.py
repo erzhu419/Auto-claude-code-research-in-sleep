@@ -301,6 +301,24 @@ class BridgeTests(unittest.TestCase):
         self.assertTrue(r["result"]["isError"])
         self.assertIn("cancelled", r["result"]["content"][0]["text"])
 
+    def test_timeout_terminates_hung_child_and_keeps_server_alive(self):
+        self.env["FAKE_CODEX_SLEEP"] = "20"
+        self.env["CODEX_EXEC_TIMEOUT_SEC"] = "1.0"
+        self.bridge.close()
+        self.bridge = BridgeProcess(self.env, cwd=str(self.tmp))
+        self.bridge.send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                          "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}})
+        self.bridge.recv(1)
+        started = time.time()
+        r = self.bridge.call(21, "codex", {"prompt": "SLOW"})
+        self.assertLess(time.time() - started, 6)
+        self.assertTrue(r["result"]["isError"])
+        self.assertIn("timed out", r["result"]["content"][0]["text"])
+        # Single-threaded server must stay responsive after terminating the timed-out child
+        self.bridge.send({"jsonrpc": "2.0", "id": 22, "method": "tools/list"})
+        listing = self.bridge.recv(22, timeout=5)
+        self.assertEqual([t["name"] for t in listing["result"]["tools"]], ["codex", "codex-reply"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -314,3 +314,308 @@ def test_loop_controller_run_codex_midrun_quota_exhaustion_auto_switches(
     assert rc_next == 0
     assert log_file.read_text(encoding="utf-8").splitlines() == ["acct-a", "acct-b"]
 
+
+def test_free_plan_skipped_for_paid_model_and_unsupported_auto_failover(tmp_path: Path) -> None:
+    """Free-plan accounts are skipped proactively for paid models (e.g. gpt-6.3-astra),
+    and unknown-plan model-unsupported errors fail over cleanly without marking quota exhausted."""
+    pool = tmp_path / "pool"
+    now = time.time()
+    entries = {}
+    for alias, plan, used, resets in (
+        ("free-acct", "free", 20.0, int(now + 3600)),
+        ("pro-acct", "pro", 45.0, int(now + 86400)),
+    ):
+        home = pool / alias
+        home.mkdir(parents=True)
+        (home / "auth.json").write_text("{}", encoding="utf-8")
+        entries[alias] = router.AccountSnapshot(
+            alias=alias, codex_home=str(home), email=f"{alias}@example.test",
+            account_id=f"aid-{alias}", plan_type=plan, ordinary_usage_allowed=True,
+            primary_used_pct=used, primary_window_mins=10080, primary_resets_at=resets,
+            fetched_at=now,
+        ).to_dict()
+    router.set_manual_override("free-acct", accounts_root=pool, mode="priority")
+    state = router.get_state_dir(pool)
+    state.mkdir(parents=True, exist_ok=True)
+    (state / "quota_cache.json").write_text(json.dumps({"entries": entries, "generations": {}}), encoding="utf-8")
+
+    fake = tmp_path / "fake_codex"
+    fake.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "assert 'app-server' not in sys.argv, 'unexpected probe'\n"
+        "_ = sys.stdin.buffer.read()\n"
+        "alias = Path(os.environ['CODEX_HOME']).name\n"
+        "with open('calls', 'a') as fh: print(alias, file=fh)\n"
+        "if alias == 'unknown-plan':\n"
+        "    print(\"ERROR: The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account.\", file=sys.stderr)\n"
+        "    sys.exit(1)\n"
+        "print('ok-' + alias)\n",
+        encoding="utf-8",
+    )
+    fake.chmod(0o700)
+    env = {"CODEX_REAL_BIN": str(fake), "HOME": str(tmp_path), "CODEX_ACCOUNTS_ROOT": str(pool), "PATH": str(tmp_path)}
+
+    # 1a. Baseline: without a paid model flag, priority-pinned free-acct IS selected
+    r0 = subprocess.run(
+        [sys.executable, "-B", str(RELAY / "codex_routed_bin.py"), "exec", "-"],
+        cwd=tmp_path, env=env, input=b"hello", capture_output=True, timeout=8,
+    )
+    assert r0.returncode == 0, r0.stderr
+    assert r0.stdout == b"ok-free-acct\n"
+    assert (tmp_path / "calls").read_text().splitlines() == ["free-acct"]
+
+    # 1b. Proactive skip: with -m gpt-6.3-astra, free-acct is skipped in favor of pro-acct even under priority override
+    (state / "quota_cache.json").write_text(json.dumps({"entries": entries, "generations": {}}), encoding="utf-8")
+    (tmp_path / "calls").unlink()
+    r1 = subprocess.run(
+        [sys.executable, "-B", str(RELAY / "codex_routed_bin.py"), "exec", "-m", "gpt-6.3-astra", "-"],
+        cwd=tmp_path, env=env, input=b"hello", capture_output=True, timeout=8,
+    )
+    assert r1.returncode == 0, r1.stderr
+    assert r1.stdout == b"ok-pro-acct\n"
+    assert (tmp_path / "calls").read_text().splitlines() == ["pro-acct"]
+
+    # 2. Unknown plan_type failing with "model is not supported" fails over cleanly without marking quota exhausted
+    unk_home = pool / "unknown-plan"
+    unk_home.mkdir(parents=True)
+    (unk_home / "auth.json").write_text("{}", encoding="utf-8")
+    entries["unknown-plan"] = router.AccountSnapshot(
+        alias="unknown-plan", codex_home=str(unk_home), email="unk@example.test",
+        account_id="aid-unk", plan_type=None, ordinary_usage_allowed=True,
+        primary_used_pct=15.0, primary_window_mins=10080, primary_resets_at=int(now + 3600),
+        fetched_at=now,
+    ).to_dict()
+    router.set_manual_override("unknown-plan", accounts_root=pool, mode="priority")
+    (state / "quota_cache.json").write_text(json.dumps({"entries": entries, "generations": {}}), encoding="utf-8")
+    (tmp_path / "calls").unlink()
+
+    r2 = subprocess.run(
+        [sys.executable, "-B", str(RELAY / "codex_routed_bin.py"), "exec", "-m", "gpt-6.3-astra", "-"],
+        cwd=tmp_path, env=env, input=b"hello", capture_output=True, timeout=8,
+    )
+    assert r2.returncode == 0, r2.stderr
+    assert r2.stdout == b"ok-pro-acct\n"
+    assert (tmp_path / "calls").read_text().splitlines() == ["unknown-plan", "pro-acct"]
+    assert not router.is_alias_quota_exhausted(pool, "unknown-plan")
+
+
+def test_plain_exec_startup_banner_preserves_failover_and_post_work_marks_exhausted(tmp_path: Path) -> None:
+    """Real non-JSON codex exec startup banners must not kill pre-work failover, and post-work
+    explicit CLI `ERROR:` quota diagnostics must still record quota_exhausted without replaying."""
+    pool = tmp_path / "pool"
+    now = time.time()
+    entries = {}
+    for alias in ("blue", "red"):
+        home = pool / alias
+        home.mkdir(parents=True)
+        (home / "auth.json").write_text("{}", encoding="utf-8")
+        entries[alias] = router.AccountSnapshot(
+            alias=alias, codex_home=str(home), email=f"{alias}@example.test",
+            account_id=f"aid-{alias}", plan_type="pro", ordinary_usage_allowed=True,
+            primary_used_pct=5.0, primary_window_mins=10080, primary_resets_at=int(now + 86400),
+            fetched_at=now,
+        ).to_dict()
+    router.set_manual_override("blue", accounts_root=pool, mode="priority")
+    state = router.get_state_dir(pool)
+    (state / "quota_cache.json").write_text(json.dumps({"entries": entries, "generations": {}}), encoding="utf-8")
+
+    fake = tmp_path / "fake_plain"
+    fake.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "assert 'app-server' not in sys.argv, 'unexpected probe'\n"
+        "prompt = sys.stdin.buffer.read().decode('utf-8', errors='replace')\n"
+        "alias = Path(os.environ['CODEX_HOME']).name\n"
+        "mode = os.environ['MODE']\n"
+        "with open('calls', 'a') as fh: print(alias, file=fh)\n"
+        "banner = (\n"
+        "    'OpenAI Codex v0.177.3\\n'\n"
+        "    '--------\\n'\n"
+        "    'workdir: /tmp/demo\\n'\n"
+        "    'model: gpt-6.3-astra\\n'\n"
+        "    'provider: openai\\n'\n"
+        "    'approval: on-request\\n'\n"
+        "    'sandbox: read-only\\n'\n"
+        "    'reasoning effort: ultra\\n'\n"
+        "    'reasoning summaries: none\\n'\n"
+        "    'session id: 01a2ba2b-5680-7923-8a75-ce201b19cdfb\\n'\n"
+        "    '--------\\n'\n"
+        ")\n"
+        "sys.stderr.write(banner); sys.stderr.flush()\n"
+        "if alias == 'blue':\n"
+        "    if mode == 'post_work_quota':\n"
+        "        print('tool output line', flush=True)\n"
+        "        sys.stderr.write(\"ERROR: You've hit your usage limit.\\n\")\n"
+        "        sys.exit(7)\n"
+        "    if mode == 'prompt_echo_only':\n"
+        "        sys.stderr.write('user\\n' + prompt + '\\n')\n"
+        "        sys.exit(3)\n"
+        "    sys.stderr.write(\"ERROR: You've hit your usage limit.\\n\")\n"
+        "    sys.exit(7)\n"
+        "print('ok-' + alias, flush=True)\n",
+        encoding="utf-8",
+    )
+    fake.chmod(0o700)
+    base_env = {"CODEX_REAL_BIN": str(fake), "HOME": str(tmp_path), "CODEX_ACCOUNTS_ROOT": str(pool), "PATH": str(tmp_path)}
+
+    # 1. Pre-work failure right after standard banner -> replays cleanly on red and marks blue exhausted
+    r1 = subprocess.run(
+        [sys.executable, "-B", str(RELAY / "codex_routed_bin.py"), "exec", "-m", "gpt-6.3-astra", "-"],
+        cwd=tmp_path, env={**base_env, "MODE": "pre_work_quota"}, input=b"run audit", capture_output=True, timeout=8,
+    )
+    assert r1.returncode == 0, r1.stderr
+    assert r1.stdout == b"ok-red\n"
+    assert (tmp_path / "calls").read_text().splitlines() == ["blue", "red"]
+    assert router.is_alias_quota_exhausted(pool, "blue") is True
+
+    # 2. Post-work quota failure -> MUST NOT replay, MUST still record quota_exhausted for blue
+    (state / "quota_exhausted.json").unlink(missing_ok=True)
+    (state / "quota_cache.json").write_text(json.dumps({"entries": entries, "generations": {}}), encoding="utf-8")
+    (tmp_path / "calls").unlink()
+    r2 = subprocess.run(
+        [sys.executable, "-B", str(RELAY / "codex_routed_bin.py"), "exec", "-m", "gpt-6.3-astra", "-"],
+        cwd=tmp_path, env={**base_env, "MODE": "post_work_quota"}, input=b"run audit", capture_output=True, timeout=8,
+    )
+    assert r2.returncode == 7
+    assert (tmp_path / "calls").read_text().splitlines() == ["blue"]
+    assert router.is_alias_quota_exhausted(pool, "blue") is True
+
+    # 3. Echoed prompt containing `ERROR: You've hit your usage limit.` must NOT falsely mark exhausted
+    (state / "quota_exhausted.json").unlink(missing_ok=True)
+    (state / "quota_cache.json").write_text(json.dumps({"entries": entries, "generations": {}}), encoding="utf-8")
+    (tmp_path / "calls").unlink()
+    r3 = subprocess.run(
+        [sys.executable, "-B", str(RELAY / "codex_routed_bin.py"), "exec", "-m", "gpt-6.3-astra", "-"],
+        cwd=tmp_path, env={**base_env, "MODE": "prompt_echo_only"},
+        input=b"Please analyze this error string:\nERROR: You've hit your usage limit.\n",
+        capture_output=True, timeout=8,
+    )
+    assert r3.returncode == 3
+    assert (tmp_path / "calls").read_text().splitlines() == ["blue"]
+    assert router.is_alias_quota_exhausted(pool, "blue") is False
+
+
+def test_startup_stall_wall_timeout_and_stdout_pipe_disconnect_cleanup(tmp_path: Path) -> None:
+    """Verify startup-stall timeout, wall-clock timeout, and parent stdout pipe disconnect
+    all terminate the child process group cleanly and release reservations."""
+    import os
+
+    pool = tmp_path / "pool"
+    now = time.time()
+    home = pool / "blue"
+    home.mkdir(parents=True)
+    (home / "auth.json").write_text("{}", encoding="utf-8")
+    entries = {
+        "blue": router.AccountSnapshot(
+            alias="blue", codex_home=str(home), email="blue@example.test",
+            account_id="aid-blue", plan_type="pro", ordinary_usage_allowed=True,
+            primary_used_pct=5.0, primary_window_mins=10080, primary_resets_at=int(now + 86400),
+            fetched_at=now,
+        ).to_dict()
+    }
+    state = router.get_state_dir(pool)
+    state.mkdir(parents=True, exist_ok=True)
+    cache_payload = json.dumps({"entries": entries, "generations": {}})
+    (state / "quota_cache.json").write_text(cache_payload, encoding="utf-8")
+
+    fake = tmp_path / "fake_hang"
+    fake.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys, time\n"
+        "from pathlib import Path\n"
+        "assert 'app-server' not in sys.argv, 'unexpected probe'\n"
+        "_ = sys.stdin.buffer.read()\n"
+        "Path(os.environ['PID_FILE']).write_text(str(os.getpid()))\n"
+        "if os.environ.get('EMIT_BANNER') == '1':\n"
+        "    print('started', flush=True)\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    fake.chmod(0o700)
+    base_env = {"CODEX_REAL_BIN": str(fake), "HOME": str(tmp_path), "CODEX_ACCOUNTS_ROOT": str(pool), "PATH": str(tmp_path)}
+
+    # 1. Startup-stall timeout (0 output) -> rc=124, child killed, reservation released
+    pid1 = tmp_path / "p1.pid"
+    t0 = time.monotonic()
+    r1 = subprocess.run(
+        [sys.executable, "-B", str(RELAY / "codex_routed_bin.py"), "exec", "-"],
+        cwd=tmp_path,
+        env={**base_env, "PID_FILE": str(pid1), "CODEX_ROUTER_STARTUP_TIMEOUT_SEC": "0.8", "CODEX_ROUTER_TIMEOUT_SEC": "10"},
+        input=b"hi", capture_output=True, timeout=8,
+    )
+    assert r1.returncode == 124 and (time.monotonic() - t0) < 5.0
+    assert b"startup stall" in r1.stderr
+    assert json.loads((state / "reservations.json").read_text()) == {}
+    child_pid1 = int(pid1.read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid1, 0)
+
+    # 2. Wall-clock timeout after output -> rc=124, child killed, reservation released
+    (state / "quota_cache.json").write_text(cache_payload, encoding="utf-8")
+    pid2 = tmp_path / "p2.pid"
+    r2 = subprocess.run(
+        [sys.executable, "-B", str(RELAY / "codex_routed_bin.py"), "exec", "-"],
+        cwd=tmp_path,
+        env={**base_env, "PID_FILE": str(pid2), "EMIT_BANNER": "1", "CODEX_ROUTER_STARTUP_TIMEOUT_SEC": "5", "CODEX_ROUTER_TIMEOUT_SEC": "1.0"},
+        input=b"hi", capture_output=True, timeout=8,
+    )
+    assert r2.returncode == 124
+    assert b"wall-clock timeout" in r2.stderr
+    assert json.loads((state / "reservations.json").read_text()) == {}
+
+    # 3. Parent stdout pipe disconnect (simulating Windows wsl.exe kill) -> auto-terminates child & clears reservation
+    (state / "quota_cache.json").write_text(cache_payload, encoding="utf-8")
+    pid3 = tmp_path / "p3.pid"
+    proc = subprocess.Popen(
+        [sys.executable, "-B", str(RELAY / "codex_routed_bin.py"), "exec", "-"],
+        cwd=tmp_path,
+        env={**base_env, "PID_FILE": str(pid3), "CODEX_ROUTER_STARTUP_TIMEOUT_SEC": "30", "CODEX_ROUTER_TIMEOUT_SEC": "30"},
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    assert proc.stdin and proc.stdout and proc.stderr
+    proc.stdin.write(b"hi")
+    proc.stdin.close()
+    deadline = time.monotonic() + 5.0
+    while not pid3.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert pid3.exists()
+    child_pid3 = int(pid3.read_text())
+    # Close read end of stdout without signaling proc -> wrapper detects POLLERR and tears down tree!
+    proc.stdout.close()
+    rc3 = proc.wait(timeout=5.0)
+    proc.stderr.close()
+    assert rc3 == 141
+    assert json.loads((state / "reservations.json").read_text()) == {}
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid3, 0)
+
+
+def test_automated_exec_disables_mcp_servers_while_preserving_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Automated `codex exec` / `--ephemeral` disables redundant MCP server spawns unless opted in."""
+    import codex_routed_bin as routed_bin
+
+    monkeypatch.delenv("CODEX_ROUTER_ALLOW_EXEC_MCP", raising=False)
+    for sample in (
+        ["exec", "--sandbox", "read-only", "-"],
+        ["exec", "--ephemeral", "--json", "-"],
+        ["review", "--uncommitted"],
+    ):
+        out = routed_bin.inject_exec_mcp_isolation_flags(sample)
+        assert out[:2] == ["-c", "mcp_servers={}"]
+
+    # Desktop app-server & interactive sessions keep MCP servers enabled
+    assert routed_bin.inject_exec_mcp_isolation_flags(["app-server", "--stdio"]) == ["app-server", "--stdio"]
+    assert routed_bin.inject_exec_mcp_isolation_flags(["explain this repo"]) == ["explain this repo"]
+
+    # Explicit caller mcp_servers override is preserved
+    explicit = ["exec", "-c", "mcp_servers.custom.command=foo", "-"]
+    assert routed_bin.inject_exec_mcp_isolation_flags(explicit) == explicit
+
+    # Explicit env opt-in preserves MCP servers
+    monkeypatch.setenv("CODEX_ROUTER_ALLOW_EXEC_MCP", "1")
+    assert routed_bin.inject_exec_mcp_isolation_flags(["exec", "--ephemeral", "-"]) == ["exec", "--ephemeral", "-"]
+
+

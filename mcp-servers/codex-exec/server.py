@@ -28,6 +28,7 @@ import json
 import os
 import queue
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -42,6 +43,8 @@ CODEX_BIN = os.environ.get("CODEX_BIN", "codex")
 STATE_DIR = Path(os.environ.get("CODEX_EXEC_STATE_DIR", str(Path.home() / ".codex" / "state" / SERVER_NAME)))
 THREADS_DIR = STATE_DIR / "threads"
 PROGRESS_INTERVAL_SEC = float(os.environ.get("CODEX_EXEC_PROGRESS_INTERVAL_SEC", "15"))
+CALL_TIMEOUT_SEC = float(os.environ.get("CODEX_EXEC_TIMEOUT_SEC", "3600"))
+TERM_GRACE_SEC = float(os.environ.get("CODEX_EXEC_TERM_GRACE_SEC", "1.5"))
 DEBUG_LOG = os.environ.get("CODEX_EXEC_DEBUG_LOG", "")
 
 SANDBOX_MODES = ["read-only", "workspace-write", "danger-full-access"]
@@ -175,6 +178,36 @@ class CallOutcome:
         self.completed = False   # turn.completed seen
         self.failed = False      # turn.failed seen — terminal, never cleared
         self.cancelled = False
+        self.timed_out = False
+
+
+def _terminate_tree(proc: subprocess.Popen[bytes], grace: float = TERM_GRACE_SEC) -> None:
+    """Terminate child process group cleanly with bounded SIGKILL escalation."""
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "posix":
+            os.killpg(proc.pid, signal.SIGTERM)
+        else:
+            proc.terminate()
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            return
+    try:
+        proc.wait(timeout=max(0.1, grace))
+    except subprocess.TimeoutExpired:
+        try:
+            if os.name == "posix":
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
 
 
 def run_codex(argv: List[str], prompt: str, request_id: Any, progress_token: Any,
@@ -183,10 +216,16 @@ def run_codex(argv: List[str], prompt: str, request_id: Any, progress_token: Any
     """Run codex exec, streaming events as notifications and answering pings meanwhile."""
     outcome = CallOutcome()
     debug_log("EXEC " + " ".join(argv))
+    popen_kwargs: Dict[str, Any] = {
+        "stdin": subprocess.PIPE,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "cwd": cwd or None,
+    }
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
     try:
-        proc = subprocess.Popen(
-            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd or None,
-        )
+        proc = subprocess.Popen(argv, **popen_kwargs)
     except OSError as exc:
         outcome.error = f"could not start {argv[0]}: {exc}"
         return outcome
@@ -244,7 +283,7 @@ def run_codex(argv: List[str], prompt: str, request_id: Any, progress_token: Any
                 send_message({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
             elif method == "notifications/cancelled" and msg.get("params", {}).get("requestId") == request_id:
                 outcome.cancelled = True
-                proc.terminate()
+                _terminate_tree(proc)
             else:
                 deferred.append(msg)
 
@@ -257,9 +296,14 @@ def run_codex(argv: List[str], prompt: str, request_id: Any, progress_token: Any
         last_progress = time.monotonic()
         while not stop_ticker.wait(min(1.0, PROGRESS_INTERVAL_SEC)):
             service_inbox()
-            if time.monotonic() - last_progress >= PROGRESS_INTERVAL_SEC:
+            now_t = time.monotonic()
+            if CALL_TIMEOUT_SEC > 0 and (now_t - started) >= CALL_TIMEOUT_SEC:
+                outcome.timed_out = True
+                _terminate_tree(proc)
+                return
+            if now_t - last_progress >= PROGRESS_INTERVAL_SEC:
                 progress("working")
-                last_progress = time.monotonic()
+                last_progress = now_t
 
     ticker_thread = threading.Thread(target=ticker, daemon=True)
     ticker_thread.start()
@@ -298,12 +342,20 @@ def run_codex(argv: List[str], prompt: str, request_id: Any, progress_token: Any
             service_inbox()
     finally:
         stop_ticker.set()
-        proc.wait()
-        ticker_thread.join()   # nothing may touch the inbox after we hand control back
-        stderr_thread.join()
+        if proc.poll() is None and (outcome.cancelled or outcome.timed_out):
+            _terminate_tree(proc)
+        try:
+            proc.wait(timeout=max(0.5, TERM_GRACE_SEC + 1.0))
+        except subprocess.TimeoutExpired:
+            _terminate_tree(proc, grace=0.2)
+            proc.wait()
+        ticker_thread.join(timeout=2.0)   # nothing may touch the inbox after we hand control back
+        stderr_thread.join(timeout=2.0)
 
     if outcome.cancelled:
         outcome.error = "cancelled by client"
+    elif outcome.timed_out:
+        outcome.error = f"codex exec timed out after {int(CALL_TIMEOUT_SEC)}s"
     elif outcome.failed:
         pass  # terminal failure: the codex error text stands
     elif outcome.completed:

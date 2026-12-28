@@ -640,6 +640,7 @@ def resolve_loop_codex_routing(
     accounts_root: Path | None = None,
     allow_paper_truth_audit: bool = False,
     excluded_aliases: set[str] | None = None,
+    requested_model: str | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Select optimal Codex account for Code Loop (or explicit read-only Paper Truth Audit) with guarded auto-redeem."""
     lt = st.get("loop_type")
@@ -678,6 +679,7 @@ def resolve_loop_codex_routing(
     proj_root = st.get("wsl_project_root")
     auth_epoch = ctx.get("auth_epoch")
 
+    eff_model = requested_model or codex_step.get("model") or DEFAULT_CODEX_MODEL
     best, ranked, auto_ev, res_id = acct_router.pick_with_backup_auto_redeem(
         root,
         job_size=ctx["job_size"],
@@ -691,6 +693,7 @@ def resolve_loop_codex_routing(
         expected_auth_epoch=int(auth_epoch) if auth_epoch is not None else None,
         require_free=bool(excluded_aliases),
         excluded_aliases=excluded_aliases,
+        requested_model=str(eff_model) if eff_model else None,
     )
     all_alerts = [{"alias": r.snapshot.alias, "alert": a} for r in ranked for a in r.alerts]
     result = {
@@ -3099,6 +3102,7 @@ def cmd_run_codex(args: argparse.Namespace) -> int:
                 reserve=True,
                 accounts_root=accounts_root,
                 allow_paper_truth_audit=(lt == "paper"),
+                requested_model=str(model),
             )
             if routing is not None and not routing.get("skipped"):
                 merge_codex_routing_state(
@@ -3136,8 +3140,17 @@ def cmd_run_codex(args: argparse.Namespace) -> int:
     if out_md_path is not None:
         codex_args += ["-o", str(out_md_path)]
     codex_args.append("-")
-    cmd = [real_codex, *codex_routed_bin.inject_anti_plugin_leak_flags(codex_args)]
+    parsed_cmd = acct_router.parse_codex_argv(codex_args)
+    cmd = [
+        real_codex,
+        *codex_routed_bin.inject_exec_mcp_isolation_flags(
+            codex_routed_bin.inject_anti_plugin_leak_flags(codex_args, parsed_cmd),
+            parsed_cmd,
+        ),
+    ]
 
+    cli_timeout = getattr(args, "timeout", None)
+    cli_startup_timeout = getattr(args, "startup_timeout", None)
     excluded_aliases: set[str] = set()
     max_failover_attempts = 1 if (args.resume or not routing_enabled) else 3
     attempt_idx = 0
@@ -3157,6 +3170,7 @@ def cmd_run_codex(args: argparse.Namespace) -> int:
             else None
         )
         actual_alias = chosen_alias
+        inner_tried: set[str] = set()
         try:
             rc, captured_tid = codex_routed_bin.run_supervised_codex(
                 cmd,
@@ -3164,6 +3178,9 @@ def cmd_run_codex(args: argparse.Namespace) -> int:
                 capture_thread_for=capture_spec,
                 cwd=str(root),
                 input_bytes=prompt_text.encode("utf-8"),
+                timeout_sec=cli_timeout,
+                startup_timeout_sec=cli_startup_timeout,
+                tried_aliases_out=inner_tried,
             )
             if captured_tid and chosen_alias:
                 owner = acct_router.lookup_thread_account(captured_tid, accounts_root=accounts_root) or {}
@@ -3176,19 +3193,21 @@ def cmd_run_codex(args: argparse.Namespace) -> int:
             if res_id:
                 acct_router.release_reservation(accounts_root, res_id)
                 res_id = None
-            for _al in {chosen_alias, actual_alias}:
+            for _al in {chosen_alias, actual_alias, *inner_tried}:
                 if _al:
                     acct_router.invalidate_cache(accounts_root, _al)
 
-        if rc == 0 or attempt_idx >= max_failover_attempts or not chosen_alias:
+        excluded_aliases.update(a for a in (chosen_alias, actual_alias, *inner_tried) if a)
+        if rc == 0 or rc in (124, 141) or attempt_idx >= max_failover_attempts or len(excluded_aliases) >= max_failover_attempts or not chosen_alias:
             return rc
 
         # Mid-run quota exhaustion failover: if run_supervised_codex could not replay pre-work
         # (e.g. account exhausted mid-audit or before editing any file), automatically switch
         # to another available account when disk state is clean or sandbox is read-only.
-        exhausted_now = (
-            acct_router.is_alias_quota_exhausted(accounts_root, actual_alias)
-            or acct_router.is_alias_quota_exhausted(accounts_root, chosen_alias)
+        exhausted_now = any(
+            acct_router.is_alias_quota_exhausted(accounts_root, a)
+            for a in (actual_alias, chosen_alias)
+            if a
         )
         if not exhausted_now:
             return rc
@@ -3207,7 +3226,6 @@ def cmd_run_codex(args: argparse.Namespace) -> int:
             )
             return rc
 
-        excluded_aliases.update(a for a in (chosen_alias, actual_alias) if a)
         if out_md_path is not None and out_md_path.is_file():
             try:
                 out_md_path.unlink()
@@ -3222,6 +3240,7 @@ def cmd_run_codex(args: argparse.Namespace) -> int:
                 accounts_root=accounts_root,
                 allow_paper_truth_audit=(lt == "paper"),
                 excluded_aliases=excluded_aliases,
+                requested_model=str(model),
             )
         except Exception:
             return rc
@@ -5442,6 +5461,8 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--sandbox", choices=["read-only", "workspace-write"])
     sp.add_argument("--fresh", action="store_true")
     sp.add_argument("--dry-run-backup", action="store_true")
+    sp.add_argument("--timeout", type=float, default=None, help="Wall-clock timeout in seconds (0 disables; default 3600)")
+    sp.add_argument("--startup-timeout", type=float, default=None, help="Max seconds with zero output at startup (0 disables; default 180)")
     sp.set_defaults(func=cmd_run_codex)
 
     sp = sub.add_parser("run-cycle", help="Run one atomic Tier-1 Codex -> optional push -> Tier-2 Web Pro cycle for active batch")
