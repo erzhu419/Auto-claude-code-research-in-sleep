@@ -12,10 +12,10 @@ Default to **Scheme A (Codex `gpt-6.3-astra @ ultra` CLI)** whenever the Codex p
    - Write 2–4 non-overlapping prompt files (`<batch_dir>/scout_1.md`, `scout_2.md`, ...) with exact paths/questions and output schema.
    - Launch concurrently in the **SAME turn** via background `run_command` (`WaitMsBeforeAsync=500`, `NotificationTimeoutSeconds=600`–`1200`), then **END THE TURN** to wait at **ZERO LLM turns**:
      ```bash
-     wsl -- bash -lc 'python3 "$HOME/.aris/relay-dir/loop_controller.py" run-codex "<wsl_project_root>" --loop-type code --sandbox read-only --model gpt-6.3-astra --effort ultra --prompt-file "<batch_dir>/scout_1.md" -o "<batch_dir>/scout_1_report.md"'
-     wsl -- bash -lc 'python3 "$HOME/.aris/relay-dir/loop_controller.py" run-codex "<wsl_project_root>" --loop-type code --sandbox read-only --model gpt-6.3-astra --effort ultra --prompt-file "<batch_dir>/scout_2.md" -o "<batch_dir>/scout_2_report.md"'
+     wsl -- bash -lc 'python3 "$HOME/.aris/relay-dir/loop_controller.py" run-codex "<wsl_project_root>" --loop-type code --sandbox read-only --role scout --model gpt-6.3-astra --effort ultra --prompt-file "<batch_dir>/scout_1.md" -o "<batch_dir>/scout_1_report.md"'
+     wsl -- bash -lc 'python3 "$HOME/.aris/relay-dir/loop_controller.py" run-codex "<wsl_project_root>" --loop-type code --sandbox read-only --role scout --model gpt-6.3-astra --effort ultra --prompt-file "<batch_dir>/scout_2.md" -o "<batch_dir>/scout_2_report.md"'
      ```
-     *(For quick non-loop workspaces without `loop_state_code.json`, run routed WSL `codex exec --sandbox read-only -m gpt-6.3-astra -c model_reasoning_effort="ultra" -o "<report.md>" - < "<prompt.md>"`.)*
+     *(Passing `--role scout` exempts parallel read-only scouts from the 3-wave per-milestone Tier-L audit cap; even without `--role scout`, parallel scouts on the same code state share 1 wave. For quick non-loop workspaces without `loop_state_code.json`, run routed WSL `codex exec --sandbox read-only -m gpt-6.3-astra -c model_reasoning_effort="ultra" -o "<report.md>" - < "<prompt.md>"`.)*
 2. **Mode 2 — Parallel Multi-Hypothesis Coding / Disjoint Module Builds (Isolated `git worktree`s)**:
    - Create isolated worktrees so parallel writers never collide:
      ```bash
@@ -98,7 +98,7 @@ python3 "$LOOP_CLI" configure "<wsl_project_root>" \
   --codex-model gpt-6.3-astra --codex-effort ultra \
   --web-alias "<project>-<code|paper>-<gpt|gemini>" \
   --web-model "<6.3 Astra Pro|Neon>" --web-effort max \
-  --max-rounds "$AUTHORIZED_ROUNDS" --remind-after-rounds 0 [--require-plan-fidelity]
+  --max-rounds "$AUTHORIZED_ROUNDS" --max-tier-l-audits 3 --remind-after-rounds 0 [--require-plan-fidelity]
 
 # Open / record round:
 python3 "$LOOP_CLI" next-round "<wsl_project_root>" --loop-type <code|paper> --slug "<slug>"
@@ -121,8 +121,8 @@ python3 "$RELAY_DIR/relay_cli.py" poll <job_id> --wait --exit-on-human
 python3 "$RELAY_DIR/relay_cli.py" read-last -a <alias> -o <out.md> --download-attachments --attachments-dir <att_dir>
 python3 "$RELAY_DIR/relay_cli.py" rollover <alias> --expected-model "6.3 Astra Pro"
 
-# Local Codex & multi-account pool:
-python3 "$LOOP_CLI" run-codex "<wsl_project_root>" --prompt-file <prompt.md> -o <codex_out.md>
+# Local Codex & multi-account pool (`--role tier-l` enforces 3-wave cap; `--role scout` exempts scouts; `--allow-tier-l-override` requires human sign-off):
+python3 "$LOOP_CLI" run-codex "<wsl_project_root>" --role tier-l --prompt-file <prompt.md> -o <codex_out.md>
 python3 "$LOOP_CLI" run-codex "<wsl_project_root>" --loop-type code --sandbox workspace-write --model gpt-6.3-astra --effort ultra --prompt-file <neon_astra_harness_prompt.md> -o <astra_fix_report.md>
 python3 "$RELAY_DIR/codex_account_router.py" status
 python3 "$RELAY_DIR/codex_account_router.py" pin <alias_or_email>

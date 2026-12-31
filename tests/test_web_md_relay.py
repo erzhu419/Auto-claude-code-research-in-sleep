@@ -6535,6 +6535,210 @@ def test_brain_artifact_repo_context_fail_closed_and_provenance_gates(
     assert "include_repo_context=false" in mcp_src and ".gemini/antigravity/brain/" in mcp_src
 
 
+def test_tier_l_milestone_cap_blocks_fourth_wave_preserves_parallel_scouts_and_allows_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify per-milestone distinct-code-state Tier-L audit cap (=3):
+    - Parallel read-only audits/scouts on the SAME code state share 1 wave (even when writing under workflow/).
+    - Explicit `--role scout` never consumes Tier-L budget even across code edits.
+    - 4th distinct code-state Tier-L read-only audit fails closed (exit 2, tier_l_audit_cap_exceeded).
+    - Explicit human `--allow-tier-l-override` permits an audited override and records the rationale.
+    - Advancing to a new round resets the wave counter cleanly to 0/3.
+    """
+    import codex_routed_bin
+    import loop_controller
+
+    proj = tmp_path / "tier_l_cap_proj"
+    proj.mkdir()
+    src = proj / "model.py"
+    src.write_text("VALUE = 1\n", encoding="utf-8")
+
+    monkeypatch.setenv("CODEX_ROUTER_DISABLED", "1")
+    monkeypatch.setattr(
+        codex_routed_bin,
+        "run_supervised_codex",
+        lambda *a, **kw: (0, None),
+    )
+
+    assert loop_controller.main([
+        "configure", str(proj), "--loop-type", "code", "--max-tier-l-audits", "3",
+    ]) == 0
+    capsys.readouterr()
+    assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "m1", "--skip-codex-probe"]) == 0
+    capsys.readouterr()
+
+    # Wave 1: two parallel read-only runs on the SAME code state (plus writing workflow/ report) -> still 1 wave!
+    assert loop_controller.main([
+        "run-codex", str(proj), "--loop-type", "code", "--sandbox", "read-only", "--prompt", "audit pass 1a",
+    ]) == 0
+    (proj / "workflow" / "scratch_scout.md").write_text("report a\n", encoding="utf-8")
+    assert loop_controller.main([
+        "run-codex", str(proj), "--loop-type", "code", "--sandbox", "read-only", "--prompt", "audit pass 1b",
+    ]) == 0
+    capsys.readouterr()
+    st1 = loop_controller.load_state(proj, "code")
+    b1 = loop_controller.evaluate_tier_l_audit_budget(st1)
+    assert b1["waves_used"] == 1 and b1["cap"] == 3 and b1["cap_reached"] is False
+    assert b1["waves"][0]["runs"] == 2
+
+    # Wave 2: edit code file -> counts as Pass 2/3 and emits diff-only guidance
+    src.write_text("VALUE = 2\n# pass 2 fix\n", encoding="utf-8")
+    assert loop_controller.main([
+        "run-codex", str(proj), "--loop-type", "code", "--sandbox", "read-only", "--prompt", "audit pass 2",
+    ]) == 0
+    err2 = capsys.readouterr().err
+    assert "Pass 2/3" in err2 and "diff-only" in err2
+
+    # Explicit `--role scout` on a changed file MUST NOT consume Tier-L wave budget
+    src.write_text("VALUE = 25\n# scout check\n", encoding="utf-8")
+    assert loop_controller.main([
+        "run-codex", str(proj), "--loop-type", "code", "--sandbox", "read-only", "--role", "scout",
+        "--prompt", "parallel scout",
+    ]) == 0
+    capsys.readouterr()
+    assert loop_controller.evaluate_tier_l_audit_budget(loop_controller.load_state(proj, "code"))["waves_used"] == 2
+
+    # Wave 3 (FINAL): edit code file -> counts as Pass 3/3 and marks cap_reached=True
+    src.write_text("VALUE = 3\n# pass 3 fix\n", encoding="utf-8")
+    assert loop_controller.main([
+        "run-codex", str(proj), "--loop-type", "code", "--sandbox", "read-only", "--prompt", "audit pass 3",
+    ]) == 0
+    err3 = capsys.readouterr().err
+    assert "FINAL Pass 3/3" in err3
+    b3 = loop_controller.evaluate_tier_l_audit_budget(loop_controller.load_state(proj, "code"))
+    assert b3["waves_used"] == 3 and b3["cap_reached"] is True and b3["remaining_waves"] == 0
+
+    # Wave 4: another code edit -> BLOCKED fail-closed (exit 2) with tier_l_audit_cap_exceeded!
+    src.write_text("VALUE = 4\n# pass 4 attempt\n", encoding="utf-8")
+    rc4 = loop_controller.main([
+        "run-codex", str(proj), "--loop-type", "code", "--sandbox", "read-only", "--prompt", "audit pass 4",
+    ])
+    err4 = capsys.readouterr().err
+    assert rc4 == 2
+    assert "tier_l_audit_cap_exceeded" in err4
+    assert "TIER_L_CAP_REACHED" in err4
+
+    # Human explicit override succeeds and records override_reason
+    rc4_ov = loop_controller.main([
+        "run-codex", str(proj), "--loop-type", "code", "--sandbox", "read-only",
+        "--allow-tier-l-override", "Human approved one final check",
+        "--prompt", "audit pass 4 override",
+    ])
+    capsys.readouterr()
+    assert rc4_ov == 0
+    st4 = loop_controller.load_state(proj, "code")
+    assert st4["tier_l_audit_tracker"]["waves"][-1]["override_reason"] == "Human approved one final check"
+
+    # Closing Round 1 and opening Round 2 resets Tier-L wave counter cleanly to 0/3
+    assert loop_controller.main([
+        "record-round", str(proj), "--loop-type", "code",
+        "--verdict", "milestone_passed", "--p0-count", "0", "--p1-count", "0",
+    ]) == 0
+    assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "m2", "--skip-codex-probe"]) == 0
+    capsys.readouterr()
+    b_next = loop_controller.evaluate_tier_l_audit_budget(loop_controller.load_state(proj, "code"))
+    assert b_next["waves_used"] == 0 and b_next["cap_reached"] is False
+
+
+def test_rotating_whack_a_mole_new_p0_ids_trip_tier_l_cap_and_unlock_three_referee_action(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify closing old P0s while minting brand-new P0 IDs each round still trips the 3-pass
+    milestone cap (`rotating_new_p0_whack_a_mole` + `tier_l_milestone_cap_exceeded` + `strategic_fork`),
+    switches check-three-referee from FIX_P0_FIRST to TIER_L_CAP_REACHED_ESCALATE_OR_TRIAGE,
+    and injects the Scientific P0 Threat-Model Boundary into prompt packs and skills."""
+    import loop_controller
+
+    proj = tmp_path / "whack_a_mole_proj"
+    proj.mkdir()
+    assert loop_controller.main([
+        "configure", str(proj), "--loop-type", "code", "--remind-after-rounds", "0", "--max-rounds", "10",
+    ]) == 0
+    capsys.readouterr()
+
+    # Round 1: prompt injection carries Scientific P0 Threat-Model Boundary & Hard Tier-L Audit Cap
+    assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "r1", "--skip-codex-probe"]) == 0
+    nr1 = json.loads(capsys.readouterr().out)
+    ptxt1 = Path(nr1["prompt_injection_md"]).read_text(encoding="utf-8")
+    assert "Scientific P0 Threat-Model Boundary" in ptxt1
+    assert "MAX `P2`" in ptxt1
+    assert "Hard Tier-L Audit Cap" in ptxt1
+
+    assert loop_controller.main([
+        "record-round", str(proj), "--loop-type", "code",
+        "--verdict", "needs_targeted_fix", "--p0-count", "2", "--p1-count", "0",
+        "--open-issues-json", json.dumps([
+            {"id": "R1-P0-01", "severity": "P0", "summary": "missing horizon clamp"},
+            {"id": "R1-P0-02", "severity": "P0", "summary": "wrong metric denominator"},
+        ]),
+    ]) == 0
+    r1 = json.loads(capsys.readouterr().out)
+    assert r1["p0_escalation"]["stage"] == "normal"
+
+    # Round 2: close ALL R1 P0s, mint brand-new R2-P0-01 -> triggers rotating_new_p0_whack_a_mole!
+    assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "r2", "--skip-codex-probe"]) == 0
+    capsys.readouterr()
+    assert loop_controller.main([
+        "record-round", str(proj), "--loop-type", "code",
+        "--verdict", "needs_targeted_fix", "--p0-count", "1", "--p1-count", "0",
+        "--resolved-id", "R1-P0-01", "--resolved-id", "R1-P0-02",
+        "--open-issues-json", json.dumps([
+            {"id": "R2-P0-01", "severity": "P0", "summary": "unrelated field mismatch in synthetic json"},
+        ]),
+    ]) == 0
+    r2 = json.loads(capsys.readouterr().out)
+    assert r2["p0_escalation"]["stage"] == "codex_astra_ultra"
+    assert "rotating_new_p0_whack_a_mole" in r2["p0_escalation"]["triggers"]
+    assert r2["status"] == "active"
+
+    # Round 3: close R2-P0-01, mint brand-new R3-P0-01 -> trips milestone cap & architectural_escalation pause!
+    assert loop_controller.main(["next-round", str(proj), "--loop-type", "code", "--slug", "r3", "--skip-codex-probe"]) == 0
+    capsys.readouterr()
+    assert loop_controller.main([
+        "record-round", str(proj), "--loop-type", "code",
+        "--verdict", "needs_targeted_fix", "--p0-count", "1", "--p1-count", "0",
+        "--resolved-id", "R2-P0-01",
+        "--open-issues-json", json.dumps([
+            {"id": "R3-P0-01", "severity": "P0", "summary": "another freshly minted compact summary probe"},
+        ]),
+    ]) == 0
+    r3 = json.loads(capsys.readouterr().out)
+    esc3 = r3["p0_escalation"]
+    assert esc3["stage"] == "architectural_escalation"
+    assert esc3["trigger_strategic_fork"] is True
+    assert "rotating_new_p0_whack_a_mole" in esc3["triggers"]
+    assert "tier_l_milestone_cap_exceeded" in esc3["triggers"]
+    assert r3["status"] == "paused"
+    assert r3["should_continue"] is False
+
+    # check-three-referee MUST NOT push Neon back into FIX_P0_FIRST once cap/escalation tripped!
+    gate = loop_controller.evaluate_three_referee_gate(proj, loop_type="code")
+    assert gate["allowed"] is False
+    assert gate["recommended_fixer"] == "architectural_escalation"
+    assert "TIER_L_CAP_REACHED_ESCALATE_OR_TRIAGE" in gate["next_action"]
+    assert "FIX_P0_FIRST" not in gate["next_action"]
+
+    # status surfaces tier_l_budget cleanly
+    assert loop_controller.main(["status", str(proj), "--loop-type", "code"]) == 0
+    st_out = json.loads(capsys.readouterr().out)
+    assert st_out["tier_l_budget"]["cap"] == 3
+    assert st_out["tier_l_budget"]["trailing_p0_rounds"] == 3
+
+    # Skill parity across main SKILL.md, ops reference, and Codex skill mirrors
+    wf_skill = (REPO_ROOT / "skills" / "research-relay-workflow" / "SKILL.md").read_text(encoding="utf-8")
+    assert "Scientific P0 Threat-Model Boundary" in wf_skill
+    assert "max_tier_l_audits_per_milestone = 3" in wf_skill
+    ops_ref = (REPO_ROOT / "skills" / "research-relay-workflow" / "references" / "ops-and-cli-reference.md").read_text(encoding="utf-8")
+    assert "--role scout" in ops_ref and "--max-tier-l-audits 3" in ops_ref
+    codex_skill = (REPO_ROOT / "skills" / "skills-codex" / "research-relay-workflow" / "SKILL.md").read_text(encoding="utf-8")
+    assert "Tier-L" in codex_skill and "P2" in codex_skill
+    codex_rev = (REPO_ROOT / "skills" / "skills-codex" / "research-relay-workflow" / "references" / "reviews.md").read_text(encoding="utf-8")
+    assert "≤3 轮/里程碑" in codex_rev and "科研 P0 威胁边界" in codex_rev
+
+
+
 
 
 

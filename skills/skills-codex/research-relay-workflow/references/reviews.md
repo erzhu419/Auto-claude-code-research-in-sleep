@@ -4,7 +4,7 @@
 
 ## 先核实现场
 
-- 重大修改、可疑结果、首次成功或达标先做独立本地只读核查。对照路线图、差异和实际运行物，核验种子、输入、分割、超时、指标分母、成本、失败行和核心机制。记录真实偏差及其影响。修本地 P0 并复测，同一问题两次修复无效时重评架构，保留未解决的问题。没有通过的核验不得签收。
+- 重大修改、可疑结果、首次成功或达标先做独立本地只读核查（活跃循环内走 `loop_controller.py run-codex`，默认上限 **≤3 轮/里程碑**：Pass 1 全量 → Pass 2 仅审修复 diff → Pass 3 仅回归闭环，禁止 Pass 4+）。对照路线图、差异和实际运行物，核验种子、输入、分割、超时、指标分母、成本、失败行和核心机制。**明确科研 P0 威胁边界**：仅真实代码/真实仿真/真实数据流能触发的缺陷、泄漏或作弊算 `P0`；任何需要手动篡改落盘 JSON/JSONL、构造真实管线永不产出的合成载荷或持测试私钥重签的对抗探针最高记 `P2`（留档不阻塞，除非研究主题就是防篡改安全），避免防御性堆叠校验反致误杀真实样本。修本地真实 `P0` 并复测；同一问题两次修复无效、旧 P0 关完不断换号冒新 P0 或达到 3 轮里程碑上限时，立即停止本地补丁循环并升维重评/交 Web Pro 或人工裁决。没有通过的核验不得签收。
 - 里程碑或效果差时，在当前批次 `05_plan_fidelity_and_integrity_audit.md` 逐项列 `EXACT`、`MODIFIED_OR_COMPROMISED`、`DROPPED_OR_DEFERRED`、原因、代表性证据和实际触发次数。仅按实证填写 `record-fidelity-audit "$ROOT"` 的 `--plan-compared-ok --no-cheating-ok --mechanism-active-ok --mechanism-activations N --dossier-file FILE`，按需附 `--trace-file FILE`、遗漏与妥协数量、备注。原始轨迹保留在本地。
 - 代码送审前用 `check-plan-fidelity "$ROOT" --before-web-review`，三审前用 `check-three-referee "$ROOT" --loop-type code`。不能用预检代替完整签收。冻结确认、大规模实验及正式签收按同一版本核实本地和网页审核。改动后重新检查凭据有效性。
 - 实跑前用 `python3 "$LOOP" check-pre-experiment "$ROOT" --experiment-tier "$TIER"`（`pilot`、`confirmation`、`large_sweep`）。按项目约定和确认要求加 `--require-plan-fidelity` 并完整跑 `check-plan-fidelity "$ROOT"`。多账号或多线程扩容先用 `check-scale-safety` 检查账号、并发、次数和单次磁盘量，用 `record-scale-audit` 如实记录核验。查询各子命令 `--help` 获取参数。

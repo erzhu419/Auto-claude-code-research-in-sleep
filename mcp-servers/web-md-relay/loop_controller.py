@@ -85,6 +85,7 @@ PRE_EXPERIMENT_PASSING_VERDICTS = {
 }
 DEFAULT_CARBON_P0_ESCALATION_ATTEMPTS = 2
 DEFAULT_ASTRA_P0_ESCALATION_ATTEMPTS = 2
+DEFAULT_MAX_TIER_L_AUDITS_PER_MILESTONE = 3
 DEFAULT_CODE_MODEL = "gpt-6.3-astra"
 DEFAULT_CODE_EFFORT = "ultra"
 DEFAULT_CODEX_MODEL = "gpt-6.3-astra"
@@ -177,6 +178,7 @@ CODE_LOOP_DEFAULTS: dict[str, Any] = {
         "pause_each_round": False,
         "carbon_p0_escalation_attempts": DEFAULT_CARBON_P0_ESCALATION_ATTEMPTS,
         "astra_p0_escalation_attempts": DEFAULT_ASTRA_P0_ESCALATION_ATTEMPTS,
+        "max_tier_l_audits_per_milestone": DEFAULT_MAX_TIER_L_AUDITS_PER_MILESTONE,
         "escalation_codex_model": DEFAULT_ESCALATION_CODEX_MODEL,
         "escalation_codex_effort": DEFAULT_ESCALATION_CODEX_EFFORT,
         "perf_detour_threshold_seconds": DEFAULT_PERF_DETOUR_THRESHOLD_SECONDS,
@@ -953,14 +955,24 @@ def build_round_prompt_injection(
             "2. **Convergence & Main-Contribution Ablation**: Do experimental metrics show convergence, and does the core mechanism's ablation beat bare baselines and previous milestones without alternative explanations or leakage?",
             "3. **Roadmap Alignment & Next Direction**: Relative to `workflow/ROADMAP.md`, is there any remaining high-leverage next direction or necessary experiment — OR can we declare the code stage complete?",
             "4. **Dual-Model Convergence Declaration**: Explicitly state at the end of your reply:",
-            "   - Severity-tagged issues: `P0` (blocking bug/leak/ledger flaw), `P1` (important), `P2` (minor)",
+            "   - Severity-tagged issues: `P0` (blocking real-runtime bug/cheating/leak/ledger flaw), `P1` (important), `P2` (minor / out-of-threat-model synthetic probe)",
             "   - `new_direction_proposed`: `yes` / `no`",
             "   - `disagreement_status`: `aligned` / `minor` / `ping_pong` (flag if asking to revert something the other model intentionally changed)",
             "   - `goal_achieved`: `yes` / `no` (whether code stage can be considered complete)",
             "   - `verdict`: `code_stage_complete` | `ready_for_paper` | `milestone_passed` | `needs_targeted_fix` | `strategic_fork` | `direction_refuted`",
             "",
+            "## 2.5 Scientific P0 Threat-Model Boundary & Milestone Tier-L Hard Cap (Anti-Red-Team-Drift)",
+            "- **Real Scientific P0 (Blocking — MUST FIX)**: ONLY bugs, crashes, silent NaNs/wrong denominators, prompt spoilers/cheating, train/eval/split leakage, inactive claimed mechanisms (`activation_count == 0`), or protocol violations **reachable via real production code paths, real simulator outputs, or real datasets**.",
+            "- **Synthetic Adversarial Tampering = MAX `P2` (Log & NEVER Block)**: Any counterexample that requires **manually editing/forging on-disk JSON/JSONL/artifact files, crafting synthetic payloads that no real pipeline code path emits, or re-signing tampered artifacts with test/offline private keys** is OUT OF THREAT MODEL for research prototypes (unless cryptographic/Byzantine security is the paper's core stated thesis). Downgrade to `P2` with a 1-line threat-model note — DO NOT add defensive anti-tamper code that bloats validators or risks breaking real runs.",
+            f"- **Hard Tier-L Audit Cap (`<= {evaluate_tier_l_audit_budget(st)['cap']}` Distinct-Code-State Passes / Milestone; Used This Round: `{evaluate_tier_l_audit_budget(st)['waves_used']}/{evaluate_tier_l_audit_budget(st)['cap']}`)**:",
+            "  - **Pass 1**: Full post-build Tier-L audit under the scientific threat model above.",
+            "  - **Pass 2**: **DIFF-ONLY** verification of Pass-1 fixes (NEVER launch a fresh greenfield red-team hunt).",
+            "  - **Pass 3 (FINAL)**: **NARROW REGRESSION-ONLY** closure check.",
+            "  - **Hard Stop After Pass 3 (NO Pass 4+)**: Even if prior P0 IDs closed and fresh P0 IDs appeared, STOP local Tier-L looping immediately. Downgrade out-of-threat-model probes to `P2` so real `P0 = 0`, OR escalate genuine architectural/scope conflicts directly to **ChatGPT Web `6.3 Astra Pro`** / Human decision.",
+            "- **No Defensive Over-Hardening & No Raw-CLI Bypass**: Do NOT pre-harden validators out of fear of hypothetical GPT Web boundary questions (answer out-of-scope tamper probes by stating the research threat model). Inside active loops, always dispatch Tier-L audits via `loop_controller.py run-codex` (use `--role scout` for parallel read-only scouts) so the wave cap stays enforced.",
+            "",
             "## 3. PI Triage Constitution (For Antigravity Neon)",
-            "- **MUST FIX** all verified `P0` code bugs, data/eval leaks, cheating/shortcuts, numerical mismatches, and premature closures.",
+            "- **MUST FIX** all verified real-runtime `P0` code bugs, data/eval leaks, cheating/shortcuts, numerical mismatches, and premature closures — and **ACTIVELY DOWNGRADE** synthetic disk-tamper / private-key-forgery probes to `P2` in `04_triage_decision.md`.",
             "- **PI FINAL AUTHORITY**: Antigravity (Gemini) owns breakthrough direction and final triage decisions; GPT's overly conservative scope-shrink suggestions may be overruled with written rationale in `04_triage_decision.md`.",
             "- **Strict Language Boundary**: Direct User↔Neon chat stays in Chinese, but ALL dispatched subagent tasks, Codex CLI prompts/harnesses, Web Relay prompts & handoff/fidelity dossiers (ChatGPT Web & Gemini Web), and audit outputs MUST be written in **English** (requesting replies in English).",
             "- **Web Thread Reuse-First Decision Gate**: Before EVERY web send, default to **reusing** this conversation's existing healthy canonical alias (`<project>-code-gpt`) with delta updates so `6.3 Astra Pro` does not re-read the repo from scratch; do NOT invent throwaway per-milestone aliases. Open a new tab (`new_thread`/`rollover`, noting a 1-line reason) ONLY for unrelated topics, genuine blind/zero-bias audits, length-limit/downgrade/stall, one-time account shift (then reuse that tab), or paradigm pivots where old history would actively mislead.",
@@ -1196,6 +1208,68 @@ def _is_codex_primary_coder(st: dict[str, Any] | None) -> bool:
     return "gpt-" in mdl or "astra" in mdl or "codex" in mdl
 
 
+def evaluate_tier_l_audit_budget(st: dict[str, Any] | None) -> dict[str, Any]:
+    """Evaluate per-milestone Tier-L audit wave budget (Code Loop only; default cap = 3 distinct code states)."""
+    if not isinstance(st, dict) or st.get("loop_type") != "code":
+        return {
+            "enabled": False,
+            "cap": DEFAULT_MAX_TIER_L_AUDITS_PER_MILESTONE,
+            "waves_used": 0,
+            "remaining_waves": DEFAULT_MAX_TIER_L_AUDITS_PER_MILESTONE,
+            "cap_reached": False,
+            "trailing_p0_rounds": 0,
+            "next_wave_index": 1,
+            "next_wave_scope": "N/A",
+            "waves": [],
+        }
+    term = st.get("termination") or {}
+    cap = max(1, int(term.get("max_tier_l_audits_per_milestone") or DEFAULT_MAX_TIER_L_AUDITS_PER_MILESTONE))
+    cur_round = int(st.get("current_round") or 0)
+    active_batch = st.get("active_batch")
+    tracker = st.get("tier_l_audit_tracker")
+    active_waves: list[dict[str, Any]] = []
+    if isinstance(tracker, dict):
+        same_round = int(tracker.get("round") or 0) == cur_round
+        same_batch = (tracker.get("active_batch") or None) == (active_batch or None)
+        if same_round and same_batch and isinstance(tracker.get("waves"), list):
+            active_waves = [w for w in tracker["waves"] if isinstance(w, dict)]
+
+    trailing_p0_rounds = 0
+    for r in reversed(list(st.get("rounds") or [])):
+        if int(r.get("p0_count") or 0) > 0:
+            trailing_p0_rounds += 1
+        else:
+            break
+
+    waves_used = len(active_waves)
+    remaining = max(0, cap - waves_used)
+    cap_reached = waves_used >= cap
+    next_idx = waves_used + 1
+    if cap_reached:
+        scope = (
+            f"CAP_REACHED ({waves_used}/{cap}) — STOP local Tier-L looping! Downgrade synthetic "
+            "disk-tamper/private-key probes to P2 or escalate real conflicts to ChatGPT Web 6.3 Astra Pro / Human."
+        )
+    elif next_idx == 1:
+        scope = f"Pass 1/{cap} — full post-build Tier-L audit (real-runtime bugs/cheating/leakage only; synthetic tamper probes = max P2)"
+    elif next_idx < cap:
+        scope = f"Pass {next_idx}/{cap} — DIFF-ONLY verification of prior fixes (DO NOT launch a fresh greenfield red-team hunt)"
+    else:
+        scope = f"FINAL Pass {next_idx}/{cap} — NARROW REGRESSION-ONLY closure check (no fresh out-of-scope P0 hunts)"
+
+    return {
+        "enabled": True,
+        "cap": cap,
+        "waves_used": waves_used,
+        "remaining_waves": remaining,
+        "cap_reached": cap_reached,
+        "trailing_p0_rounds": trailing_p0_rounds,
+        "next_wave_index": next_idx,
+        "next_wave_scope": scope,
+        "waves": active_waves,
+    }
+
+
 def evaluate_p0_escalation(st: dict[str, Any]) -> dict[str, Any]:
     """Anti-stuck P0 escalation & circuit breaker (Code Loop ONLY; NEVER Paper Loop).
 
@@ -1219,6 +1293,8 @@ def evaluate_p0_escalation(st: dict[str, Any]) -> dict[str, Any]:
     primary_codex = _is_codex_primary_coder(st)
     max_attempts = max(1, int(term.get("carbon_p0_escalation_attempts") or DEFAULT_CARBON_P0_ESCALATION_ATTEMPTS))
     max_astra_attempts = max(1, int(term.get("astra_p0_escalation_attempts") or DEFAULT_ASTRA_P0_ESCALATION_ATTEMPTS))
+    max_tier_l_cap = max(1, int(term.get("max_tier_l_audits_per_milestone") or DEFAULT_MAX_TIER_L_AUDITS_PER_MILESTONE))
+    tier_l_budget = evaluate_tier_l_audit_budget(st)
     esc_model = str(term.get("escalation_codex_model") or DEFAULT_ESCALATION_CODEX_MODEL)
     esc_effort = str(term.get("escalation_codex_effort") or DEFAULT_ESCALATION_CODEX_EFFORT)
     wsl_root = str(st.get("wsl_project_root") or "<wsl_project_root>")
@@ -1235,6 +1311,9 @@ def evaluate_p0_escalation(st: dict[str, Any]) -> dict[str, Any]:
         "primary_coder": "neon_harness_codex_astra_ultra" if primary_codex else "carbon_swarm",
         "max_carbon_p0_attempts": 0 if primary_codex else max_attempts,
         "max_astra_p0_attempts": max_astra_attempts,
+        "max_tier_l_audits_per_milestone": max_tier_l_cap,
+        "tier_l_waves_used": tier_l_budget["waves_used"],
+        "tier_l_cap_reached": tier_l_budget["cap_reached"],
         "consecutive_p0_rounds": 0,
         "failed_carbon_cycles": 0,
         "astra_failed_cycles": 0,
@@ -1364,6 +1443,25 @@ def evaluate_p0_escalation(st: dict[str, Any]) -> dict[str, Any]:
             f"({p0_streak - 1} consecutive fix cycle(s) failed to clear P0s)"
         )
 
+    # 4b. Rotating new-ID whack-a-mole P0s: prior P0s were closed while brand-new P0 IDs were minted
+    if p0_streak >= 2:
+        prior_closed_in_streak = any(bool(r.get("resolved_ids")) for r in trailing_p0_rounds[1:])
+        new_p0_minted_in_streak = any(
+            any(str(it.get("severity") or "").upper() == "P0" for it in (r.get("added_issues") or []))
+            for r in trailing_p0_rounds[1:]
+        )
+        if prior_closed_in_streak and new_p0_minted_in_streak:
+            if "rotating_new_p0_whack_a_mole" not in triggers:
+                triggers.append("rotating_new_p0_whack_a_mole")
+            for item in open_p0s:
+                if item.get("id"):
+                    stuck_ids.add(str(item["id"]))
+            reasons.append(
+                f"Whack-a-mole P0 churn across {p0_streak} consecutive rounds: previous P0 IDs were closed "
+                "while brand-new P0 IDs were opened (counts against the milestone Tier-L cap; verify "
+                "scientific P0 threat-model boundary and downgrade synthetic disk-tamper probes to P2)."
+            )
+
     # Count Astra failed cycles in current P0 sequence
     explicit_astra_failures = sum(
         1 for r in trailing_p0_rounds if str(r.get("fixer") or "").strip().lower() == "codex_astra_ultra"
@@ -1401,20 +1499,34 @@ def evaluate_p0_escalation(st: dict[str, Any]) -> dict[str, Any]:
             if item.get("id"):
                 stuck_ids.add(str(item["id"]))
 
+    milestone_cap_tripped = bool(
+        (primary_codex and p0_streak >= max_tier_l_cap)
+        or (tier_l_budget["cap_reached"] and (cur_p0_count > 0 or bool(open_p0s)))
+    )
+    if milestone_cap_tripped and "tier_l_milestone_cap_exceeded" not in triggers:
+        triggers.append("tier_l_milestone_cap_exceeded")
+        for item in open_p0s:
+            if item.get("id"):
+                stuck_ids.add(str(item["id"]))
+        reasons.append(
+            f"Milestone Tier-L audit cap reached (p0_streak={p0_streak}, tier_l_waves={tier_l_budget['waves_used']}, "
+            f"cap={max_tier_l_cap}); STOP local Tier-L fix/re-audit looping regardless of whether new P0 IDs appeared."
+        )
+
     base_res["consecutive_p0_rounds"] = p0_streak
     base_res["failed_carbon_cycles"] = failed_carbon_cycles
     base_res["astra_failed_cycles"] = astra_failed_cycles
     if not triggers:
         return base_res
 
-    # Stage 2 Circuit Breaker: Astra failed >= max_astra_attempts cycles -> escalate to 6.3 Astra Pro / Human strategic_fork!
-    if astra_failed_cycles >= max_astra_attempts:
-        if "astra_p0_cap_exceeded" not in triggers:
+    # Stage 2 Circuit Breaker: Astra failed >= max_astra_attempts cycles OR milestone Tier-L cap hit -> escalate!
+    if astra_failed_cycles >= max_astra_attempts or milestone_cap_tripped:
+        if astra_failed_cycles >= max_astra_attempts and "astra_p0_cap_exceeded" not in triggers:
             triggers.append("astra_p0_cap_exceeded")
         reasons.append(
-            f"Codex {esc_model} ({esc_effort}) failed {astra_failed_cycles} consecutive P0 cycle(s) "
-            f"(>= {max_astra_attempts}); stopping brute-force patching -> trigger strategic_fork for "
-            "ChatGPT Web 6.3 Astra Pro architectural consultation or human decision."
+            f"Codex {esc_model} ({esc_effort}) hit P0 / Tier-L cap (astra_failed_cycles={astra_failed_cycles}/{max_astra_attempts}, "
+            f"p0_streak={p0_streak}/{max_tier_l_cap}); stopping local Tier-L patching -> trigger strategic_fork to "
+            "downgrade out-of-threat-model synthetic probes to P2 or escalate to ChatGPT Web 6.3 Astra Pro / Human."
         )
         base_res.update({
             "triggered": True,
@@ -2426,6 +2538,8 @@ def _configure_settings(args: argparse.Namespace, base: dict, chosen_alias: str)
         base["termination"]["remind_after_rounds"] = max(0, int(args.remind_after_rounds))
     if getattr(args, "perf_detour_threshold_seconds", None) is not None and args.loop_type == "code":
         base["termination"]["perf_detour_threshold_seconds"] = max(0.0, float(args.perf_detour_threshold_seconds))
+    if getattr(args, "max_tier_l_audits", None) is not None and args.loop_type == "code":
+        base["termination"]["max_tier_l_audits_per_milestone"] = max(1, int(args.max_tier_l_audits))
     if args.stop_when_zero_p1:
         base["termination"]["require_zero_p1"] = True
     if args.require_evidence:
@@ -2502,6 +2616,8 @@ def cmd_configure(args: argparse.Namespace) -> int:
             state["scale_safety_audit"] = existing["scale_safety_audit"]
         if keep_history and isinstance(existing.get("plan_fidelity_audit"), dict):
             state["plan_fidelity_audit"] = existing["plan_fidelity_audit"]
+        if keep_history and isinstance(existing.get("tier_l_audit_tracker"), dict):
+            state["tier_l_audit_tracker"] = existing["tier_l_audit_tracker"]
         if args.initial_issue:
             for idx, txt in enumerate(args.initial_issue, 1):
                 state["open_issues"].append(
@@ -3009,19 +3125,153 @@ def _snapshot_git_worktree_fingerprint(root: Path) -> str | None:
     return h.hexdigest()
 
 
+def _compute_tier_l_wave_key(root: Path) -> tuple[str, str | None]:
+    """Return a code-state fingerprint excluding `workflow/` so parallel scouts share 1 wave while each code fix starts a new wave."""
+    head_sha = detect_git_commit(root)
+    if head_sha is not None:
+        h = hashlib.sha256()
+        h.update(head_sha.encode("ascii"))
+        for git_args in (
+            ["status", "--porcelain=v1", "-uall", "--", ".", ":!workflow"],
+            ["diff", "--no-ext-diff", "--", ".", ":!workflow"],
+            ["diff", "--cached", "--no-ext-diff", "--", ".", ":!workflow"],
+        ):
+            try:
+                r = subprocess.run(
+                    ["git", "-C", str(root), *git_args],
+                    capture_output=True, text=True, timeout=5.0, check=False,
+                )
+                h.update(b"\x00")
+                h.update((r.stdout if r.returncode == 0 else "").encode("utf-8", errors="replace"))
+            except Exception:
+                h.update(b"\x00")
+        return f"git:{head_sha[:12]}:{h.hexdigest()[:16]}", head_sha
+
+    # Non-git workspace fallback: fingerprint non-workflow files by relative path, size, and mtime_ns
+    h = hashlib.sha256()
+    entries: list[str] = []
+    try:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if d not in (".git", "__pycache__", ".pytest_cache", "node_modules", ".venv", "venv")
+                and not (Path(dirpath) == root and d == "workflow")
+            )
+            for fn in sorted(filenames):
+                fp = Path(dirpath) / fn
+                try:
+                    st_info = fp.stat()
+                    rel = fp.relative_to(root).as_posix()
+                    entries.append(f"{rel}:{st_info.st_size}:{st_info.st_mtime_ns}")
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    h.update("\n".join(entries).encode("utf-8", errors="replace"))
+    return f"fs:{h.hexdigest()[:16]}", None
+
+
 def cmd_run_codex(args: argparse.Namespace) -> int:
     """Run Codex audit strictly fail-closed with shared thread capture, reservation & supervision.
 
     Supports both Code Loop (`steps.codex_audit`) and Paper Loop zero-context read-only truth audit
     (`--loop-type paper`, `steps.truth_audit`, strictly enforcing `sandbox="read-only"`).
+    Enforces the per-milestone Tier-L distinct-code-state audit wave cap (`max_tier_l_audits_per_milestone`,
+    default 3) for read-only Code Loop audits unless `--role scout` or explicit human `--allow-tier-l-override`.
     """
     root = daemon.normalize_local_path(args.project_root)
     lt = getattr(args, "loop_type", None) or "code"
+    role = str(getattr(args, "role", None) or "auto").strip().lower()
+    tier_l_override = str(getattr(args, "allow_tier_l_override", None) or "").strip()
+
     with loop_state_lock(root, lt):
         st = load_state(root, lt)
         relay_planning.check_dispatch(st, root)
         if not st:
             raise RuntimeError(f"{lt} loop_state not initialized in {root}; run 'configure --loop-type {lt}' first")
+        codex_step_preview = (st.get("steps") or {}).get("truth_audit" if lt == "paper" else "codex_audit") or {}
+        eff_sandbox_preview = "read-only" if lt == "paper" else (args.sandbox or codex_step_preview.get("sandbox") or "read-only")
+
+        # Hard Per-Milestone Tier-L Audit Wave Cap (Code Loop read-only audits only; scouts exempt)
+        is_tier_l_audit = (
+            lt == "code"
+            and str(eff_sandbox_preview) == "read-only"
+            and role in ("auto", "tier-l")
+            and not args.resume
+        )
+        if is_tier_l_audit:
+            term_cfg = st.get("termination") or {}
+            tier_l_cap = max(
+                1,
+                int(term_cfg.get("max_tier_l_audits_per_milestone") or DEFAULT_MAX_TIER_L_AUDITS_PER_MILESTONE),
+            )
+            cur_round_val = int(st.get("current_round") or 0)
+            active_batch_val = st.get("active_batch")
+            tracker = st.get("tier_l_audit_tracker")
+            if (
+                not isinstance(tracker, dict)
+                or int(tracker.get("round") or 0) != cur_round_val
+                or (tracker.get("active_batch") or None) != (active_batch_val or None)
+                or not isinstance(tracker.get("waves"), list)
+            ):
+                tracker = {
+                    "round": cur_round_val,
+                    "active_batch": active_batch_val,
+                    "waves": [],
+                }
+            wave_key, head_sha = _compute_tier_l_wave_key(root)
+            existing_wave = next(
+                (w for w in tracker["waves"] if isinstance(w, dict) and w.get("wave_key") == wave_key),
+                None,
+            )
+            if existing_wave is not None:
+                existing_wave["runs"] = int(existing_wave.get("runs") or 1) + 1
+                existing_wave["last_run_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            else:
+                if len(tracker["waves"]) >= tier_l_cap and not tier_l_override:
+                    err_payload = {
+                        "ok": False,
+                        "error": "tier_l_audit_cap_exceeded",
+                        "round": cur_round_val,
+                        "active_batch": active_batch_val,
+                        "waves_used": len(tracker["waves"]),
+                        "cap": tier_l_cap,
+                        "wave_key": wave_key,
+                        "next_action": (
+                            f"TIER_L_CAP_REACHED ({len(tracker['waves'])}/{tier_l_cap}): STOP local Tier-L "
+                            "fix/re-audit looping immediately! Downgrade synthetic disk-tamper / private-key "
+                            "probes to P2 so real P0=0, OR escalate real architectural conflicts to ChatGPT Web "
+                            "6.3 Astra Pro / Human decision. (Pass --role scout for non-audit read-only scouting, "
+                            "or --allow-tier-l-override '<reason>' ONLY with explicit human approval.)"
+                        ),
+                    }
+                    print(json.dumps(err_payload, ensure_ascii=False, indent=2), file=sys.stderr)
+                    return 2
+                wave_rec: dict[str, Any] = {
+                    "wave_index": len(tracker["waves"]) + 1,
+                    "wave_key": wave_key,
+                    "commit_sha": head_sha,
+                    "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "last_run_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "runs": 1,
+                }
+                if tier_l_override:
+                    wave_rec["override_reason"] = tier_l_override
+                tracker["waves"].append(wave_rec)
+                w_idx = wave_rec["wave_index"]
+                if w_idx == 2 and tier_l_cap >= 2:
+                    print(
+                        f"[loop-codex][TIER-L] Pass {w_idx}/{tier_l_cap} (diff-only verification; DO NOT launch a greenfield red-team hunt)",
+                        file=sys.stderr,
+                    )
+                elif w_idx >= tier_l_cap:
+                    print(
+                        f"[loop-codex][TIER-L] FINAL Pass {w_idx}/{tier_l_cap} (narrow regression-only closure check; NO Pass {tier_l_cap + 1}+ without human override)",
+                        file=sys.stderr,
+                    )
+            st["tier_l_audit_tracker"] = tracker
+            save_state(root, st, set_active=False)
+
         expected_round = int(st.get("current_round") or 0)
         expected_loop_id = st.get("loop_id")
         expected_ver = int(st.get("state_version") or 0)
@@ -4989,11 +5239,19 @@ def evaluate_three_referee_gate(
 
     allowed = len(reasons) == 0
     p0_esc = evaluate_p0_escalation(st) if isinstance(st, dict) and lt == "code" else None
+    tier_l_budget = evaluate_tier_l_audit_budget(st) if isinstance(st, dict) and lt == "code" else None
     esc_stage = (p0_esc or {}).get("stage", "normal")
+    tier_l_cap_hit = bool(
+        lt == "code"
+        and (
+            esc_stage == "architectural_escalation"
+            or bool((tier_l_budget or {}).get("cap_reached"))
+        )
+    )
     if allowed:
         recommended_fixer = None
     elif lt == "code":
-        if esc_stage == "architectural_escalation":
+        if tier_l_cap_hit:
             recommended_fixer = "architectural_escalation"
         elif _is_codex_primary_coder(st):
             recommended_fixer = "neon_harness_codex_astra_ultra"
@@ -5012,6 +5270,20 @@ def evaluate_three_referee_gate(
     if upgrade_notice:
         clear_action += f" UPGRADE NOTICE: {upgrade_notice}"
 
+    blocked_action = (
+        "TIER_L_CAP_REACHED_ESCALATE_OR_TRIAGE: Tier-L audit cap / architectural_escalation tripped — "
+        "STOP local Tier-L patching immediately! Either (1) downgrade synthetic disk-tamper / private-key / "
+        "out-of-threat-model probes to P2 with written rationale so real P0=0, OR (2) escalate the remaining "
+        "real architectural conflict directly to ChatGPT Web 6.3 Astra Pro (`--allow-p0-escalation`) or Human decision."
+        if tier_l_cap_hit
+        else (
+            "FIX_P0_FIRST (先改好所有已知 P0 再送三审): resolve all open real-runtime P0s first "
+            "(prose/LaTeX -> Neon direct; code/experiment/script P0s -> Neon Harness + Codex gpt-6.3-astra @ ultra [workspace-write], "
+            "max 2 fix cycles / <= 3 Tier-L passes per milestone before escalation), "
+            "re-verify to P0=0 (`check-three-referee` exit 0), then immediately launch 3-referee review."
+        )
+    )
+
     return {
         "ok": allowed,
         "allowed": allowed,
@@ -5023,20 +5295,12 @@ def evaluate_three_referee_gate(
         "active_audit_p0_files": active_audit_p0_files,
         "manuscript_p0_placeholders": manuscript_placeholders,
         "p0_escalation_stage": esc_stage,
+        "tier_l_budget": tier_l_budget,
         "recommended_fixer": recommended_fixer,
         "recommended_chatgpt_web_model": recommended_chatgpt_model,
         "web_model_upgrade_notice": upgrade_notice,
         "reasons": reasons,
-        "next_action": (
-            clear_action
-            if allowed
-            else (
-                "FIX_P0_FIRST (先改好所有已知 P0 再送三审): resolve all open P0s first "
-                "(prose/LaTeX -> Neon direct; code/experiment/script P0s -> Neon Harness + Codex gpt-6.3-astra @ ultra [workspace-write], "
-                "max 2 cycles before Stage-2 architectural escalation), "
-                "re-verify to P0=0 (`check-three-referee` exit 0), then immediately launch 3-referee review."
-            )
-        ),
+        "next_action": clear_action if allowed else blocked_action,
     }
 
 
@@ -5339,6 +5603,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                 "roadmap_md": str(root / "workflow" / "ROADMAP.md"),
                 "active_state": st_active or None,
                 "p0_escalation": evaluate_p0_escalation(st_active) if st_active else None,
+                "tier_l_budget": evaluate_tier_l_audit_budget(st_active) if st_active else None,
                 "perf_detour": evaluate_perf_detour(st_active) if st_active else None,
                 "recommended_chatgpt_web_model": "6.3 Astra Pro",
                 "web_model_upgrade_notice": _legacy_chatgpt_model_upgrade_notice(st_active),
@@ -5396,6 +5661,7 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--min-rounds", type=int, help="Minimum rounds before completion gate can pass (default 1)")
     sp.add_argument("--remind-after-rounds", type=int, help="Pause after exceeding N continuous rounds (default 0, disabled)")
     sp.add_argument("--perf-detour-threshold-seconds", type=float, help="Local code test/op wall-clock threshold in seconds triggering temporary cProfile detour (default 1200 = 20 min; 0 disables)")
+    sp.add_argument("--max-tier-l-audits", type=int, help="Hard cap on distinct-code-state Tier-L read-only audit waves per milestone/round (default 3)")
     sp.add_argument("--stop-verdict", action="append")
     sp.add_argument("--stop-when-zero-p1", action="store_true")
     sp.add_argument("--require-evidence", action="store_true", help="Require verified commit+evidence+tests+dual approval (default on for code loop)")
@@ -5463,6 +5729,16 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--dry-run-backup", action="store_true")
     sp.add_argument("--timeout", type=float, default=None, help="Wall-clock timeout in seconds (0 disables; default 3600)")
     sp.add_argument("--startup-timeout", type=float, default=None, help="Max seconds with zero output at startup (0 disables; default 180)")
+    sp.add_argument(
+        "--role",
+        choices=["auto", "tier-l", "scout", "fix"],
+        default="auto",
+        help="Execution role for Tier-L wave accounting: 'scout' exempts parallel read-only scouting from the 3-wave Tier-L cap (default auto)",
+    )
+    sp.add_argument(
+        "--allow-tier-l-override",
+        help="Explicit human-approved reason allowing a Tier-L read-only audit beyond max_tier_l_audits_per_milestone",
+    )
     sp.set_defaults(func=cmd_run_codex)
 
     sp = sub.add_parser("run-cycle", help="Run one atomic Tier-1 Codex -> optional push -> Tier-2 Web Pro cycle for active batch")
